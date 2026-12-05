@@ -102,7 +102,13 @@ impl App {
                     self.lsp_status = format!("{server} ready");
                     self.log_line(format!("{server} initialized"));
                 }
-                LspEvent::Diagnostics { uri, diagnostics } => {
+                LspEvent::Diagnostics {
+                    uri,
+                    mut diagnostics,
+                } => {
+                    if self.cfg.hide_unused_includes {
+                        diagnostics.retain(|d| d.code.as_deref() != Some("unused-includes"));
+                    }
                     let Some(path) = uri_to_path(&uri) else {
                         continue;
                     };

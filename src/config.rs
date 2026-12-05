@@ -75,6 +75,9 @@ pub struct Config {
     pub tab_width: usize,
     /// Dark/light; the Settings menu writes it back to the file.
     pub theme: Theme,
+    /// Drop clangd's "not used directly" include warnings (they misfire on
+    /// umbrella headers such as `pico/stdlib.h`).
+    pub hide_unused_includes: bool,
     /// The file `save_theme` writes; `None` (the default) never writes, so
     /// tests using `Config::default()` can't touch the user's file.
     #[serde(skip)]
@@ -94,6 +97,7 @@ impl Default for Config {
             font_size: 14.0,
             tab_width: DEFAULT_TAB_WIDTH,
             theme: Theme::System,
+            hide_unused_includes: false,
             file: None,
         }
     }

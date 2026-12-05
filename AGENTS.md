@@ -187,7 +187,7 @@ Dev hooks for scripted checks:
   - Capabilities declare `labelOffsetSupport` (so parameter labels are always offsets; string labels aren't handled) and `activeParameterSupport`.
   - pico-sdk docs arrive as raw doxygen (`\brief`, `\ingroup`, `\param`); `signature::parse_doc` cleans them up.
 - **"(fix available)"** is appended by clangd itself whenever it has a fix-it. The edits only arrive with `publishDiagnostics.codeActionsInline: true` (checked with clangd 21: `insert ';'`, `remove #include directive`) or via `textDocument/codeAction`. Not used yet; see the roadmap.
-- **unused-includes on `pico/stdlib.h`** is a false positive: it's an umbrella header without IWYU export pragmas. Users can silence it with a `.clangd` `Diagnostics: Includes: IgnoreHeader`.
+- **unused-includes on `pico/stdlib.h`** is a false positive: it's an umbrella header without IWYU export pragmas. Users can set `hide_unused_includes = true` in `config.toml` (drops diagnostics with code `unused-includes` in `poll_lsp`), or use a `.clangd` `Diagnostics: Includes: IgnoreHeader`.
 
 ### Indentation (`indent.rs`)
 - **Reindent style:**
@@ -209,7 +209,7 @@ Dev hooks for scripted checks:
   - `App::ui` rebuilds `highlight::Theme` when `dark_mode` changes, and the layout cache key includes `theme.dark`.
   - egui_kittest forces its own theme after `App::new`, so tests can't check the theme applied at startup.
   - **Palettes** (`Theme::color`): dark is VS Code Dark+, light is Xcode's Default (Light) with its "system" colours (we can't tell project symbols from SDK ones). Builtin types (`@type.builtin`) are keyword-coloured in light, and function declaration names (`@function.declaration`) get their own colour. No bold keywords: the bundled Hack font has no bold face.
-  - **Light-mode text:** `App::new` tweaks only the light style: `FontColorTransferFunction::Gamma(0.6)` (egui's light default `Off` draws thin, grayish glyphs) and near-black `noninteractive`/`inactive` widget text (egui's are gray 80/60).
+  - **Light-mode text:** `App::new` tweaks only the light style: `FontColorTransferFunction::Gamma(0.6)` (egui's light default `Off` draws thin, grayish glyphs) near-black `noninteractive`/`inactive` widget text (egui's are gray 80/60), and panels at gray 252 (egui: 248) next to the white editor.
 - **History:**
   - `open_project` records the root in `history.toml`.
   - With no project argument, `App::new` opens `history.last_project()`.

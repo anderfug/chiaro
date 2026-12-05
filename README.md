@@ -73,6 +73,7 @@ make_args = ["all"]                         # extra args for the `make -n` dry r
 font_size = 14.0
 tab_width = 2
 theme = "system"                            # system | dark | light
+hide_unused_includes = true                 # hide clangd's "not used directly" warnings
 ```
 
 ## License

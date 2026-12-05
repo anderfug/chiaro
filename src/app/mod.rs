@@ -125,6 +125,9 @@ impl App {
                 egui::epaint::FontColorTransferFunction::Gamma(0.6);
             v.widgets.noninteractive.fg_stroke.color = egui::Color32::from_gray(20);
             v.widgets.inactive.fg_stroke.color = egui::Color32::from_gray(20);
+            // Panels (tree, menu and status bars) closer to the white editor (was 248).
+            v.panel_fill = egui::Color32::from_gray(252);
+            v.window_fill = egui::Color32::from_gray(252);
         });
         // Without a project argument, reopen the last project (if it still exists).
         let root = root.or_else(|| history.last_project());

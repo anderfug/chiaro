@@ -848,3 +848,32 @@ fn definitions_outside_the_project_open_read_only() {
     back(&mut harness);
     assert_eq!(active(&mut harness), ("demo.c".into(), call_at));
 }
+
+#[test]
+fn hide_unused_includes_drops_clangds_warning() {
+    let src = "#include \"util.h\"\nint main(void) { return 0; }\n";
+    let unused = |h: &Harness<'_, App>| {
+        let doc = the_doc(h.state());
+        doc.built.then(|| {
+            doc.diagnostics
+                .iter()
+                .any(|d| d.code.as_deref() == Some("unused-includes"))
+        })
+    };
+    for hide in [false, true] {
+        let dir = project(&format!("unused-{hide}"), &[("src/demo.c", src)]);
+        let mut cfg = Config::default();
+        cfg.hide_unused_includes = hide;
+        let mut harness = app(cfg, History::in_memory(), Some(&dir), &["src/demo.c"]);
+        if harness.state().tc.clangd.is_none() {
+            eprintln!("clangd not found; skipping");
+            return;
+        }
+        assert!(step_until(&mut harness, 20, |h| unused(h).is_some()));
+        assert_eq!(
+            unused(&harness),
+            Some(!hide),
+            "hide_unused_includes = {hide}"
+        );
+    }
+}
