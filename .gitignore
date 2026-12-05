@@ -1,0 +1,5 @@
+/target
+fixtures/*/build
+compile_commands.json
+.cache/
+*.o

@@ -1,0 +1,270 @@
+//! An open file: text, dirty state, LSP sync state and cached highlighting.
+
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use egui::text::LayoutJob;
+
+use crate::diagnostics::{Diagnostic, LineIndex, Severity};
+use crate::highlight::{self, Highlighter, Theme};
+use crate::lsp::path_to_uri;
+
+pub type DocId = u64;
+
+pub struct Document {
+    pub id: DocId,
+    pub path: PathBuf,
+    /// Canonical path, used to match server URIs back to this document.
+    pub canonical: PathBuf,
+    pub uri: String,
+    pub text: String,
+    saved_hash: u64,
+    pub dirty: bool,
+    /// LSP document version; bumped on every didChange.
+    pub version: i32,
+    /// Text changed since the last didChange was sent.
+    pub lsp_pending: bool,
+    pub last_edit: Instant,
+    /// Diagnostics on screen (gutter, squiggles, counts).
+    pub diagnostics: Vec<Diagnostic>,
+    /// Newest set from clangd; differs from `diagnostics` while new ones are held.
+    latest_diagnostics: Vec<Diagnostic>,
+    diag_gen: u64,
+    layout_cache: Option<(u64, u64, Arc<LayoutJob>)>,
+    pub cursor: Option<(usize, usize)>,
+    /// Reindent requested (shortcut/menu); applied by the editor next frame.
+    pub pending_reindent: bool,
+}
+
+/// Identity of a diagnostic across edits (its position shifts as you type).
+fn diag_key(d: &Diagnostic) -> (Severity, &str, Option<&str>) {
+    (d.severity, d.message.as_str(), d.code.as_deref())
+}
+
+fn hash_str(s: &str) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    s.hash(&mut h);
+    h.finish()
+}
+
+impl Document {
+    pub fn open(id: DocId, path: &Path) -> std::io::Result<Self> {
+        let bytes = std::fs::read(path)?;
+        let text = match String::from_utf8(bytes) {
+            Ok(s) => s,
+            Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+        };
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        Ok(Self {
+            id,
+            path: path.to_path_buf(),
+            uri: path_to_uri(&canonical),
+            canonical,
+            saved_hash: hash_str(&text),
+            text,
+            dirty: false,
+            version: 1,
+            lsp_pending: false,
+            last_edit: Instant::now(),
+            diagnostics: Vec::new(),
+            latest_diagnostics: Vec::new(),
+            diag_gen: 0,
+            layout_cache: None,
+            cursor: None,
+            pending_reindent: false,
+        })
+    }
+
+    pub fn file_name(&self) -> String {
+        self.path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+
+    /// Is this a file clangd should see?
+    pub fn is_c_like(&self) -> bool {
+        matches!(
+            self.path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some("c" | "h" | "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "inc")
+        )
+    }
+
+    pub fn save(&mut self) -> std::io::Result<()> {
+        std::fs::write(&self.path, self.text.as_bytes())?;
+        self.saved_hash = hash_str(&self.text);
+        self.dirty = false;
+        Ok(())
+    }
+
+    /// Call after the editor changed `text`.
+    pub fn mark_edited(&mut self) {
+        self.dirty = hash_str(&self.text) != self.saved_hash;
+        self.lsp_pending = true;
+        self.last_edit = Instant::now();
+    }
+
+    /// New diagnostics from clangd. While the user is typing (unsaved edit
+    /// less than `hold` ago) only diagnostics already on screen are kept, with
+    /// their new positions; fixed ones disappear at once, new ones wait for
+    /// [`Self::release_held`]. After opening or saving everything shows at once.
+    pub fn set_diagnostics(&mut self, mut diags: Vec<Diagnostic>, hold: Duration) {
+        diags.sort_by_key(|d| (d.start.line, d.start.character));
+        if self.dirty && self.last_edit.elapsed() < hold {
+            let mut shown: Vec<_> = self.diagnostics.iter().map(diag_key).collect();
+            self.diagnostics = diags
+                .iter()
+                .filter(|d| {
+                    let key = diag_key(d);
+                    shown
+                        .iter()
+                        .position(|k| *k == key)
+                        .map(|i| shown.swap_remove(i))
+                        .is_some()
+                })
+                .cloned()
+                .collect();
+        } else {
+            self.diagnostics = diags.clone();
+        }
+        self.latest_diagnostics = diags;
+        self.diag_gen += 1;
+    }
+
+    /// Show held diagnostics once the text has been quiet for `hold`.
+    /// Returns how long until that happens, if some are still held.
+    pub fn release_held(&mut self, hold: Duration) -> Option<Duration> {
+        if self.diagnostics.len() == self.latest_diagnostics.len() {
+            return None;
+        }
+        let elapsed = self.last_edit.elapsed();
+        if elapsed >= hold || !self.dirty {
+            self.diagnostics = self.latest_diagnostics.clone();
+            self.diag_gen += 1;
+            None
+        } else {
+            Some(hold - elapsed)
+        }
+    }
+
+    pub fn counts(&self) -> (usize, usize) {
+        let errors = self
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Error)
+            .count();
+        let warnings = self
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Warning)
+            .count();
+        (errors, warnings)
+    }
+
+    /// Highlighted layout for `text` (which may be newer than `self.text`
+    /// while the editor is mid-update). Cached by text hash + diagnostics.
+    pub fn layout_job(
+        &mut self,
+        text: &str,
+        hl: &mut Highlighter,
+        theme: &Theme,
+    ) -> Arc<LayoutJob> {
+        // The palette is part of the key so a dark/light switch re-highlights.
+        let key = hash_str(text) ^ u64::from(theme.dark);
+        if let Some((k, g, job)) = &self.layout_cache
+            && *k == key
+            && *g == self.diag_gen
+        {
+            return job.clone();
+        }
+        let spans = if self.is_c_like() {
+            hl.spans(text)
+        } else {
+            Vec::new()
+        };
+        let index = LineIndex::new(text);
+        let mut tinted: Vec<std::ops::Range<usize>> = self
+            .diagnostics
+            .iter()
+            .filter(|d| d.is_include_error())
+            .map(|d| {
+                let r = index.line_range(text, d.start.line as usize);
+                // Extend over the newline so the tint spans the full row.
+                r.start..(r.end + 1).min(text.len())
+            })
+            .collect();
+        tinted.sort_by_key(|r| r.start);
+        tinted.dedup();
+        let job = Arc::new(highlight::layout_job(text, &spans, &tinted, theme));
+        self.layout_cache = Some((key, self.diag_gen, job.clone()));
+        job
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::diagnostics::LspPos;
+
+    fn diag(line: u32, message: &str) -> Diagnostic {
+        let pos = LspPos { line, character: 0 };
+        Diagnostic {
+            start: pos,
+            end: pos,
+            severity: Severity::Error,
+            message: message.into(),
+            code: None,
+            source: None,
+        }
+    }
+
+    fn shown(doc: &Document) -> Vec<(u32, &str)> {
+        doc.diagnostics
+            .iter()
+            .map(|d| (d.start.line, d.message.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn new_diagnostics_wait_fixed_ones_go_at_once() {
+        let dir = std::env::temp_dir().join(format!("cthrough-doc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.c");
+        std::fs::write(&path, "int x;\n").unwrap();
+        let mut doc = Document::open(1, &path).unwrap();
+        let hold = Duration::from_secs(60);
+
+        // Freshly opened (not dirty): shown immediately.
+        doc.set_diagnostics(vec![diag(0, "a")], hold);
+        assert_eq!(shown(&doc), [(0, "a")]);
+
+        // While typing: the known one stays (at its new line), the new one waits.
+        doc.text.insert(0, '\n');
+        doc.mark_edited();
+        doc.set_diagnostics(vec![diag(1, "a"), diag(2, "b")], hold);
+        assert_eq!(shown(&doc), [(1, "a")]);
+        assert!(doc.release_held(hold).is_some());
+
+        // Fixing "a" removes it right away; "b" is still held.
+        doc.set_diagnostics(vec![diag(2, "b")], hold);
+        assert_eq!(shown(&doc), []);
+
+        // After the quiet time "b" appears.
+        assert_eq!(doc.release_held(Duration::ZERO), None);
+        assert_eq!(shown(&doc), [(2, "b")]);
+
+        // Saving shows everything at once.
+        doc.set_diagnostics(vec![diag(2, "b"), diag(3, "c")], hold);
+        assert_eq!(shown(&doc), [(2, "b")]);
+        doc.save().unwrap();
+        assert_eq!(doc.release_held(hold), None);
+        assert_eq!(shown(&doc).len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

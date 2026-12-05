@@ -1,0 +1,859 @@
+//! Smart indentation for C: Enter keeps/extends indentation, Tab inserts
+//! spaces, `}` snaps to its matching `{`, and a reindent command based on a
+//! small C lexer (brace depth, `switch`/`case`, braceless control bodies).
+//!
+//! All functions are pure: they take the text and a selection in *char*
+//! indices (what egui's cursors use) and return the new text and selection.
+
+use crate::diagnostics::{byte_index, char_index};
+
+/// Result of an editing operation. `cursor` is (start, end) in chars; equal
+/// values mean a plain cursor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Edit {
+    pub text: String,
+    pub cursor: (usize, usize),
+}
+
+fn newline_str(text: &str) -> &'static str {
+    if text.contains("\r\n") { "\r\n" } else { "\n" }
+}
+
+fn line_start(text: &str, byte: usize) -> usize {
+    text[..byte].rfind('\n').map_or(0, |i| i + 1)
+}
+
+fn line_end(text: &str, byte: usize) -> usize {
+    text[byte..].find('\n').map_or(text.len(), |i| byte + i)
+}
+
+fn leading_ws(s: &str) -> &str {
+    &s[..s.len() - s.trim_start_matches([' ', '\t']).len()]
+}
+
+/// Remove a trailing `// comment` (outside string/char literals) and
+/// trailing whitespace.
+fn strip_line_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) => {
+                if b == b'\\' {
+                    i += 1;
+                } else if b == q {
+                    quote = None;
+                }
+            }
+            None => {
+                if b == b'"' || b == b'\'' {
+                    quote = Some(b);
+                } else if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+                    return line[..i].trim_end();
+                }
+            }
+        }
+        i += 1;
+    }
+    line.trim_end()
+}
+
+fn sel_bytes(text: &str, sel: (usize, usize)) -> (usize, usize) {
+    let (a, b) = (sel.0.min(sel.1), sel.0.max(sel.1));
+    (byte_index(text, a), byte_index(text, b))
+}
+
+/// Enter: new line with the current line's indentation, one level more
+/// after `{`; between `{` and `}` the brace moves to its own line. After a
+/// `{` that ends the line and is still unclosed (the file has more `{` than
+/// `}`), the closing `}` is added on the line below.
+pub fn newline(text: &str, sel: (usize, usize), tab_width: usize) -> Edit {
+    let (s, e) = sel_bytes(text, sel);
+    let nl = newline_str(text);
+    let before = &text[..s];
+    let after = &text[e..];
+    let ls = line_start(before, before.len());
+    let cur_before = &before[ls..];
+    let base = leading_ws(cur_before).to_string();
+    let opens = strip_line_comment(cur_before).ends_with('{');
+
+    // Don't leave trailing whitespace on the line being split.
+    let kept_before = before.trim_end_matches([' ', '\t']);
+    let kept_before = if kept_before.len() < ls {
+        &before[..ls]
+    } else {
+        kept_before
+    };
+    let moved = after.trim_start_matches([' ', '\t']);
+    let rest_blank = moved.is_empty() || moved.starts_with(['\n', '\r']);
+    let auto_close = opens && rest_blank && {
+        let joined = format!("{before}{after}");
+        let open_pos = ls + strip_line_comment(cur_before).len() - 1;
+        let scan = scan(&joined);
+        let is_code_brace = scan.braces.iter().any(|&(p, c)| p == open_pos && c == '{');
+        is_code_brace && brace_balance(&scan) > 0
+    };
+
+    let indent = if opens {
+        format!("{base}{}", " ".repeat(tab_width))
+    } else {
+        base.clone()
+    };
+    let mut out = String::with_capacity(text.len() + indent.len() * 2 + 4);
+    out.push_str(kept_before);
+    out.push_str(nl);
+    out.push_str(&indent);
+    let cursor = char_index(&out, out.len());
+    if opens && moved.starts_with('}') {
+        out.push_str(nl);
+        out.push_str(&base);
+    } else if auto_close {
+        out.push_str(nl);
+        out.push_str(&base);
+        out.push('}');
+    }
+    out.push_str(moved);
+    Edit {
+        text: out,
+        cursor: (cursor, cursor),
+    }
+}
+
+/// Tab: replace the selection with spaces up to the next tab stop.
+pub fn tab(text: &str, sel: (usize, usize), tab_width: usize) -> Edit {
+    let (s, e) = sel_bytes(text, sel);
+    let col = text[line_start(text, s)..s].chars().count();
+    let n = tab_width - col % tab_width.max(1);
+    let mut out = String::with_capacity(text.len() + n);
+    out.push_str(&text[..s]);
+    out.push_str(&" ".repeat(n));
+    let cursor = char_index(&out, out.len());
+    out.push_str(&text[e..]);
+    Edit {
+        text: out,
+        cursor: (cursor, cursor),
+    }
+}
+
+/// Shift+Tab: remove one indentation level (or one tab) from the cursor's line.
+pub fn shift_tab(text: &str, sel: (usize, usize), tab_width: usize) -> Edit {
+    let (s, e) = sel_bytes(text, sel);
+    let ls = line_start(text, s);
+    let line = &text[ls..line_end(text, ls)];
+    let remove = if line.starts_with('\t') {
+        1
+    } else {
+        line.len() - line.trim_start_matches(' ').len()
+    }
+    .min(tab_width.max(1));
+    let out = format!("{}{}", &text[..ls], &text[ls + remove..]);
+    let map = |b: usize| -> usize {
+        if b <= ls {
+            b
+        } else if b < ls + remove {
+            ls
+        } else {
+            b - remove
+        }
+    };
+    let (ns, ne) = (map(s), map(e));
+    Edit {
+        cursor: (char_index(&out, ns), char_index(&out, ne)),
+        text: out,
+    }
+}
+
+/// Open minus close code braces (strings, comments, preprocessor ignored).
+fn brace_balance(scan: &Scan) -> isize {
+    scan.braces
+        .iter()
+        .map(|&(_, c)| if c == '{' { 1 } else { -1 })
+        .sum()
+}
+
+/// Typing `}`: on a line that is blank up to the cursor, take the indent of
+/// the line holding the matching `{`. On a blank line right above a lone
+/// `}` (e.g. one added by Enter) in a file whose braces already balance,
+/// step over that `}` instead of adding a second one.
+pub fn close_brace(text: &str, sel: (usize, usize)) -> Edit {
+    let (s, e) = sel_bytes(text, sel);
+    let without_sel = format!("{}{}", &text[..s], &text[e..]);
+    let ls = line_start(&without_sel, s);
+    let mut prefix_end = s;
+    let mut indent: Option<String> = None;
+    if without_sel[ls..s].trim().is_empty() {
+        let scan = scan(&without_sel);
+        let le = line_end(&without_sel, s);
+        if without_sel[s..le].trim().is_empty() && le < without_sel.len() {
+            let next_start = le + 1;
+            let next_end = line_end(&without_sel, next_start);
+            let next = &without_sel[next_start..next_end];
+            let close_at = next_start + leading_ws(next).len();
+            if next.trim() == "}"
+                && brace_balance(&scan) <= 0
+                && scan.braces.iter().any(|&(p, c)| p == close_at && c == '}')
+            {
+                // Drop the blank line; the cursor goes after the existing `}`.
+                let mut out = String::with_capacity(without_sel.len());
+                out.push_str(&without_sel[..ls]);
+                out.push_str(&without_sel[next_start..=close_at]);
+                let cursor = char_index(&out, out.len());
+                out.push_str(&without_sel[close_at + 1..]);
+                return Edit {
+                    text: out,
+                    cursor: (cursor, cursor),
+                };
+            }
+        }
+        let mut stack: Vec<usize> = Vec::new();
+        for &(pos, ch) in &scan.braces {
+            if pos >= s {
+                break;
+            }
+            if ch == '{' {
+                stack.push(pos);
+            } else {
+                stack.pop();
+            }
+        }
+        if let Some(open) = stack.last() {
+            let open_ls = line_start(&without_sel, *open);
+            indent = Some(leading_ws(&without_sel[open_ls..]).to_string());
+            prefix_end = ls;
+        }
+    }
+    let mut out = String::with_capacity(without_sel.len() + 8);
+    out.push_str(&without_sel[..prefix_end]);
+    if let Some(ind) = indent {
+        out.push_str(&ind);
+    }
+    out.push('}');
+    let cursor = char_index(&out, out.len());
+    out.push_str(&without_sel[s..]);
+    Edit {
+        text: out,
+        cursor: (cursor, cursor),
+    }
+}
+
+// ---------------------------------------------------------------- lexer
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Start {
+    Code,
+    BlockComment,
+    StringCont,
+    PreprocCont,
+}
+
+#[derive(Debug, Clone)]
+struct LineInfo {
+    /// Byte range of the line, without the `\n` (may end with `\r`).
+    start: usize,
+    end: usize,
+    start_state: Start,
+    /// Open braces that indent (not `extern "C" {` / `namespace x {`).
+    brace_depth: usize,
+    /// The innermost open brace indents (so a leading `}` dedents).
+    closes_indenting: bool,
+    paren_depth: usize,
+    /// Innermost open brace is a `switch` body in which a label was seen.
+    in_case: bool,
+    preproc: bool,
+    /// Last character outside comments/strings, if any.
+    last_sig: Option<char>,
+    /// Innermost open brace had more code after it on its own line
+    /// (`= {1, 2,`), so following lines are hand-aligned continuations.
+    in_inline_brace: bool,
+}
+
+struct Scan {
+    lines: Vec<LineInfo>,
+    /// Code braces `{`/`}` with their byte positions (not in strings,
+    /// comments or preprocessor lines).
+    braces: Vec<(usize, char)>,
+}
+
+struct Brace {
+    is_switch: bool,
+    seen_case: bool,
+    /// False for `extern "C" {` and `namespace x {`, whose bodies are
+    /// conventionally not indented.
+    indents: bool,
+    /// Line the brace was opened on.
+    line: usize,
+    /// More code followed the brace on that line.
+    inline: bool,
+}
+
+fn scan(text: &str) -> Scan {
+    #[derive(PartialEq)]
+    enum St {
+        Code,
+        LineComment,
+        BlockComment,
+        Str,
+        Chr,
+    }
+    let mut lines = Vec::new();
+    let mut braces = Vec::new();
+    let mut stack: Vec<Brace> = Vec::new();
+    let mut paren = 0usize;
+    let mut st = St::Code;
+    let mut preproc_cont = false;
+    let mut string_cont = false;
+    let mut pending_switch = false;
+
+    let mut pos = 0;
+    for raw in text.split('\n') {
+        let start = pos;
+        let end = pos + raw.len();
+        pos = end + 1;
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        let start_state = if st == St::BlockComment {
+            Start::BlockComment
+        } else if string_cont {
+            Start::StringCont
+        } else if preproc_cont {
+            Start::PreprocCont
+        } else {
+            Start::Code
+        };
+        let trimmed = line.trim_start();
+        let preproc = preproc_cont || (start_state == Start::Code && trimmed.starts_with('#'));
+        let in_case = stack.last().is_some_and(|b| b.is_switch && b.seen_case);
+        let line_word = first_word(trimmed);
+        let non_indenting_line = line_word == "extern" || line_word == "namespace";
+        let info_index = lines.len();
+        lines.push(LineInfo {
+            start,
+            end,
+            start_state,
+            brace_depth: stack.iter().filter(|b| b.indents).count(),
+            closes_indenting: stack.last().is_some_and(|b| b.indents),
+            paren_depth: paren,
+            in_case,
+            preproc,
+            last_sig: None,
+            in_inline_brace: stack.last().is_some_and(|b| b.inline),
+        });
+
+        // Labels inside a switch body mark the following lines as case bodies.
+        if start_state == Start::Code && !preproc {
+            let word: String = trimmed
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if (word == "case" || word == "default")
+                && let Some(b) = stack.last_mut()
+                && b.is_switch
+            {
+                b.seen_case = true;
+            }
+        }
+
+        string_cont = false;
+        let bytes = line.as_bytes();
+        let mut last_sig = None;
+        let mut i = 0;
+        while i < bytes.len() {
+            let c = bytes[i];
+            match st {
+                St::Code => {
+                    let next = bytes.get(i + 1).copied();
+                    if c == b'/' && next == Some(b'/') {
+                        st = St::LineComment;
+                        i += 1;
+                    } else if c == b'/' && next == Some(b'*') {
+                        st = St::BlockComment;
+                        i += 1;
+                    } else if c == b'"' {
+                        st = St::Str;
+                        last_sig = Some('"');
+                    } else if c == b'\'' {
+                        st = St::Chr;
+                        last_sig = Some('\'');
+                    } else {
+                        if !c.is_ascii_whitespace() {
+                            last_sig = Some(c as char);
+                        }
+                        if !preproc {
+                            match c {
+                                b'{' => {
+                                    stack.push(Brace {
+                                        is_switch: pending_switch,
+                                        seen_case: false,
+                                        indents: !(non_indenting_line
+                                            && start_state == Start::Code),
+                                        line: info_index,
+                                        inline: false,
+                                    });
+                                    pending_switch = false;
+                                    braces.push((start + i, '{'));
+                                }
+                                b'}' => {
+                                    stack.pop();
+                                    braces.push((start + i, '}'));
+                                }
+                                b'(' | b'[' => paren += 1,
+                                b')' | b']' => paren = paren.saturating_sub(1),
+                                b';' => pending_switch = false,
+                                _ if c.is_ascii_alphabetic() || c == b'_' => {
+                                    let w_end = bytes[i..]
+                                        .iter()
+                                        .position(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
+                                        .map_or(bytes.len(), |p| i + p);
+                                    let word = &line[i..w_end];
+                                    let preceded_by_ident = i > 0
+                                        && (bytes[i - 1].is_ascii_alphanumeric()
+                                            || bytes[i - 1] == b'_');
+                                    if word == "switch" && !preceded_by_ident {
+                                        pending_switch = true;
+                                    }
+                                    last_sig = line[i..w_end].chars().last();
+                                    i = w_end;
+                                    continue;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                St::LineComment => break,
+                St::BlockComment => {
+                    if c == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                        st = St::Code;
+                        i += 1;
+                    }
+                }
+                St::Str | St::Chr => {
+                    let q = if st == St::Str { b'"' } else { b'\'' };
+                    if c == b'\\' {
+                        i += 1;
+                        if i >= bytes.len() && st == St::Str {
+                            string_cont = true; // backslash-newline inside a string
+                        }
+                    } else if c == q {
+                        st = St::Code;
+                    }
+                }
+            }
+            i += 1;
+        }
+        // End of line.
+        match st {
+            St::LineComment => st = St::Code,
+            St::Str | St::Chr if !string_cont => st = St::Code, // unterminated: recover
+            _ => {}
+        }
+        preproc_cont = preproc && line.trim_end().ends_with('\\');
+        lines[info_index].last_sig = last_sig;
+        if last_sig != Some('{') {
+            for b in stack.iter_mut().rev().take_while(|b| b.line == info_index) {
+                b.inline = true;
+            }
+        }
+    }
+    Scan { lines, braces }
+}
+
+fn first_word(line: &str) -> &str {
+    let t = line.trim_start();
+    let end = t
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(t.len());
+    &t[..end]
+}
+
+fn is_control_header(line: &str) -> bool {
+    let t = line.trim_start();
+    let t = t.strip_prefix('}').map_or(t, str::trim_start);
+    matches!(first_word(t), "if" | "else" | "for" | "while" | "do")
+}
+
+/// Reindent the lines touched by the selection (all lines if it is empty).
+pub fn reindent(text: &str, sel: (usize, usize), tab_width: usize) -> Edit {
+    let (s, e) = sel_bytes(text, sel);
+    let scan = scan(text);
+    let lines = &scan.lines;
+    let line_of = |b: usize| lines.iter().rposition(|l| l.start <= b).unwrap_or(0);
+    let (first, last) = if s == e {
+        (0, lines.len().saturating_sub(1))
+    } else {
+        let first = line_of(s);
+        let mut last = line_of(e);
+        if last > first && lines[last].start == e {
+            last -= 1; // selection ends at the start of a line: exclude it
+        }
+        (first, last)
+    };
+
+    let mut out = String::with_capacity(text.len());
+    // (old line start, old indent len, new line start, new indent len)
+    let mut moves: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(lines.len());
+    let mut comment_delta: isize = 0;
+    let mut prev_code: Option<usize> = None;
+
+    for (idx, info) in lines.iter().enumerate() {
+        let raw = &text[info.start..info.end];
+        let (content, cr) = match raw.strip_suffix('\r') {
+            Some(c) => (c, "\r"),
+            None => (raw, ""),
+        };
+        let old_indent = leading_ws(content);
+        let body = &content[old_indent.len()..];
+
+        let new_indent: Option<String> = if !(first..=last).contains(&idx) {
+            None
+        } else if body.is_empty() {
+            Some(String::new())
+        } else {
+            match info.start_state {
+                Start::BlockComment => {
+                    let width = old_indent.chars().count() as isize + comment_delta;
+                    Some(" ".repeat(width.max(0) as usize))
+                }
+                Start::StringCont | Start::PreprocCont => None,
+                Start::Code if info.preproc || info.paren_depth > 0 => None,
+                Start::Code => {
+                    let starts_close = body.starts_with('}');
+                    let is_label = matches!(first_word(body), "case" | "default");
+                    let mut level = info.brace_depth;
+                    if starts_close && info.closes_indenting {
+                        level = level.saturating_sub(1);
+                    }
+                    if info.in_case && !starts_close && !is_label {
+                        level += 1;
+                    }
+                    let mut continuation = false;
+                    if let Some(p) = prev_code
+                        // `{` opens a block, unless it is an initializer element after `,`.
+                        && (!body.starts_with('{') || lines[p].last_sig == Some(','))
+                    {
+                        let prev = &lines[p];
+                        let prev_text = &text[prev.start..prev.end];
+                        let ends_unit = matches!(prev.last_sig, Some('{' | ';' | '}'));
+                        if is_control_header(prev_text) {
+                            if !ends_unit {
+                                level += 1;
+                            }
+                        } else if !starts_close
+                            && !ends_unit
+                            && prev.last_sig != Some(':')
+                            && (prev.last_sig != Some(',') || info.in_inline_brace)
+                        {
+                            // Continuation of a statement (`| x`, `? a : b`,
+                            // aligned initializers): keep the author's alignment.
+                            continuation = true;
+                        }
+                    }
+                    (!continuation).then(|| " ".repeat(level * tab_width))
+                }
+            }
+        };
+
+        let new_line_start = out.len();
+        let indent_str = new_indent.as_deref().unwrap_or(old_indent);
+        out.push_str(indent_str);
+        out.push_str(body);
+        out.push_str(cr);
+        if idx + 1 < lines.len() {
+            out.push('\n');
+        }
+        moves.push((
+            info.start,
+            old_indent.len(),
+            new_line_start,
+            indent_str.len(),
+        ));
+
+        // A block comment starting on this line shifts its continuation lines alike.
+        if info.start_state != Start::BlockComment {
+            comment_delta =
+                indent_str.chars().count() as isize - old_indent.chars().count() as isize;
+        }
+        if info.start_state == Start::Code && !info.preproc && info.last_sig.is_some() {
+            prev_code = Some(idx);
+        }
+    }
+
+    let map = |b: usize| -> usize {
+        let i = moves.iter().rposition(|m| m.0 <= b).unwrap_or(0);
+        let (old_ls, old_ind, new_ls, new_ind) = moves[i];
+        let off = b - old_ls;
+        let new_off = if off < old_ind {
+            off.min(new_ind)
+        } else {
+            off - old_ind + new_ind
+        };
+        new_ls + new_off
+    };
+    let (ns, ne) = (map(s), map(e));
+    Edit {
+        cursor: (char_index(&out, ns), char_index(&out, ne)),
+        text: out,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `|` marks the cursor (or `[...]` a selection) in test strings.
+    fn parse(marked: &str) -> (String, (usize, usize)) {
+        if let (Some(a), Some(b)) = (marked.find('['), marked.find(']')) {
+            let text = marked.replacen('[', "", 1).replacen(']', "", 1);
+            let a_c = marked[..a].chars().count();
+            let b_c = marked[..b].chars().count() - 1;
+            return (text, (a_c, b_c));
+        }
+        let at = marked.find('|').expect("cursor marker");
+        let c = marked[..at].chars().count();
+        (marked.replacen('|', "", 1), (c, c))
+    }
+
+    fn render(e: &Edit) -> String {
+        let b = byte_index(&e.text, e.cursor.0);
+        format!("{}|{}", &e.text[..b], &e.text[b..])
+    }
+
+    fn enter(m: &str) -> String {
+        let (t, s) = parse(m);
+        render(&newline(&t, s, 4))
+    }
+
+    #[test]
+    fn enter_keeps_and_extends_indent() {
+        assert_eq!(enter("    foo();|"), "    foo();\n    |");
+        // An unclosed `{` gets its `}`.
+        assert_eq!(enter("int main(void) {|"), "int main(void) {\n    |\n}");
+        assert_eq!(
+            enter("    if (x) { // go|"),
+            "    if (x) { // go\n        |\n    }"
+        );
+        // Already closed further down: no extra `}`.
+        assert_eq!(enter("int f(void) {|\n}"), "int f(void) {\n    |\n}");
+        // Nested: the outer brace is closed, the new inner one is not.
+        assert_eq!(
+            enter("void f(void) {\n    if (x) {|\n}"),
+            "void f(void) {\n    if (x) {\n        |\n    }\n}"
+        );
+        // Text after the cursor, a `{` in a comment or macro: no `}` added.
+        assert_eq!(enter("a {|b"), "a {\n    |b");
+        assert_eq!(enter("/* { */|"), "/* { */\n|");
+        assert_eq!(enter("#define X {|"), "#define X {\n    |");
+        assert_eq!(enter("int f(void) {|}"), "int f(void) {\n    |\n}");
+        assert_eq!(enter("  a(); |  b();"), "  a();\n  |b();");
+        // Whitespace-only line keeps no trailing spaces.
+        assert_eq!(enter("x\n    |"), "x\n\n    |");
+        // A string containing "//" is not a comment.
+        assert_eq!(enter("s = \"//\" {|"), "s = \"//\" {\n    |\n}");
+        // CRLF files get CRLF.
+        assert_eq!(enter("a {|\r\nb"), "a {\r\n    |\r\n}\r\nb");
+    }
+
+    #[test]
+    fn tab_and_shift_tab() {
+        let (t, s) = parse("ab|c");
+        assert_eq!(render(&tab(&t, s, 4)), "ab  |c");
+        let (t, s) = parse("[xyz]");
+        assert_eq!(render(&tab(&t, s, 4)), "    |");
+        let (t, s) = parse("      fo|o");
+        assert_eq!(render(&shift_tab(&t, s, 4)), "  fo|o");
+        let (t, s) = parse("\tfo|o");
+        assert_eq!(render(&shift_tab(&t, s, 4)), "fo|o");
+        let (t, s) = parse("a\n  |b");
+        assert_eq!(render(&shift_tab(&t, s, 4)), "a\n|b");
+    }
+
+    #[test]
+    fn close_brace_snaps_to_match() {
+        let (t, s) = parse("    if (x) {\n        y();\n        |");
+        assert_eq!(
+            render(&close_brace(&t, s)),
+            "    if (x) {\n        y();\n    }|"
+        );
+        // Braces in strings/comments are ignored when matching.
+        let (t, s) = parse("void f(void) {\n    puts(\"}\"); /* { */\n        |");
+        assert_eq!(
+            render(&close_brace(&t, s)),
+            "void f(void) {\n    puts(\"}\"); /* { */\n}|"
+        );
+        // Typing `}` over an auto-inserted one steps over it...
+        let (t, s) = parse("int f(void) {\n    |\n}\nint x;");
+        assert_eq!(render(&close_brace(&t, s)), "int f(void) {\n}|\nint x;");
+        // ...but not when that `}` is still needed.
+        let (t, s) = parse("void f(void) {\n    if (x) {\n        |\n}");
+        assert_eq!(
+            render(&close_brace(&t, s)),
+            "void f(void) {\n    if (x) {\n    }|\n}"
+        );
+        // Not at the start of a line: plain insert.
+        let (t, s) = parse("    x = {1, 2|");
+        assert_eq!(render(&close_brace(&t, s)), "    x = {1, 2}|");
+    }
+
+    fn reindent_all(src: &str) -> String {
+        reindent(src, (0, 0), 4).text
+    }
+
+    #[test]
+    fn reindent_blocks_switch_and_braceless() {
+        let messy = r#"int main(void) {
+  int x = 1;
+      if (x) {
+ x++;
+            } else if (x > 2)
+  x--;
+  else
+x = 0;
+switch (x) {
+case 1:
+foo();
+  break;
+  default: {
+bar();
+}
+}
+   
+return 0;
+}
+"#;
+        let want = r#"int main(void) {
+    int x = 1;
+    if (x) {
+        x++;
+    } else if (x > 2)
+        x--;
+    else
+        x = 0;
+    switch (x) {
+        case 1:
+            foo();
+            break;
+        default: {
+            bar();
+        }
+    }
+
+    return 0;
+}
+"#;
+        assert_eq!(reindent_all(messy), want);
+        // Idempotent.
+        assert_eq!(reindent_all(want), want);
+    }
+
+    #[test]
+    fn reindent_leaves_macros_params_and_comments_alone() {
+        let src = r#"#define MAX(a, b) \
+      ((a) > (b) ? (a) : (b))
+static int f(int a,
+             int b) {
+      /* note:
+       *  aligned
+       */
+  return MAX(a, b);
+}
+"#;
+        let want = r#"#define MAX(a, b) \
+      ((a) > (b) ? (a) : (b))
+static int f(int a,
+             int b) {
+    /* note:
+     *  aligned
+     */
+    return MAX(a, b);
+}
+"#;
+        assert_eq!(reindent_all(src), want);
+    }
+
+    #[test]
+    fn reindent_extern_c_and_namespace_not_indented() {
+        let src = r#"#ifdef CPP_NS
+namespace ns {
+#elif defined(__cplusplus)
+extern "C" {
+#endif
+typedef struct {
+int a;
+} thing;
+void f(void);
+#ifdef __cplusplus
+}
+#endif
+"#;
+        let want = r#"#ifdef CPP_NS
+namespace ns {
+#elif defined(__cplusplus)
+extern "C" {
+#endif
+typedef struct {
+    int a;
+} thing;
+void f(void);
+#ifdef __cplusplus
+}
+#endif
+"#;
+        assert_eq!(reindent_all(src), want);
+    }
+
+    #[test]
+    fn reindent_keeps_aligned_continuations() {
+        let src = r#"static const int k[] = {1, 2, 3,
+                        4, 5, 6};
+static const int m[2][2] = {{1, 2},
+                            {3, 4}};
+static const int n[2][2] = {
+{1, 2},
+  {3, 4},
+};
+enum e {
+A,
+      B,
+};
+u32 f(const u8 *s) {
+  int x = c
+          ? 1
+          : 2;
+  return (u32)s[0]
+      | ((u32)s[1] << 8);
+}
+"#;
+        let want = r#"static const int k[] = {1, 2, 3,
+                        4, 5, 6};
+static const int m[2][2] = {{1, 2},
+                            {3, 4}};
+static const int n[2][2] = {
+    {1, 2},
+    {3, 4},
+};
+enum e {
+    A,
+    B,
+};
+u32 f(const u8 *s) {
+    int x = c
+          ? 1
+          : 2;
+    return (u32)s[0]
+      | ((u32)s[1] << 8);
+}
+"#;
+        assert_eq!(reindent_all(src), want);
+    }
+
+    #[test]
+    fn reindent_selection_only_and_cursor_kept() {
+        let (t, s) = parse("void f(void) {\n[a();\n  b();\n]  c();\n}\n");
+        let e = reindent(&t, s, 4);
+        assert_eq!(e.text, "void f(void) {\n    a();\n    b();\n  c();\n}\n");
+        let (t, s) = parse("void f(void) {\nfo|o();\n}");
+        let e = reindent(&t, s, 4);
+        assert_eq!(render(&e), "void f(void) {\n    fo|o();\n}");
+    }
+}
