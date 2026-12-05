@@ -431,8 +431,11 @@ impl eframe::App for App {
             .default_size(230.0)
             .show(ui, |ui| self.file_tree(ui));
 
+        // No margin around the tabs, but the theme's background: without a
+        // fill, eframe's (dark) clear colour shows when no file is open.
+        let fill = ui.visuals().panel_fill;
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE)
+            .frame(egui::Frame::NONE.fill(fill))
             .show(ui, |ui| {
                 if self.docs.is_empty() {
                     ui.centered_and_justified(|ui| {
