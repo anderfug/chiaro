@@ -55,7 +55,6 @@ pub struct Summary {
     pub entries: usize,
     /// Lines from make's stderr (errors, warnings), for the log.
     pub messages: Vec<String>,
-    pub make_ok: bool,
 }
 
 pub fn find_makefile(root: &Path) -> Option<PathBuf> {
@@ -82,23 +81,17 @@ pub fn generate(make: &Path, root: &Path, extra_args: &[String]) -> io::Result<S
         .output()?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let entries = parse_dry_run(&stdout, root);
-    let mut summary = Summary {
+    if !entries.is_empty() {
+        let json = serde_json::to_string_pretty(&entries).map_err(io::Error::other)?;
+        std::fs::write(root.join("compile_commands.json"), json)?;
+    }
+    Ok(Summary {
         entries: entries.len(),
         messages: String::from_utf8_lossy(&output.stderr)
             .lines()
             .map(str::to_string)
             .collect(),
-        make_ok: output.status.success(),
-    };
-    if !entries.is_empty() {
-        let json = serde_json::to_string_pretty(&entries).map_err(io::Error::other)?;
-        std::fs::write(root.join("compile_commands.json"), json)?;
-    } else {
-        summary
-            .messages
-            .push("no compiler commands found in `make -n` output".into());
-    }
-    Ok(summary)
+    })
 }
 
 /// Turn make dry-run output into compile database entries.
@@ -414,8 +407,9 @@ fn absolute(base: &Path, path: &Path) -> PathBuf {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
+    use crate::testutil::TempDir;
 
     const ROOT: &str = "/proj";
 
@@ -506,10 +500,7 @@ mkdir -p objects; gcc -c 'with space.c' -o x.o\n";
             eprintln!("make not found; skipping");
             return;
         };
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/make-c99");
-        let dir = std::env::temp_dir().join(format!("cthrough-makedb-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        copy_dir(&fixture, &dir);
+        let dir = TempDir::fixture("makedb", "make-c99");
         let summary = generate(&make, &dir, &[]).unwrap();
         assert_eq!(summary.entries, 3, "messages: {:?}", summary.messages);
         let db = dir.join("compile_commands.json");
@@ -525,18 +516,5 @@ mkdir -p objects; gcc -c 'with space.c' -o x.o\n";
         assert_eq!(compilers_in_db(&db), ["cc"]);
         // Dry run: nothing was compiled.
         assert!(!dir.join("app").exists());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    pub(crate) fn copy_dir(src: &Path, dst: &Path) {
-        std::fs::create_dir_all(dst).unwrap();
-        for entry in std::fs::read_dir(src).unwrap().flatten() {
-            let to = dst.join(entry.file_name());
-            if entry.file_type().unwrap().is_dir() {
-                copy_dir(&entry.path(), &to);
-            } else {
-                std::fs::copy(entry.path(), &to).unwrap();
-            }
-        }
     }
 }

@@ -86,20 +86,8 @@ fn innermost(mut node: Node) -> Option<Node> {
 /// path. Skips what the file tree hides (`.gitignore`, dotfiles, build
 /// output).
 pub fn scan(root: &Path) -> HashMap<PathBuf, HashSet<String>> {
-    let walker = ignore::WalkBuilder::new(root)
-        .hidden(true)
-        .git_ignore(true)
-        .git_global(false)
-        .parents(true)
-        .require_git(false)
-        .filter_entry(|e| {
-            let name = e.file_name().to_string_lossy();
-            !(e.file_type().is_some_and(|t| t.is_dir())
-                && crate::project::HIDDEN_DIRS.contains(&name.as_ref()))
-        })
-        .build();
     let mut files = HashMap::new();
-    for entry in walker.flatten() {
+    for entry in crate::project::walker(root).build().flatten() {
         let path = entry.path();
         let is_c = matches!(
             path.extension().and_then(|e| e.to_str()),
@@ -196,17 +184,13 @@ static int add(int a, int b) {
 
     #[test]
     fn scans_project_files_but_not_build_output() {
-        let root = std::env::temp_dir().join(format!("cthrough-symbols-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join("src")).unwrap();
-        std::fs::create_dir_all(root.join("build")).unwrap();
-        std::fs::write(root.join("src/util.h"), "int project_fn(void);\n").unwrap();
-        std::fs::write(root.join("build/gen.c"), "int generated_fn(void);\n").unwrap();
-        std::fs::write(root.join("notes.txt"), "int not_c(void);\n").unwrap();
+        let root = crate::testutil::TempDir::new("symbols");
+        root.write("src/util.h", "int project_fn(void);\n");
+        root.write("build/gen.c", "int generated_fn(void);\n");
+        root.write("notes.txt", "int not_c(void);\n");
         let symbols = ProjectSymbols::new(scan(&root));
         assert!(symbols.contains("project_fn"));
         assert!(!symbols.contains("generated_fn"));
         assert!(!symbols.contains("not_c"));
-        let _ = std::fs::remove_dir_all(&root);
     }
 }

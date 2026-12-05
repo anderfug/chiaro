@@ -766,15 +766,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "crossbeam-channel"
-version = "0.5.17"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "98b0cc327b5bc766e7fda9c9260cc0fa81b43a8e240440422dff70788e3f9ef1"
-dependencies = [
- "crossbeam-utils",
-]
-
-[[package]]
 name = "crossbeam-deque"
 version = "0.8.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -809,7 +800,6 @@ checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
 name = "cthrough"
 version = "0.1.0"
 dependencies = [
- "crossbeam-channel",
  "directories",
  "eframe",
  "egui",
@@ -823,7 +813,6 @@ dependencies = [
  "serde",
  "serde_json",
  "toml",
- "toml_edit",
  "tree-sitter",
  "tree-sitter-c",
  "tree-sitter-highlight",
@@ -3742,7 +3731,6 @@ dependencies = [
  "indexmap",
  "toml_datetime",
  "toml_parser",
- "toml_writer",
  "winnow",
 ]
 

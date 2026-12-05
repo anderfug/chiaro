@@ -4,6 +4,9 @@
 //! Tab, Shift+Tab, `}`) and the reindent command are handled here before
 //! `TextEdit` sees them (see `indent.rs`). Completion (ghost text + list,
 //! see `completion.rs`) also lives here; `App` sends the clangd requests.
+//! The popups (diagnostics, completion list, parameter hint) are in `popups`.
+
+mod popups;
 
 use std::sync::Arc;
 
@@ -22,12 +25,7 @@ use crate::highlight::{self, Highlighter, Theme};
 use crate::indent;
 use crate::signature::{self, Signature};
 
-/// Rows visible in the completion list before it scrolls.
-const COMPLETION_ROWS: f32 = 8.0;
-/// Widest the parameter hint gets before wrapping.
-const SIGNATURE_WIDTH: f32 = 640.0;
-/// Longest summary or parameter text shown under the parameter hint.
-const SIGNATURE_DOC_CHARS: usize = 200;
+use popups::*;
 
 pub fn severity_color(s: Severity, dark: bool) -> Color32 {
     match (s, dark) {
@@ -147,6 +145,7 @@ pub fn show(ui: &mut Ui, doc: &mut Document, hl: &mut Highlighter, theme: &Theme
                 .options_mut(|o| o.input_options.surrender_focus_on = surrender);
             doc.text = text;
             changed = completed || indented || output.response.changed();
+            // Names the text area for screen readers (egui_kittest requires it).
             let _ = output
                 .response
                 .response
@@ -219,7 +218,7 @@ pub fn show(ui: &mut Ui, doc: &mut Document, hl: &mut Highlighter, theme: &Theme
                     .left();
                 let anchor = Rect::from_x_y_ranges(word_x..=word_x, cursor_rect.y_range());
                 let (clicked, rect) =
-                    completion_list(ui, popup_id, anchor, session, &vis, theme, char_w);
+                    completion_list(ui, popup_id, anchor, session, &vis, theme);
                 list_above = rect.bottom() <= cursor_rect.top();
                 if let Some(clicked) = clicked {
                     let item = &session.items[clicked];
@@ -243,18 +242,10 @@ pub fn show(ui: &mut Ui, doc: &mut Document, hl: &mut Highlighter, theme: &Theme
                 && cursor_in_view
                 && let Some(sig) = &doc.signature
             {
-                let x =
-                    call_name_start(&doc.text, doc.cursor_char).map_or(cursor_rect.left(), |c| {
-                        galley
-                            .pos_from_cursor(CCursor::new(c))
-                            .translate(origin.to_vec2())
-                            .left()
-                    });
-                let anchor = Rect::from_x_y_ranges(x..=x, cursor_rect.y_range());
                 signature_popup(
                     ui,
                     Id::unique(("signature", doc.id)),
-                    anchor,
+                    cursor_rect,
                     list_above,
                     sig,
                     theme,
@@ -327,9 +318,11 @@ pub fn show(ui: &mut Ui, doc: &mut Document, hl: &mut Highlighter, theme: &Theme
             // dot, stays put and open while the pointer is over it, so its
             // text can be selected and copied --------------------------------
             let mut state: DiagHover = ui.data(|d| d.get_temp(diag_popup_id)).unwrap_or_default();
-            if changed {
+            // Typing, or scrolling (the targets are screen rects), starts over.
+            if changed || state.origin.is_some_and(|o| o != origin) {
                 state = DiagHover::default();
             }
+            state.origin = Some(origin);
             let (pointer, now, dragging_from) = ui.input(|i| {
                 (
                     i.pointer.hover_pos(),
@@ -396,86 +389,6 @@ pub fn show(ui: &mut Ui, doc: &mut Document, hl: &mut Highlighter, theme: &Theme
             ui.data_mut(|d| d.insert_temp(diag_popup_id, state));
         });
     changed
-}
-
-/// Pointer slack around the diagnostic popup and its target before it
-/// closes (covers the gap between them).
-const DIAG_POPUP_SLACK: f32 = 6.0;
-
-/// Hover state of the diagnostic popup (egui temp data, per document).
-#[derive(Clone, Default)]
-struct DiagHover {
-    /// Since when (input time) the pointer rests on which hover target.
-    resting: Option<(f64, Rect)>,
-    popup: Option<DiagPopup>,
-}
-
-#[derive(Clone)]
-struct DiagPopup {
-    /// Top-left, fixed while open (it doesn't follow the pointer).
-    pos: Pos2,
-    /// The squiggle/gutter area that opened it.
-    target: Rect,
-    /// Where it was drawn last frame.
-    rect: Rect,
-    /// Snapshot of the diagnostics, so the text doesn't change under a selection.
-    lines: Vec<DiagLine>,
-}
-
-#[derive(Clone)]
-struct DiagLine {
-    severity: Severity,
-    label: &'static str,
-    message: String,
-    origin: String,
-}
-
-impl DiagLine {
-    fn of(d: &Diagnostic) -> Self {
-        let origin = match (&d.source, &d.code) {
-            (Some(s), Some(c)) => format!("{s}({c})"),
-            (Some(s), None) => s.clone(),
-            (None, Some(c)) => c.clone(),
-            (None, None) => String::new(),
-        };
-        Self {
-            severity: d.severity,
-            label: severity_label(d),
-            message: d.message.clone(),
-            origin,
-        }
-    }
-}
-
-/// Draw the diagnostic popup with selectable text; returns its rect.
-fn diagnostic_popup(ui: &Ui, id: Id, popup: &DiagPopup, theme: &Theme) -> Rect {
-    egui::Area::new(id)
-        .order(egui::Order::Foreground)
-        .fixed_pos(popup.pos)
-        .constrain(true)
-        .show(ui.ctx(), |ui| {
-            egui::Frame::popup(ui.style()).show(ui, |ui| {
-                ui.set_max_width(520.0);
-                ui.style_mut().interaction.selectable_labels = true;
-                for line in &popup.lines {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            egui::RichText::new(line.label)
-                                .color(severity_color(line.severity, theme.dark)),
-                        );
-                        ui.add(egui::Label::new(&line.message).selectable(true));
-                        if !line.origin.is_empty() {
-                            ui.add(
-                                egui::Label::new(egui::RichText::new(&line.origin).weak())
-                                    .selectable(true),
-                            );
-                        }
-                    });
-                }
-            });
-        })
-        .response
-        .rect
 }
 
 enum IndentAction {
@@ -726,41 +639,14 @@ fn update_signature(
         Some(c @ ('(' | ',')) if text_changed => Some(c),
         _ => None,
     };
-    if character.is_some()
-        || (accepted_fn && after_paren)
-        || (retrigger && (text_changed || cursor_moved))
-    {
+    let fresh = character.is_some() || (accepted_fn && after_paren);
+    if fresh || (retrigger && (text_changed || cursor_moved)) {
         doc.signature_wanted = Some(signature::Trigger {
             cursor,
             character,
             retrigger,
         });
     }
-}
-
-/// Start (char index) of the function name of the call `cursor` is in:
-/// back to the unmatched `(`, then over the identifier before it.
-fn call_name_start(text: &str, cursor: usize) -> Option<usize> {
-    let byte = byte_index(text, cursor);
-    let mut depth = 0usize;
-    let mut chars = 0usize;
-    for (i, c) in text[..byte].char_indices().rev() {
-        chars += 1;
-        if chars > 2000 || c == ';' || c == '{' || c == '}' {
-            return None;
-        }
-        match c {
-            ')' => depth += 1,
-            '(' if depth > 0 => depth -= 1,
-            '(' => {
-                let name_end = text[..i].trim_end().len();
-                let start = completion::ident_start(text, char_index(text, name_end));
-                return (start < char_index(text, name_end)).then_some(start);
-            }
-            _ => {}
-        }
-    }
-    None
 }
 
 /// After `TextEdit` ran: open, refresh or close the completion session for
@@ -834,184 +720,6 @@ fn update_completion(doc: &mut Document, typed: &str, text_changed: bool) {
         }
     };
     doc.completion_wanted = Some(Trigger { cursor, character });
-}
-
-/// The suggestion list under (or above) the cursor. Returns the index of a
-/// clicked item.
-fn completion_list(
-    ui: &Ui,
-    popup_id: Id,
-    anchor: Rect,
-    session: &mut Session,
-    vis: &[usize],
-    theme: &Theme,
-    char_w: f32,
-) -> (Option<usize>, Rect) {
-    let pad = ui.spacing().button_padding;
-    let margin = ui.style().spacing.menu_margin;
-    let text_h = ui.ctx().fonts_mut(|f| f.row_height(&theme.font));
-    let row_h =
-        (text_h + 2.0 * pad.y).max(ui.spacing().interact_size.y) + ui.spacing().item_spacing.y;
-    let list_h = row_h * COMPLETION_ROWS.min(vis.len() as f32) + 12.0;
-    // Wide enough for the longest row (kind letter, label, detail), within limits.
-    let chars = vis
-        .iter()
-        .map(|&i| {
-            let it = &session.items[i];
-            1 + it.label.chars().count() + it.detail.chars().count()
-        })
-        .max()
-        .unwrap_or(0);
-    let width = (chars as f32 * char_w + 24.0 + 2.0 * pad.x + 16.0).clamp(240.0, 720.0);
-    // Shift left so the labels (after the kind letter) start at the word.
-    let text_offset = f32::from(margin.left) + pad.x + char_w + 8.0;
-    let below = anchor.bottom() + list_h <= ui.ctx().content_rect().bottom();
-    let (pos, pivot) = if below {
-        (
-            anchor.left_bottom() + Vec2::new(-text_offset, 2.0),
-            Align2::LEFT_TOP,
-        )
-    } else {
-        (
-            anchor.left_top() + Vec2::new(-text_offset, -2.0),
-            Align2::LEFT_BOTTOM,
-        )
-    };
-    let scroll = std::mem::take(&mut session.scroll_to_selected);
-    let mut clicked = None;
-    let area = egui::Area::new(popup_id)
-        .order(egui::Order::Foreground)
-        .fixed_pos(pos)
-        .pivot(pivot)
-        .show(ui.ctx(), |ui| {
-            egui::Frame::popup(ui.style()).show(ui, |ui| {
-                ui.set_width(width);
-                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                egui::ScrollArea::vertical()
-                    .max_height(row_h * COMPLETION_ROWS)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        for (n, &i) in vis.iter().enumerate() {
-                            let item = &session.items[i];
-                            let row = completion_row(ui, item, theme);
-                            let response = ui.add(
-                                egui::Button::selectable(n == session.selected, row)
-                                    .min_size(Vec2::new(ui.available_width(), 0.0)),
-                            );
-                            if n == session.selected && scroll {
-                                response.scroll_to_me(None);
-                            }
-                            if response.clicked() {
-                                clicked = Some(i);
-                            }
-                        }
-                    });
-            });
-        });
-    (clicked, area.response.rect)
-}
-
-/// The parameter hint: `gpio_put(uint gpio, bool value) -> void` with the
-/// parameter the cursor is on highlighted, plus the doc comment's summary
-/// and the active parameter's `\param` text. Labels line up with the call's name at `anchor`.
-fn signature_popup(ui: &Ui, id: Id, anchor: Rect, below: bool, sig: &Signature, theme: &Theme) {
-    let margin = f32::from(ui.style().spacing.menu_margin.left);
-    let (pos, pivot) = if below {
-        (
-            anchor.left_bottom() + Vec2::new(-margin, 2.0),
-            Align2::LEFT_TOP,
-        )
-    } else {
-        (
-            anchor.left_top() + Vec2::new(-margin, -2.0),
-            Align2::LEFT_BOTTOM,
-        )
-    };
-    egui::Area::new(id)
-        .order(egui::Order::Foreground)
-        .fixed_pos(pos)
-        .pivot(pivot)
-        .interactable(false)
-        .show(ui.ctx(), |ui| {
-            egui::Frame::popup(ui.style()).show(ui, |ui| {
-                ui.set_max_width(SIGNATURE_WIDTH);
-                let normal = egui::TextFormat {
-                    font_id: theme.font.clone(),
-                    color: ui.visuals().text_color(),
-                    ..Default::default()
-                };
-                let color = theme.color(highlight::Kind::Function);
-                let active = egui::TextFormat {
-                    color,
-                    underline: Stroke::new(1.0, color),
-                    ..normal.clone()
-                };
-                let label = &sig.label;
-                let mut job = egui::text::LayoutJob::default();
-                match sig.active_range() {
-                    Some(r) => {
-                        job.append(&label[..r.start], 0.0, normal.clone());
-                        job.append(&label[r.clone()], 0.0, active);
-                        job.append(&label[r.end..], 0.0, normal);
-                    }
-                    None => job.append(label, 0.0, normal),
-                }
-                job.wrap.max_width = SIGNATURE_WIDTH;
-                ui.label(job);
-                let shorten = |s: &str| match s.char_indices().nth(SIGNATURE_DOC_CHARS) {
-                    Some((cut, _)) => format!("{}...", &s[..cut]),
-                    None => s.to_string(),
-                };
-                if !sig.summary.is_empty() {
-                    ui.label(egui::RichText::new(shorten(&sig.summary)).weak());
-                }
-                if let Some((name, doc)) = sig.active_doc() {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0;
-                        ui.label(egui::RichText::new(format!("{name}: ")).color(color));
-                        ui.label(egui::RichText::new(shorten(doc)).weak());
-                    });
-                }
-            });
-        });
-}
-
-/// `f gpio_put(uint gpio, bool value)  void`, coloured like the code.
-fn completion_row(ui: &Ui, item: &completion::Item, theme: &Theme) -> egui::text::LayoutJob {
-    use completion::Kind as K;
-    let kind_color = theme.color(match item.kind {
-        K::Function => highlight::Kind::Function,
-        K::Type => highlight::Kind::Type,
-        K::Variable | K::Field => highlight::Kind::Property,
-        K::Constant => highlight::Kind::Constant,
-        K::Keyword => highlight::Kind::Keyword,
-        K::File | K::Folder => highlight::Kind::String,
-        K::Other => highlight::Kind::Preproc,
-    });
-    let fmt = |color: Color32| egui::TextFormat {
-        font_id: theme.font.clone(),
-        color,
-        ..Default::default()
-    };
-    let mut job = egui::text::LayoutJob::default();
-    job.append(item.kind.letter(), 0.0, fmt(kind_color));
-    job.append(&item.label, 8.0, fmt(ui.visuals().text_color()));
-    if !item.detail.is_empty() {
-        job.append(&item.detail, 16.0, fmt(ui.visuals().weak_text_color()));
-    }
-    job
-}
-
-fn severity_label(d: &Diagnostic) -> &'static str {
-    if d.is_include_error() {
-        return "include error:";
-    }
-    match d.severity {
-        Severity::Error => "error:",
-        Severity::Warning => "warning:",
-        Severity::Information => "info:",
-        Severity::Hint => "hint:",
-    }
 }
 
 /// Galley-relative rectangles (one per line) covering a diagnostic's range.

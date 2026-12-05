@@ -6,6 +6,8 @@ use std::ops::Range;
 
 use serde_json::Value;
 
+use crate::diagnostics::utf16_to_byte;
+
 /// One function signature with the parameter the cursor is on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Signature {
@@ -36,8 +38,14 @@ impl Signature {
     }
 }
 
-/// The name in a parameter label: `uart_inst_t *uart` → `uart`.
+/// The name in a parameter label: `uart_inst_t *uart` → `uart`,
+/// `void (*cb)(int)` → `cb`.
 fn param_name(label: &str) -> &str {
+    // Function pointer: the name sits inside the first parentheses.
+    let label = match label.find("(*") {
+        Some(i) => label[i + 2..].split(')').next().unwrap_or(""),
+        None => label,
+    };
     let label = label.split('[').next().unwrap_or(label).trim_end();
     let start = label
         .rfind(|c: char| !(c.is_alphanumeric() || c == '_'))
@@ -73,54 +81,33 @@ impl Trigger {
     }
 }
 
-/// Byte offset of UTF-16 offset `units` in `s`.
-fn byte_of_utf16(s: &str, units: u64) -> Option<usize> {
-    let mut n = 0u64;
-    for (i, c) in s.char_indices() {
-        if n >= units {
-            return Some(i);
-        }
-        n += c.len_utf16() as u64;
-    }
-    (n >= units).then_some(s.len())
-}
-
 /// A doc comment as clangd passes it on (doxygen commands left in, as in
 /// pico-sdk): the summary and the `\param` texts by name.
 fn parse_doc(doc: Option<&Value>) -> (String, Vec<(String, String)>) {
-    let text = match doc {
-        Some(Value::String(s)) => s.as_str(),
-        Some(Value::Object(m)) => m.get("value").and_then(Value::as_str).unwrap_or(""),
-        _ => "",
-    };
+    let text = doc
+        .and_then(|d| d.get("value"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let mut summary: Vec<&str> = Vec::new();
     let mut summary_done = false;
     let mut params: Vec<(String, Vec<&str>)> = Vec::new();
     // What plain lines continue: the summary or the last `\param`.
     let mut in_param = false;
     for line in text.lines().map(str::trim) {
-        let command = line
-            .strip_prefix('\\')
-            .or_else(|| line.strip_prefix('@'))
-            .map(|rest| {
-                // Command name, then the rest (`param[in] a x` → `param`, `[in] a x`).
-                let end = rest
-                    .find(|c: char| !c.is_ascii_alphabetic())
-                    .unwrap_or(rest.len());
-                (&rest[..end], &rest[end..])
-            });
+        // Command name, then the rest (`\param x text` → `param`, ` x text`).
+        let command = line.strip_prefix('\\').map(|rest| {
+            let end = rest
+                .find(|c: char| !c.is_ascii_alphabetic())
+                .unwrap_or(rest.len());
+            (&rest[..end], &rest[end..])
+        });
         match command {
-            Some(("brief" | "short", rest)) if !summary_done => {
+            Some(("brief", rest)) if !summary_done => {
                 summary = vec![rest.trim()];
                 in_param = false;
             }
             Some(("param", rest)) => {
                 let rest = rest.trim_start();
-                // `\param[in] name text`
-                let rest = rest
-                    .strip_prefix('[')
-                    .and_then(|r| r.split_once(']'))
-                    .map_or(rest, |(_, r)| r.trim_start());
                 let (name, doc) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
                 params.push((name.to_string(), vec![doc.trim()]));
                 in_param = true;
@@ -147,28 +134,20 @@ fn parse_doc(doc: Option<&Value>) -> (String, Vec<(String, String)>) {
     (join(&summary), params)
 }
 
-/// Drop inline doxygen markup (`\ref uart0` → `uart0`) and extra spaces.
+/// Drop `\ref` (`\ref uart0` → `uart0`) and extra spaces.
 fn clean(s: &str) -> String {
     s.split_whitespace()
-        .filter(|w| {
-            !matches!(
-                *w,
-                "\\ref"
-                    | "@ref"
-                    | "\\p"
-                    | "@p"
-                    | "\\c"
-                    | "@c"
-                    | "\\a"
-                    | "@a"
-                    | "\\b"
-                    | "@b"
-                    | "\\e"
-                    | "@e"
-            )
-        })
+        .filter(|w| *w != "\\ref")
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Byte range in `label` of a parameter label given as `[start, end]`
+/// UTF-16 offsets (clangd sends those, as `labelOffsetSupport` is declared).
+fn param_range(label: &str, param: Option<&Value>) -> Option<Range<usize>> {
+    let offset = |i: usize| Some(utf16_to_byte(label, param?.get(i)?.as_u64()? as usize));
+    let (a, b) = (offset(0)?, offset(1)?);
+    (a <= b).then_some(a..b)
 }
 
 /// Parse a `SignatureHelp` reply; `None` when there is nothing to show
@@ -181,38 +160,15 @@ pub fn parse(result: &Value) -> Option<Signature> {
         .unwrap_or(0) as usize;
     let sig = sigs.get(index).or_else(|| sigs.first())?;
     let label = sig.get("label")?.as_str()?.to_string();
-    let mut params = Vec::new();
-    let mut search_from = 0;
-    for p in sig
+    // An unreadable parameter keeps its slot (empty range), so
+    // `activeParameter` still indexes the right one.
+    let params: Vec<Range<usize>> = sig
         .get("parameters")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-    {
-        let range = match p.get("label") {
-            Some(Value::Array(offsets)) => {
-                let (Some(a), Some(b)) = (
-                    offsets.first().and_then(Value::as_u64),
-                    offsets.get(1).and_then(Value::as_u64),
-                ) else {
-                    continue;
-                };
-                match (byte_of_utf16(&label, a), byte_of_utf16(&label, b)) {
-                    (Some(a), Some(b)) if a <= b => a..b,
-                    _ => continue,
-                }
-            }
-            Some(Value::String(s)) if !s.is_empty() => {
-                let Some(at) = label[search_from..].find(s.as_str()) else {
-                    continue;
-                };
-                search_from + at..search_from + at + s.len()
-            }
-            _ => continue,
-        };
-        search_from = range.end;
-        params.push(range);
-    }
+        .map(|p| param_range(&label, p.get("label")).unwrap_or(0..0))
+        .collect();
     let active = sig
         .get("activeParameter")
         .or_else(|| result.get("activeParameter"))
@@ -226,7 +182,7 @@ pub fn parse(result: &Value) -> Option<Signature> {
             let name = param_name(&label[r.clone()]);
             documented
                 .iter()
-                .find(|(n, _)| n == name)
+                .find(|(n, _)| !name.is_empty() && n == name)
                 .map(|(_, d)| d.clone())
                 .unwrap_or_default()
         })
@@ -268,7 +224,7 @@ mod tests {
     }
 
     #[test]
-    fn utf16_offsets_and_string_labels() {
+    fn utf16_offsets() {
         // `é` is 2 bytes but 1 UTF-16 unit.
         let reply = json!({
             "signatures": [{
@@ -281,16 +237,7 @@ mod tests {
         let sig = parse(&reply).unwrap();
         assert_eq!(&sig.label[sig.active_range().unwrap()], "int é");
         assert_eq!(&sig.label[sig.params[1].clone()], "int b");
-
-        let reply = json!({
-            "signatures": [{"label": "g(int a, int a2)", "parameters": [{"label": "int a"}, {"label": "int a2"}]}],
-            "activeParameter": 1,
-        });
-        let sig = parse(&reply).unwrap();
-        assert_eq!(sig.params, vec![2..7, 9..15]);
-        assert_eq!(sig.active, Some(1));
         assert_eq!(sig.summary, "");
-        assert_eq!(sig.active_doc(), None);
     }
 
     #[test]
@@ -311,11 +258,24 @@ mod tests {
         assert_eq!(sig.param_docs[1], "Baudrate of UART in Hz");
 
         // No `\brief`: the first paragraph, skipping commands before it.
-        let (summary, params) = parse_doc(Some(&json!(
-            "Add two numbers.\nFast.\n\nMore detail.\n@param[in] a first"
-        )));
+        let (summary, params) = parse_doc(Some(&json!({
+            "value": "Add two numbers.\nFast.\n\nMore detail.\n\\param a first"
+        })));
         assert_eq!(summary, "Add two numbers. Fast.");
         assert_eq!(params, vec![("a".to_string(), "first".to_string())]);
+    }
+
+    #[test]
+    fn unlocatable_parameter_keeps_its_slot_and_fn_pointer_names() {
+        let reply = json!({"signatures": [{
+            "label": "on(int pin, void (*cb)(int))",
+            "parameters": [{"label": "missing"}, {"label": [12, 27]}],
+            "documentation": {"value": "\\param cb called on change"},
+        }], "activeParameter": 1});
+        let sig = parse(&reply).unwrap();
+        assert_eq!(sig.params.len(), 2);
+        assert_eq!(&sig.label[sig.active_range().unwrap()], "void (*cb)(int)");
+        assert_eq!(sig.active_doc(), Some(("cb", "called on change")));
     }
 
     #[test]

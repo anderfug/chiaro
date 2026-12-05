@@ -49,7 +49,7 @@ cargo run --release -- ~/code/my-pico-project main.c     # ...and open files in 
 
 Started without a folder, cthrough reopens the last project you had open, if it still exists.
 
-Or use **File → Open Folder…** (⌘/Ctrl+O). **File → Open Recent** lists the last 8 projects, newest first. The project already open is greyed out, and so is a folder that no longer exists, marked "(missing)". *Clear Recent* empties the list. Opening another project closes all tabs, so if files have unsaved changes it asks first: *Save all and open*, *Open without saving* or *Cancel*. Menu items show their shortcuts.
+Or use **File → Open Folder…** (⌘/Ctrl+O). **File → Open Recent** lists the last 8 projects, newest first. *Clear Recent* empties the list. Opening another project closes all tabs, so if files have unsaved changes it asks first: *Save all and open*, *Open without saving* or *Cancel*. Menu items show their shortcuts.
 
 **Settings → Theme**: *Follow system* (default), *Dark mode* or *Light mode*. The choice is saved as `theme = …` in `config.toml` (see [Configuration](#configuration-optional)).
 
@@ -76,10 +76,10 @@ Indentation always uses spaces: 2 per level, or `tab_width` from the config.
 Reindent puts code at brace depth, plus one level for statements after a braceless `if`/`else`/`for`/`while`/`do`. `case` labels sit one level inside `switch`, their statements one more. Blank lines are emptied. Left as written:
 - preprocessor lines and macro bodies
 - lines inside a multi-line `( … )` (aligned parameters)
-- statement continuations (`| x`, `? a : b`, `= {1, 2,` with aligned rows)
-- string continuations
+- statement continuations (`| x`, `? a : b`)
+- the lines after the first line of a block comment
 
-Block-comment lines move along with the line that opens the comment. The bodies of `extern "C" {` and `namespace x {` are not indented. It only changes leading whitespace and can be undone with ⌘/Ctrl+Z.
+It only changes leading whitespace and can be undone with ⌘/Ctrl+Z.
 
 ### Completion
 
@@ -150,7 +150,7 @@ tab_width = 2                                # spaces per indent level
 theme = "system"                             # system | dark | light (the Settings menu writes this)
 ```
 
-cthrough only ever changes the `theme` line here, when you pick a theme in the Settings menu. Your comments and other settings stay exactly as written, and a file with a syntax error is left alone (the status bar says the theme wasn't saved). If there is no file yet, picking a theme creates it.
+cthrough only ever changes the `theme` line here, when you pick a theme in the Settings menu (the line is added at the top if missing). Your comments and other settings stay as written. If there is no file yet, picking a theme creates it.
 
 The recent projects are kept separately, in `history.toml` in the data folder: `~/.local/share/cthrough/history.toml` on Linux, next to `config.toml` on macOS. cthrough writes that one itself.
 
@@ -163,9 +163,11 @@ It's meant for simple Makefiles: compiler lines must appear in `make -n` output 
 ```
 src/
   main.rs          entry point, CLI args
-  app.rs           window layout, tabs, menus, clangd lifecycle, CMake configure job
-  editor.rs        code editor widget: TextEdit + highlighting + gutter + squiggles + diagnostic popup,
-                   completion keys, ghost text, suggestion list and parameter hint
+  app/             App state and layout (mod.rs), clangd glue (clangd.rs), CMake/Makefile
+                   configure step (configure.rs), menus/panels/dialogs/tabs (ui.rs), UI tests
+  editor/          code editor widget: TextEdit + highlighting + gutter + squiggles, completion
+                   keys, ghost text (mod.rs); diagnostic popup, suggestion list, parameter hint
+                   (popups.rs)
   completion.rs    clangd completion replies → suggestions; ranking, filtering, accepting, ghost text
   symbols.rs       names declared in the project's files (tree-sitter), for ranking
   signature.rs     clangd signature help replies → parameter hint (incl. doxygen \brief/\param)
@@ -179,7 +181,7 @@ src/
   toolchain.rs     finding clangd / cmake / make / arm-none-eabi-gcc on Linux & macOS
   config.rs        config file
   lsp/transport.rs JSON-RPC framing over clangd's stdio
-  lsp/client.rs    generic LSP client (requests, notifications, progress)
+  lsp/client.rs    generic LSP client (requests, notifications)
 fixtures/
   host-c11/        plain C11 CMake project (no ARM toolchain needed)
   pico-blink/      pico-sdk blink (CMAKE_C_STANDARD 11) with a deliberately missing header
@@ -194,7 +196,7 @@ cargo test
 
 - Unit tests: LSP framing, UTF-16 mapping, include-error detection, highlighting, and the `make -n` parser (cd, line continuations, nested make, ccache, cross compilers), indentation (Enter, Tab, `}`, reindent of blocks, switch, braceless ifs, macros, continuations), completion (parsing clangd replies, ranking project symbols first, filtering, accepting, ghost text), project symbol scanning, and signature help (parameter ranges, doxygen docs). The parser is also run against real `make` on the fixture.
 - An LSP integration test runs against a real clangd, if one is on `PATH`.
-- Thirteen headless UI tests use egui_kittest: open a file from the tree, type, check the `•` marker, save with Ctrl+S, see the include error appear and clear, get the unsaved-changes prompt, generate the compile database for a Makefile project, type with smart indent and reindent with both shortcuts, switch dark/light in the Settings menu, and complete with real clangd: `clamp_` + Tab → `clamp_i32()`, struct fields after `.`, `#include "ut` → `util.h`, Esc closes; a project function ranked above `printf`; and the parameter hint after Tab, moving with commas, closed by Esc and by leaving the call; and the diagnostic popup staying open while hovered, with its text selected and copied; the theme written to `config.toml` with its comments kept, the recent projects in `history.toml` with Open Recent switching projects, the last project reopening at start (a project argument wins, deleted folders skipped); and the unsaved-changes prompt when switching.
+- Eleven headless UI tests use egui_kittest: open a file from the tree, type, check the `•` marker, save with Ctrl+S, see the include error appear and clear, get the unsaved-changes prompt, generate the compile database for a Makefile project, type with smart indent and reindent with both shortcuts, switch dark/light in the Settings menu, and complete with real clangd: `clamp_` + Tab → `clamp_i32()`, struct fields after `.`, `#include "ut` → `util.h`, Esc closes; a project function ranked above `printf`; and the parameter hint after Tab, moving with commas, closed by Esc and by leaving the call; and the diagnostic popup staying open while hovered, with its text selected and copied; the theme written to `config.toml` with its comments kept, the recent projects in `history.toml` with Open Recent switching projects, the last project reopening at start (a project argument wins); and the unsaved-changes prompt when switching.
 
 Dev aids for scripted checks:
 - `CTHROUGH_SCREENSHOT=out.ppm` saves a screenshot after `CTHROUGH_SCREENSHOT_DELAY_MS` and quits.

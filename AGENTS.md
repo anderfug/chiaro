@@ -13,6 +13,7 @@ A lightweight desktop editor for **C11 microcontroller projects**, mainly the
   - code intelligence from clangd: diagnostics, completion, parameter hints, and next navigation
   - later, git awareness
 - **Out of scope:** build and flash buttons. The user builds and flashes from a separate terminal. CMake/Makefile files are read only to produce `compile_commands.json` for clangd.
+- **It's a private hobby project:** prefer short, readable code over production-grade robustness. Don't add atomic writes, defensive handling of states that can't really happen, guards against races nobody would notice, or polish logic. Fix a race only if it causes a visible bug (like the stale signature reply or the fallback completion). Keep data safety (the unsaved-changes prompts).
 
 ## Platforms
 
@@ -39,12 +40,17 @@ A lightweight desktop editor for **C11 microcontroller projects**, mainly the
 ```
 src/
   main.rs          entry; CLI: cthrough [PROJECT_DIR] [FILES...] (no dir → last project)
-  app.rs           App state/layout, egui_dock tabs, menus, banners, dialogs; clangd lifecycle,
-                   debounced didChange (300 ms), DIAGNOSTICS_HOLD (2000 ms); completion/signature
-                   requests; CMake/Makefile configure job; project switching + history
-  editor.rs        TextEdit + highlight layouter; gutter in the left margin; squiggles;
-                   diagnostic popup; completion keys/ghost text/list; parameter hint;
-                   indent key interception
+  app/mod.rs       App state, new, frame layout (eframe::App::ui), project switching +
+                   history, open/save/close docs, shortcuts
+  app/clangd.rs    clangd lifecycle, debounced didChange (300 ms), DIAGNOSTICS_HOLD (2000 ms),
+                   completion/signature requests and replies
+  app/configure.rs BuildSystem; CMake / Makefile configure job (one background thread)
+  app/ui.rs        menus, banner, status bar, file tree, log panel, unsaved-changes dialogs,
+                   egui_dock TabViewer
+  app/tests.rs     egui_kittest UI tests
+  editor/mod.rs    TextEdit + highlight layouter; gutter in the left margin; squiggles;
+                   diagnostic hover logic; completion keys/ghost text; indent key interception
+  editor/popups.rs diagnostic popup, completion list, parameter hint
   completion.rs    pure: parse clangd completion replies, project-first ranking, fuzzy
                    refilter, accept (`()` for functions), ghost suffix; Session/Trigger
   signature.rs     pure: parse signature help (UTF-16 label offsets → bytes, active param),
@@ -59,11 +65,12 @@ src/
   makedb.rs        `make -n` dry run → <root>/compile_commands.json; compilers_in_db()
   toolchain.rs     find clangd/cmake/make/arm-none-eabi-gcc (--version check), query-driver
                    globs, macOS login-shell env import
-  config.rs        config.toml (read; save_theme edits in place via toml_edit); write_atomic
+  config.rs        config.toml (read; save_theme rewrites only the `theme` line); load_toml
   history.rs       history.toml: recent projects (RECENT_MAX = 8), last_project()
   lsp/transport.rs Content-Length framing; reader/writer/stderr threads
-  lsp/client.rs    generic client: request ids → method, notifications, progress, server
+  lsp/client.rs    generic client: request ids, notifications, null replies to server
                    requests; initialize declares completion, signatureHelp, hover, definition
+  testutil.rs      (tests only) self-deleting TempDir, fixture copies
 fixtures/host-c11   plain C11 CMake project (no ARM toolchain needed)
 fixtures/pico-blink pico-sdk blink with a deliberately missing header
 fixtures/make-c99   plain Makefile project, deliberately missing header
@@ -155,15 +162,15 @@ Dev hooks for scripted checks:
   - It's its own `Area`, with state `DiagHover` in egui temp data. It opens after `tooltip_delay` resting on a squiggle or gutter hit box, at a fixed spot below it, showing a snapshot of the messages.
   - It stays open within `DIAG_POPUP_SLACK` of the popup or its target, or during a selection drag that started inside. It closes on typing.
   - TextEdit ignores Copy when its selection is empty, so ⌘/Ctrl+C copies the label selection.
-- **Parameter hint:** a non-interactive `Area` above the cursor row (below if the completion list flipped above), x aligned with the call's name (`call_name_start`).
+- **Parameter hint:** a non-interactive `Area` above the cursor (below if the completion list flipped above).
 
 ### clangd / LSP
 - **Paths:** documents are matched to server URIs by **canonical** path. The project path may go through a symlink, so compare canonical paths.
 - **Request pattern** (completion, signature help):
   - The editor sets `Document::*_wanted`.
-  - `App::request_*` sends it with one request in flight (`completion_req`/`signature_req`); newer wants overwrite.
+  - `App::request_*` sends it with one request in flight (`completion_req`/`signature_req`); newer wants overwrite. Replies (`LspEvent::Response`) are matched by those ids only.
   - It waits until clangd is ready.
-  - `send_pending_change` flushes didChange first, bypassing the 300 ms debounce; the diagnostics hold still applies.
+  - `request_at` calls `send_pending_change`, which flushes didChange first, bypassing the 300 ms debounce; the diagnostics hold still applies.
 - **Completion:**
   - `update_completion` opens, refreshes or closes the `Session` from this frame's `Event::Text`.
   - clangd fuzzy-matches (`gpio_p` → `check_gpio_param`), so the local refilter is a subsequence match too.
@@ -172,11 +179,12 @@ Dev hooks for scripted checks:
 - **Ranking:** clangd doesn't say which header a suggestion comes from, so `symbols.rs` collects names *declared* in project files (file-tree filters, > 1 MB skipped), plus the current doc's unsaved names (`Document::declared_names`, cached by hash).
   - Ranking by "included with quotes" was rejected, because pico-sdk is included with `""` too.
   - The partition happens before truncating to `MAX_ITEMS`.
-  - Rescans happen on open and on watcher add/remove/rename; a save updates that file's entry.
+  - Rescans happen on open and on watcher add/remove/rename (a new scan replaces the receiver of a running one); a save updates that file's entry.
 - **Signature help:**
   - Requested when `(`/`,` is typed, after a *function* was accepted (cursor right after its `(`), and on every text change or cursor move while the hint shows.
   - clangd answers `null` outside a call, which closes the hint, so there's no paren matching of our own.
-  - Capabilities declare `labelOffsetSupport` and `activeParameterSupport`.
+  - A reply whose cursor or document version is stale is dropped, and re-requested if a hint is showing.
+  - Capabilities declare `labelOffsetSupport` (so parameter labels are always offsets; string labels aren't handled) and `activeParameterSupport`.
   - pico-sdk docs arrive as raw doxygen (`\brief`, `\ingroup`, `\param`); `signature::parse_doc` cleans them up.
 - **"(fix available)"** is appended by clangd itself whenever it has a fix-it. The edits only arrive with `publishDiagnostics.codeActionsInline: true` (checked with clangd 21: `insert ';'`, `remove #include directive`) or via `textDocument/codeAction`. Not used yet; see the roadmap.
 - **unused-includes on `pico/stdlib.h`** is a false positive: it's an umbrella header without IWYU export pragmas. Users can silence it with a `.clangd` `Diagnostics: Includes: IgnoreHeader`.
@@ -188,17 +196,16 @@ Dev hooks for scripted checks:
   - braceless control headers +1
 - **Left alone:**
   - preprocessor lines and continuations
+  - block-comment continuation lines
   - `paren_depth > 0`
-  - statement continuations: the previous code line doesn't end in `; { } :`, or ends in `,` inside a brace opened mid-line
-  - string continuations
-  - braces opened on `extern`/`namespace` lines don't indent
+  - statement continuations: the previous code line doesn't end in `; { } : ,`
 - Keep `reindent(reindent(x)) == reindent(x)`.
 - **Auto-close on Enter** adds `}` only when the `{` ends the line, is a code brace (per `scan`), and the file's brace balance is > 0.
 - `close_brace` steps over a lone `}` on the next line when the balance is ≤ 0, so a habitual `}` isn't doubled.
 
 ### Config, history, theme
 - **Theme:**
-  - `App::new` applies `cfg.theme`. The Settings menu calls `Config::save_theme`, which edits `config.toml` in place with `toml_edit`: only the theme value changes, a trailing comment on that line is kept, and an invalid file is never rewritten (the error goes to the status bar).
+  - `App::new` applies `cfg.theme`. The Settings menu calls `Config::save_theme`, which replaces the top-level `theme = …` line of `config.toml` (or adds it at the top, before any `[table]`); everything else stays as written.
   - `App::ui` rebuilds `highlight::Theme` when `dark_mode` changes, and the layout cache key includes `theme.dark`.
   - egui_kittest forces its own theme after `App::new`, so tests can't check the theme applied at startup.
 - **History:**
@@ -217,6 +224,7 @@ Dev hooks for scripted checks:
 
 ### Tests
 - UI tests (egui_kittest) and the clangd integration test skip their LSP parts when clangd isn't on `PATH`.
-- Give each test its own temp dir; tests run in parallel.
+- Give each test its own temp dir; tests run in parallel. Use `testutil::TempDir::new(name)` or `TempDir::fixture(name, "host-c11")`: it's removed on drop, even when the test panics.
+- App UI tests share helpers in `app/tests.rs` (`project`, `app_on`, `clangd_app`, `step_until`, `type_text`, ...); `step_until` returns whether the condition held, so assert on it.
 - **Never** use `Config::load()` / `History::load()` in tests. Use `Config::default()` / `History::in_memory()`, or `load_from(temp path)`, so the user's files are never written.
 - **For timing-sensitive clangd tests,** check that a test fails without the feature (a control run). The ranking test uses `pump_ready` vs `printf` because clangd alone puts `printf` first.

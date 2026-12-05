@@ -27,21 +27,12 @@ impl History {
 
     /// The user's history (empty if there is none yet).
     pub fn load() -> Self {
-        match Self::default_path() {
-            Some(path) => Self::load_from(path),
-            None => Self::in_memory(),
-        }
+        Self::default_path().map_or_else(Self::in_memory, Self::load_from)
     }
 
     /// History stored in `path`; empty if it is missing or invalid.
     pub fn load_from(path: PathBuf) -> Self {
-        let mut history = match std::fs::read_to_string(&path) {
-            Ok(text) => toml::from_str(&text).unwrap_or_else(|e| {
-                log::warn!("ignoring invalid {}: {e}", path.display());
-                Self::default()
-            }),
-            Err(_) => Self::default(),
-        };
+        let mut history: Self = crate::config::load_toml(&path);
         history.recent.truncate(RECENT_MAX);
         history.path = Some(path);
         history
@@ -68,10 +59,11 @@ impl History {
     /// Write the history. Failures are only logged.
     pub fn save(&self) {
         let Some(path) = &self.path else { return };
-        let result = toml::to_string(self)
-            .map_err(std::io::Error::other)
-            .and_then(|text| crate::config::write_atomic(path, &text));
-        if let Err(e) = result {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let text = toml::to_string(self).unwrap_or_default();
+        if let Err(e) = std::fs::write(path, text) {
             log::warn!("cannot save {}: {e}", path.display());
         }
     }
@@ -80,13 +72,7 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn temp_file(name: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("cthrough-history-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        dir.join("sub/history.toml")
-    }
+    use crate::testutil::TempDir;
 
     #[test]
     fn recent_list_is_deduplicated_newest_first_and_capped() {
@@ -103,37 +89,38 @@ mod tests {
 
     #[test]
     fn saves_and_loads_back() {
-        let path = temp_file("roundtrip");
+        let dir = TempDir::new("history-roundtrip");
+        let path = dir.join("sub/history.toml");
         let mut h = History::load_from(path.clone());
         assert!(h.recent.is_empty());
         h.add_recent(Path::new("/nonexistent/a"));
         h.add_recent(Path::new("/nonexistent/b"));
         h.save();
-        let back = History::load_from(path.clone());
+        let back = History::load_from(path);
         assert_eq!(
             back.recent,
             [Path::new("/nonexistent/b"), Path::new("/nonexistent/a")]
         );
-        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
     }
 
     #[test]
     fn last_project_skips_missing_folders() {
+        let dir = TempDir::new("history-last");
         let mut h = History::in_memory();
-        let tmp = std::env::temp_dir();
-        h.add_recent(&tmp);
+        h.add_recent(&dir);
         h.add_recent(Path::new("/nonexistent/gone"));
-        assert_eq!(h.last_project(), Some(std::fs::canonicalize(&tmp).unwrap()));
+        assert_eq!(
+            h.last_project(),
+            Some(std::fs::canonicalize(&*dir).unwrap())
+        );
         assert_eq!(History::in_memory().last_project(), None);
     }
 
     #[test]
     fn garbage_file_gives_empty_history_and_in_memory_never_writes() {
-        let path = temp_file("garbage");
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, "recent = 42\n[[[").unwrap();
-        assert!(History::load_from(path.clone()).recent.is_empty());
-        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+        let dir = TempDir::new("history-garbage");
+        let path = dir.write("history.toml", "recent = 42\n[[[");
+        assert!(History::load_from(path).recent.is_empty());
 
         let mut h = History::in_memory();
         h.add_recent(Path::new("/nonexistent/x"));

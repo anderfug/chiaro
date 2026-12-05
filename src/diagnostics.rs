@@ -27,7 +27,6 @@ pub struct Diagnostic {
     pub severity: Severity,
     pub message: String,
     pub code: Option<String>,
-    pub source: Option<String>,
 }
 
 impl Diagnostic {
@@ -56,7 +55,6 @@ impl Diagnostic {
             severity,
             message: v.get("message")?.as_str()?.to_string(),
             code,
-            source: v.get("source").and_then(Value::as_str).map(str::to_string),
         })
     }
 
@@ -68,6 +66,18 @@ impl Diagnostic {
         let m = self.message.to_ascii_lowercase();
         m.contains("file not found") && (m.starts_with('\'') || m.contains("include"))
     }
+}
+
+/// Byte offset of UTF-16 offset `units` in `s` (clamped to its end).
+pub fn utf16_to_byte(s: &str, units: usize) -> usize {
+    let mut n = 0;
+    for (i, c) in s.char_indices() {
+        if n >= units {
+            return i;
+        }
+        n += c.len_utf16();
+    }
+    s.len()
 }
 
 /// Byte offsets of each line start, for fast position conversion.
@@ -119,18 +129,10 @@ impl LineIndex {
             return self.len;
         }
         let range = self.line_range(text, line);
-        let mut units = 0u32;
-        for (i, ch) in text[range.clone()].char_indices() {
-            if units >= pos.character {
-                return range.start + i;
-            }
-            units += ch.len_utf16() as u32;
-        }
-        range.end
+        range.start + utf16_to_byte(&text[range], pos.character as usize)
     }
 
     /// Byte offset -> LSP position (for requests such as completion).
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn lsp_of(&self, text: &str, byte: usize) -> LspPos {
         let byte = byte.min(self.len);
         let line = self.line_of(byte);

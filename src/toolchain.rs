@@ -10,7 +10,6 @@ pub struct Toolchain {
     pub clangd: Option<PathBuf>,
     pub cmake: Option<PathBuf>,
     pub make: Option<PathBuf>,
-    pub arm_gcc: Option<PathBuf>,
     pub query_driver: String,
 }
 
@@ -28,7 +27,6 @@ impl Toolchain {
             clangd,
             cmake,
             make,
-            arm_gcc,
             query_driver,
         };
         log::info!("toolchain: {tc:?}");

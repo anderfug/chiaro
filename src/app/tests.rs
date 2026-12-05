@@ -1,0 +1,648 @@
+use super::ui::folder_name;
+use super::*;
+use crate::testutil::TempDir;
+use egui::accesskit::Role;
+use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
+use std::time::Instant;
+
+// ------------------------------------------------------------ helpers
+
+/// A fresh copy of the host-c11 fixture plus extra `files`.
+fn project(name: &str, files: &[(&str, &str)]) -> TempDir {
+    let dir = TempDir::fixture(name, "host-c11");
+    for (rel, text) in files {
+        dir.write(rel, text);
+    }
+    dir
+}
+
+/// The app on `root` with `files` open in tabs, after a few frames.
+fn app(
+    cfg: Config,
+    history: History,
+    root: Option<&Path>,
+    files: &[&str],
+) -> Harness<'static, App> {
+    let root = root.map(Path::to_path_buf);
+    let files: Vec<PathBuf> = files.iter().map(PathBuf::from).collect();
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(1200.0, 800.0))
+        .build_eframe(move |cc| App::new(cc, cfg, history, root, files));
+    harness.run_steps(3);
+    harness
+}
+
+/// The app on `root` with nothing persisted (the usual case).
+fn app_on(root: &Path, files: &[&str]) -> Harness<'static, App> {
+    app(Config::default(), History::in_memory(), Some(root), files)
+}
+
+/// The app with `src/demo.c` of a new host-c11 copy open and focused,
+/// or `None` when there is no clangd (the test then skips).
+fn clangd_app(name: &str, files: &[(&str, &str)]) -> Option<(TempDir, Harness<'static, App>)> {
+    let dir = project(name, files);
+    let mut harness = app_on(&dir, &["src/demo.c"]);
+    if harness.state().tc.clangd.is_none() {
+        eprintln!("clangd not found; skipping");
+        return None;
+    }
+    focus_editor(&mut harness);
+    Some((dir, harness))
+}
+
+fn step_until(
+    harness: &mut Harness<'_, App>,
+    secs: u64,
+    mut done: impl FnMut(&Harness<'_, App>) -> bool,
+) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    while Instant::now() < deadline {
+        harness.step();
+        if done(harness) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    false
+}
+
+/// The only open document.
+fn the_doc(app: &App) -> &Document {
+    app.docs.values().next().expect("a document is open")
+}
+
+fn text(harness: &Harness<'_, App>) -> String {
+    the_doc(harness.state()).text.clone()
+}
+
+fn focus_editor(harness: &mut Harness<'_, App>) {
+    harness.get_by_role(Role::MultilineTextInput).focus();
+    harness.run_steps(2);
+}
+
+fn type_text(harness: &mut Harness<'_, App>, text: &str) {
+    harness
+        .get_by_role(Role::MultilineTextInput)
+        .type_text(text);
+    harness.run_steps(1);
+}
+
+/// Does the open completion list contain `name`?
+fn suggests(app: &App, name: &str) -> bool {
+    the_doc(app)
+        .completion
+        .as_ref()
+        .is_some_and(|s| s.items.iter().any(|i| i.insert == name))
+}
+
+fn canonical(p: &Path) -> PathBuf {
+    std::fs::canonicalize(p).unwrap()
+}
+
+fn open_recent_menu(harness: &mut Harness<'_, App>) {
+    harness.get_by_label("File").click();
+    harness.run_steps(2);
+    harness.get_by_label("Open Recent").click();
+    harness.run_steps(2);
+}
+
+// ------------------------------------------------- files, tabs, saving
+
+#[test]
+fn open_edit_save_and_diagnose() {
+    let dir = project("edit", &[]);
+    let mut harness = app_on(&dir, &[]);
+
+    // Open src/main.c through the file tree.
+    harness.get_by_label_contains("src").click();
+    harness.run_steps(3);
+    harness.get_by_label_contains("main.c").click();
+    harness.run_steps(3);
+    assert_eq!(harness.state().docs.len(), 1, "main.c open in a tab");
+
+    // Typing marks the tab dirty.
+    focus_editor(&mut harness);
+    type_text(&mut harness, "/* edited */");
+    harness.run_steps(2);
+    assert!(text(&harness).contains("/* edited */"));
+    assert!(the_doc(harness.state()).dirty);
+    assert!(harness.query_by_label_contains("main.c •").is_some());
+
+    // Cmd/Ctrl+S saves to disk and clears the marker.
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::S);
+    harness.run_steps(3);
+    let on_disk = std::fs::read_to_string(dir.join("src/main.c")).unwrap();
+    assert!(on_disk.contains("/* edited */"));
+    assert!(!the_doc(harness.state()).dirty);
+    assert!(harness.query_by_label_contains("main.c •").is_none());
+
+    // With clangd: the missing header is diagnosed, and removing it
+    // (debounced didChange) clears the include error.
+    if harness.state().tc.clangd.is_none() {
+        eprintln!("clangd not found; skipping diagnostics part");
+        return;
+    }
+    let has_include_error = |h: &Harness<'_, App>| {
+        the_doc(h.state())
+            .diagnostics
+            .iter()
+            .any(|d| d.is_include_error())
+    };
+    assert!(step_until(&mut harness, 20, has_include_error));
+    {
+        let doc = harness.state_mut().docs.values_mut().next().unwrap();
+        doc.text = doc.text.replace("#include \"nope.h\"", "");
+        doc.mark_edited();
+    }
+    assert!(
+        step_until(&mut harness, 20, |h| !has_include_error(h)),
+        "include error clears after didChange"
+    );
+}
+
+#[test]
+fn closing_dirty_tab_asks_first() {
+    let dir = project("close", &[]);
+    let mut harness = app_on(&dir, &["src/util.c"]);
+    focus_editor(&mut harness);
+    type_text(&mut harness, "x");
+
+    // Cmd/Ctrl+W on a dirty tab asks instead of closing.
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::W);
+    harness.run_steps(3);
+    assert_eq!(harness.state().docs.len(), 1);
+    assert!(
+        harness
+            .query_by_label_contains("Save changes to util.c")
+            .is_some()
+    );
+
+    harness.get_by_label("Don't save").click();
+    harness.run_steps(3);
+    assert!(harness.state().docs.is_empty(), "closed after Don't save");
+    let on_disk = std::fs::read_to_string(dir.join("src/util.c")).unwrap();
+    assert!(!on_disk.starts_with('x'), "discarded edit not written");
+}
+
+#[test]
+fn makefile_project_generates_compile_db() {
+    let dir = TempDir::fixture("make", "make-c99");
+    let mut harness = app_on(&dir, &[]);
+    if harness.state().tc.make.is_none() {
+        eprintln!("make not found; skipping");
+        return;
+    }
+    assert_eq!(harness.state().build_system(), BuildSystem::Make);
+
+    // The banner offers the Makefile action; it writes the DB in the root.
+    harness.get_by_label("Generate from Makefile").click();
+    assert!(
+        step_until(&mut harness, 20, |h| h.state().job.is_none()
+            && h.state().has_compile_db()),
+        "compile_commands.json generated"
+    );
+    assert!(dir.join("compile_commands.json").is_file());
+    assert_eq!(harness.state().compile_db_dir(), Some(canonical(&dir)));
+    assert!(harness.query_by_label("Generate from Makefile").is_none());
+
+    // With clangd: -Isrc from the Makefile makes "util/strutil.h"
+    // resolve, while main.c's deliberately missing header is reported.
+    if harness.state().tc.clangd.is_none() {
+        return;
+    }
+    harness.state_mut().open_file(&dir.join("src/core/thing.c"));
+    harness.state_mut().open_file(&dir.join("src/main.c"));
+    let include_errors = |app: &App, name: &str| -> Option<usize> {
+        let doc = app.docs.values().find(|d| d.path.ends_with(name))?;
+        Some(
+            doc.diagnostics
+                .iter()
+                .filter(|d| d.is_include_error())
+                .count(),
+        )
+    };
+    assert!(
+        step_until(&mut harness, 20, |h| include_errors(h.state(), "main.c")
+            .is_some_and(|n| n > 0)),
+        "main.c include error"
+    );
+    // Give thing.c a moment too; it must stay free of include errors.
+    step_until(&mut harness, 3, |_| false);
+    assert_eq!(include_errors(harness.state(), "thing.c"), Some(0));
+}
+
+#[test]
+fn smart_indent_and_reindent() {
+    let dir = project("indent", &[("src/demo.c", "")]);
+    let mut harness = app_on(&dir, &["src/demo.c"]);
+    focus_editor(&mut harness);
+
+    type_text(&mut harness, "int main(void) {");
+    harness.key_press(Key::Enter);
+    harness.run_steps(1);
+    assert_eq!(
+        text(&harness),
+        "int main(void) {\n  \n}",
+        "Enter after {{ indents and adds the closing brace"
+    );
+
+    type_text(&mut harness, "return 0;");
+    harness.key_press(Key::Enter);
+    harness.run_steps(1);
+    type_text(&mut harness, "}");
+    assert_eq!(
+        text(&harness),
+        "int main(void) {\n  return 0;\n}",
+        "typing }} steps over the auto-inserted one"
+    );
+
+    harness.key_press(Key::Enter);
+    harness.run_steps(1);
+    harness.key_press(Key::Tab);
+    harness.run_steps(1);
+    assert!(text(&harness).ends_with("}\n  "), "Tab inserts 2 spaces");
+    assert!(the_doc(harness.state()).dirty);
+
+    // Reindent the whole file with either shortcut.
+    let messy = "void f(void) {\nif (x) {\n y();\n      }\n}\n";
+    let want = "void f(void) {\n  if (x) {\n    y();\n  }\n}\n";
+    for shortcut in [
+        Modifiers::COMMAND.plus(Modifiers::SHIFT),
+        Modifiers::COMMAND,
+    ] {
+        {
+            let doc = harness.state_mut().docs.values_mut().next().unwrap();
+            doc.text = messy.to_string();
+            doc.mark_edited();
+        }
+        harness.run_steps(1);
+        harness.key_press_modifiers(shortcut, Key::L);
+        harness.run_steps(2);
+        assert_eq!(text(&harness), want, "reindent with {shortcut:?}");
+    }
+}
+
+// ------------------------------------------- menus, config, history
+
+#[test]
+fn theme_and_recent_projects_persist() {
+    let files = TempDir::new("persist-files");
+    let cfg = files.write("config.toml", "# my settings\nfont_size = 14.0\n");
+    let hist = files.join("history.toml");
+    let (a, b) = (project("recent-a", &[]), project("recent-b", &[]));
+    let start = |root: Option<&Path>| {
+        app(
+            Config::load_from(cfg.clone()),
+            History::load_from(hist.clone()),
+            root,
+            &[],
+        )
+    };
+    let saved = || History::load_from(hist.clone()).recent;
+    let mut harness = start(Some(&a));
+    assert_eq!(saved(), [canonical(&a)], "opening a project records it");
+
+    // The theme applies and is written into config.toml, keeping the rest.
+    // (egui_kittest forces its own theme, so the OS default isn't testable.)
+    harness.get_by_label("Settings").click();
+    harness.run_steps(2);
+    harness.get_by_label("Light mode").click();
+    harness.run_steps(2);
+    harness.key_press(Key::Escape);
+    harness.run_steps(2);
+    assert!(!harness.state().theme.dark);
+    assert_eq!(
+        std::fs::read_to_string(&cfg).unwrap(),
+        "theme = \"light\"\n# my settings\nfont_size = 14.0\n"
+    );
+
+    // Menus show their shortcuts.
+    harness.get_by_label("File").click();
+    harness.run_steps(2);
+    for label in ["Open Folder… Ctrl+O", "Save Ctrl+S", "Close Tab Ctrl+W"] {
+        harness.get_by_label(label);
+    }
+    harness.key_press(Key::Escape);
+    harness.run_steps(2);
+
+    // Open Recent lists the newest first and opens a project.
+    harness.state_mut().open_project(b.to_path_buf());
+    harness.run_steps(2);
+    assert_eq!(saved(), [canonical(&b), canonical(&a)]);
+    open_recent_menu(&mut harness);
+    harness
+        .get_by_label(&canonical(&a).display().to_string())
+        .click();
+    harness.run_steps(2);
+    assert_eq!(harness.state().root(), Some(canonical(&a).as_path()));
+    assert_eq!(saved(), [canonical(&a), canonical(&b)]);
+
+    // A new start reads the theme back and reopens the last project,
+    // unless a project is given.
+    let restarted = start(None);
+    assert_eq!(restarted.state().cfg.theme, crate::config::Theme::Light);
+    assert_eq!(restarted.state().root(), Some(canonical(&a).as_path()));
+    let restarted = start(Some(&b));
+    assert_eq!(restarted.state().root(), Some(canonical(&b).as_path()));
+}
+
+#[test]
+fn switching_project_with_unsaved_changes_asks_first() {
+    let files = TempDir::new("switch-files");
+    let hist = files.join("history.toml");
+    let (a, b) = (project("switch-a", &[]), project("switch-b", &[]));
+    let mut pre = History::load_from(hist.clone());
+    pre.add_recent(&b);
+    pre.save();
+    let mut harness = app(
+        Config::default(),
+        History::load_from(hist),
+        Some(&a),
+        &["src/util.c"],
+    );
+    focus_editor(&mut harness);
+    type_text(&mut harness, "x");
+    assert!(harness.state().any_dirty());
+    let name_b = folder_name(&b);
+
+    // Cancel keeps the project and the edit.
+    open_recent_menu(&mut harness);
+    harness.get_by_label_contains(&name_b).click();
+    harness.run_steps(2);
+    harness.get_by_label("Unsaved changes");
+    harness.get_by_label("Cancel").click();
+    harness.run_steps(2);
+    assert_eq!(harness.state().root(), Some(canonical(&a).as_path()));
+    assert!(harness.state().any_dirty());
+    assert!(harness.query_by_label("Unsaved changes").is_none());
+
+    // "Open without saving" switches and drops the edit.
+    open_recent_menu(&mut harness);
+    harness.get_by_label_contains(&name_b).click();
+    harness.run_steps(2);
+    harness.get_by_label("Open without saving").click();
+    harness.run_steps(2);
+    assert_eq!(harness.state().root(), Some(canonical(&b).as_path()));
+    assert!(harness.state().docs.is_empty());
+    let util = std::fs::read_to_string(a.join("src/util.c")).unwrap();
+    assert!(!util.starts_with('x'), "nothing was saved");
+}
+
+// ------------------------------------------- clangd: code intelligence
+
+#[test]
+fn completion_suggests_and_tab_accepts() {
+    let demo = "#include \"util.h\"\n\nint main(void) {\n  ";
+    let Some((_dir, mut harness)) = clangd_app("complete", &[("src/demo.c", demo)]) else {
+        return;
+    };
+    type_text(&mut harness, "clamp_");
+    assert!(
+        step_until(&mut harness, 20, |h| suggests(h.state(), "clamp_i32")),
+        "clangd suggests clamp_i32 for `clamp_`"
+    );
+    harness.run_steps(2);
+    assert!(
+        harness
+            .query_by_label_contains("clamp_i32(int32_t v")
+            .is_some(),
+        "the list shows the signature"
+    );
+
+    // Tab accepts: `clamp_i32(|)`.
+    harness.key_press(Key::Tab);
+    harness.run_steps(2);
+    let doc = the_doc(harness.state());
+    assert!(doc.text.ends_with("  clamp_i32()"), "{:?}", doc.text);
+    assert_eq!(
+        doc.cursor_char,
+        doc.text.chars().count() - 1,
+        "cursor between the parens"
+    );
+    assert!(doc.dirty);
+    assert!(doc.completion.is_none());
+
+    // Escape closes an open list and keeps the editor focused; Tab then indents.
+    harness.key_press(Key::End);
+    type_text(&mut harness, ";");
+    harness.key_press(Key::Enter);
+    type_text(&mut harness, "clamp");
+    assert!(step_until(&mut harness, 20, |h| suggests(
+        h.state(),
+        "clamp_i32"
+    )));
+    harness.run_steps(2);
+    harness.key_press(Key::Escape);
+    harness.run_steps(2);
+    assert!(the_doc(harness.state()).completion.is_none());
+    harness.key_press(Key::Tab);
+    harness.run_steps(2);
+    // Column 7 -> the next 2-space tab stop is one space away.
+    assert!(
+        text(&harness).ends_with("  clamp_i32();\n  clamp "),
+        "{:?}",
+        text(&harness)
+    );
+}
+
+#[test]
+fn completion_members_and_include_paths() {
+    let demo =
+        "#include \"util.h\"\nstruct pt { int x; int y; };\nint main(void) {\n  struct pt p;\n  p";
+    let Some((_dir, mut harness)) = clangd_app("complete2", &[("src/demo.c", demo)]) else {
+        return;
+    };
+
+    // `.` lists the struct's fields; fields get no parens.
+    type_text(&mut harness, ".");
+    assert!(
+        step_until(&mut harness, 20, |h| suggests(h.state(), "x")
+            && suggests(h.state(), "y")),
+        "fields after `.`"
+    );
+    harness.run_steps(2);
+    harness.key_press(Key::Tab);
+    harness.run_steps(2);
+    assert!(text(&harness).ends_with("  p.x"), "{:?}", text(&harness));
+
+    // `#include "ut` offers util.h; accepting closes the quote.
+    type_text(&mut harness, ";");
+    harness.key_press(Key::Enter);
+    type_text(&mut harness, "#include \"ut");
+    assert!(
+        step_until(&mut harness, 20, |h| suggests(h.state(), "util.h\"")),
+        "include path completion"
+    );
+    harness.run_steps(2);
+    harness.key_press(Key::Tab);
+    harness.run_steps(2);
+    assert!(
+        text(&harness).ends_with("#include \"util.h\""),
+        "{:?}",
+        text(&harness)
+    );
+}
+
+#[test]
+fn completion_ranks_project_symbols_first() {
+    let Some((_dir, mut harness)) = clangd_app(
+        "rank",
+        &[
+            ("src/pr.h", "void pump_ready(void);\n"),
+            (
+                "src/demo.c",
+                "#include <stdio.h>\n#include \"pr.h\"\nint main(void) {\n  ",
+            ),
+        ],
+    ) else {
+        return;
+    };
+    // The scan runs in the background: wait until it found pr.h.
+    assert!(step_until(&mut harness, 10, |h| h
+        .state()
+        .symbols
+        .contains("pump_ready")));
+    // clangd alone ranks `printf` above `pump_ready` for `pr`.
+    type_text(&mut harness, "pr");
+    assert!(step_until(&mut harness, 20, |h| suggests(
+        h.state(),
+        "printf"
+    )));
+    let items = &the_doc(harness.state()).completion.as_ref().unwrap().items;
+    assert_eq!(items[0].insert, "pump_ready", "project symbol first");
+}
+
+#[test]
+fn signature_help_follows_the_call() {
+    let demo = "#include \"util.h\"\nint main(void) {\n  ";
+    let Some((_dir, mut harness)) = clangd_app("signature", &[("src/demo.c", demo)]) else {
+        return;
+    };
+    let active = |h: &Harness<'_, App>| {
+        the_doc(h.state())
+            .signature
+            .as_ref()
+            .filter(|s| s.label.starts_with("clamp_i32("))
+            .map(|s| s.active)
+    };
+    type_text(&mut harness, "clamp_i");
+    assert!(step_until(&mut harness, 20, |h| suggests(
+        h.state(),
+        "clamp_i32"
+    )));
+    harness.run_steps(2);
+
+    // Accepting the function shows its parameters, first one active.
+    harness.key_press(Key::Tab);
+    assert!(
+        step_until(&mut harness, 10, |h| active(h) == Some(Some(0))),
+        "signature after Tab: {:?}",
+        the_doc(harness.state()).signature
+    );
+    harness.run_steps(2);
+    assert!(
+        harness
+            .query_by_label_contains("clamp_i32(int32_t v, int32_t lo")
+            .is_some(),
+        "the hint is on screen"
+    );
+
+    // A comma moves to the next parameter.
+    type_text(&mut harness, "1, ");
+    assert!(step_until(&mut harness, 10, |h| active(h) == Some(Some(1))));
+
+    // Escape closes the hint but keeps the editor focused.
+    harness.key_press(Key::Escape);
+    harness.run_steps(2);
+    assert!(the_doc(harness.state()).signature.is_none());
+    type_text(&mut harness, "2");
+    harness.run_steps(1);
+    assert!(text(&harness).ends_with("clamp_i32(1, 2)"));
+
+    // The next comma brings it back; leaving the call closes it.
+    type_text(&mut harness, ",");
+    assert!(step_until(&mut harness, 10, |h| active(h) == Some(Some(2))));
+    harness.key_press(Key::End);
+    assert!(
+        step_until(&mut harness, 10, |h| the_doc(h.state()).signature.is_none()),
+        "cursor after `)` closes the hint"
+    );
+}
+
+#[test]
+fn diagnostic_popup_stays_and_text_can_be_copied() {
+    let demo = "#include \"nope.h\"\nint main(void) { return 0; }\n";
+    let Some((_dir, mut harness)) = clangd_app("diagpopup", &[("src/demo.c", demo)]) else {
+        return;
+    };
+    assert!(step_until(&mut harness, 20, |h| the_doc(h.state())
+        .diagnostics
+        .iter()
+        .any(|d| d.is_include_error())));
+
+    // Rest the pointer on the gutter of line 1 (the include error).
+    let editor = harness.get_by_role(Role::MultilineTextInput).rect();
+    let font = egui::FontId::monospace(Config::default().font_size);
+    let row_h = harness.ctx.fonts_mut(|f| f.row_height(&font));
+    harness.hover_at(egui::pos2(
+        editor.left() + 8.0,
+        editor.top() + 4.0 + row_h / 2.0,
+    ));
+    let popup_text = "file not found";
+    assert!(
+        step_until(&mut harness, 5, |h| h
+            .query_by_label_contains(popup_text)
+            .is_some()),
+        "popup opens after resting on the gutter"
+    );
+
+    // Moving onto the popup keeps it open (it doesn't follow the pointer).
+    let label = harness.get_by_label_contains(popup_text).rect();
+    harness.hover_at(label.center());
+    harness.run_steps(3);
+    assert!(harness.query_by_label_contains(popup_text).is_some());
+
+    // Drag across the message and copy it.
+    let from = label.left_center() + egui::vec2(1.0, 0.0);
+    let to = label.right_center() - egui::vec2(1.0, 0.0);
+    harness.hover_at(from);
+    harness.run_steps(1);
+    harness.drag_at(from);
+    harness.run_steps(1);
+    harness.hover_at(to);
+    harness.run_steps(1);
+    harness.event(egui::Event::PointerButton {
+        pos: to,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: Modifiers::NONE,
+    });
+    harness.run_steps(1);
+    harness.event(egui::Event::Copy);
+    harness.step();
+    let copied: Vec<&String> = harness
+        .output()
+        .platform_output
+        .commands
+        .iter()
+        .filter_map(|c| match c {
+            egui::OutputCommand::CopyText(t) => Some(t),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        copied.iter().any(|t| t.contains("'nope.h' file not found")),
+        "copied {copied:?}"
+    );
+    assert!(harness.query_by_label_contains(popup_text).is_some());
+    assert!(
+        harness.get_by_role(Role::MultilineTextInput).is_focused(),
+        "selecting in the popup keeps the editor focused"
+    );
+
+    // Leaving it closes it.
+    harness.hover_at(egui::pos2(editor.right() - 20.0, editor.bottom() - 20.0));
+    harness.run_steps(3);
+    assert!(harness.query_by_label_contains(popup_text).is_none());
+}

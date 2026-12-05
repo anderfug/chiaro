@@ -1,0 +1,476 @@
+//! Top-level application state and layout. The rest of `App` lives in the
+//! submodules: clangd glue, the configure step, and the UI panels/dialogs.
+
+mod clangd;
+mod configure;
+#[cfg(test)]
+mod tests;
+mod ui;
+
+use clangd::{SignatureReq, send_pending_change};
+use configure::BuildSystem;
+use ui::Viewer;
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use egui::{FontId, Key, KeyboardShortcut, Modifiers, RichText};
+use egui_dock::tab_viewer::OnCloseResponse;
+use egui_dock::{DockArea, DockState, TabViewer};
+use std::sync::mpsc::{Receiver, channel};
+
+use crate::completion;
+use crate::config::Config;
+use crate::diagnostics::{LineIndex, byte_index};
+use crate::document::{DocId, Document};
+use crate::editor;
+use crate::highlight::{Highlighter, Theme};
+use crate::history::History;
+use crate::lsp::client::RequestId;
+use crate::lsp::{LspClient, LspEvent, uri_to_path};
+use crate::project::{Project, TreeNode};
+use crate::signature;
+use crate::symbols::{self, ProjectSymbols};
+use crate::toolchain::Toolchain;
+
+const LOG_LIMIT: usize = 2000;
+
+const SAVE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::S);
+const CLOSE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::W);
+const OPEN: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::O);
+/// Reindent selection (or whole file). Both bindings work; the Shift variant
+/// is checked first because egui matches shortcuts ignoring extra Shift.
+const REINDENT_ALT: KeyboardShortcut =
+    KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::L);
+const REINDENT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::L);
+
+pub struct App {
+    ctx: egui::Context,
+    cfg: Config,
+    tc: Toolchain,
+    theme: Theme,
+    hl: Highlighter,
+    project: Option<Project>,
+    docs: HashMap<DocId, Document>,
+    dock: DockState<DocId>,
+    next_id: DocId,
+    lsp: Option<LspClient>,
+    /// The completion request in flight (at most one) and its document.
+    completion_req: Option<(RequestId, DocId)>,
+    /// The signature help request in flight (at most one): its document,
+    /// and the cursor and LSP version it was asked for (to spot stale replies).
+    signature_req: Option<SignatureReq>,
+    /// Names declared in the project's files (completion ranks them first).
+    symbols: ProjectSymbols,
+    /// A background project scan for `symbols` (a newer one replaces it).
+    symbols_scan: Option<Receiver<HashMap<PathBuf, HashSet<String>>>>,
+    lsp_status: String,
+    /// The running configure step: its log lines and whether it succeeded.
+    job: Option<Receiver<(Vec<String>, bool)>>,
+    log: Vec<String>,
+    show_log: bool,
+    confirm_close: Option<DocId>,
+    confirm_quit: bool,
+    /// Project to open once the user decided about unsaved changes.
+    confirm_switch: Option<PathBuf>,
+    allow_quit: bool,
+    /// Recently opened projects (`history.toml`).
+    history: History,
+    status: String,
+    /// Dev aid: `CTHROUGH_SCREENSHOT=out.ppm` saves a screenshot after
+    /// `CTHROUGH_SCREENSHOT_DELAY_MS` (default 3000) and quits.
+    screenshot: Option<(PathBuf, std::time::Instant, Duration)>,
+}
+
+impl App {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        cfg: Config,
+        history: History,
+        root: Option<PathBuf>,
+        files: Vec<PathBuf>,
+    ) -> Self {
+        let ctx = cc.egui_ctx.clone();
+        // Dark/light from config.toml (the Settings menu writes it; default: the OS).
+        ctx.set_theme(egui::ThemePreference::from(cfg.theme));
+        // Without a project argument, reopen the last project (if it still exists).
+        let root = root.or_else(|| history.last_project());
+        let tc = Toolchain::discover(&cfg);
+        let theme = Theme::new(
+            FontId::monospace(cfg.font_size),
+            cfg.tab_width.clamp(1, 16),
+            ctx.theme() == egui::Theme::Dark,
+        );
+        let mut app = Self {
+            ctx,
+            cfg,
+            tc,
+            theme,
+            hl: Highlighter::new(),
+            project: None,
+            docs: HashMap::new(),
+            dock: DockState::new(Vec::new()),
+            next_id: 1,
+            lsp: None,
+            completion_req: None,
+            signature_req: None,
+            symbols: ProjectSymbols::default(),
+            symbols_scan: None,
+            lsp_status: "no project".into(),
+            job: None,
+            log: Vec::new(),
+            show_log: false,
+            confirm_close: None,
+            confirm_quit: false,
+            confirm_switch: None,
+            allow_quit: false,
+            history,
+            status: String::new(),
+            screenshot: std::env::var_os("CTHROUGH_SCREENSHOT").map(|p| {
+                let delay = std::env::var("CTHROUGH_SCREENSHOT_DELAY_MS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(3000);
+                (
+                    PathBuf::from(p),
+                    std::time::Instant::now(),
+                    Duration::from_millis(delay),
+                )
+            }),
+        };
+        if let Some(root) = root {
+            app.open_project(root.clone());
+            for file in files {
+                let path = if file.is_absolute() {
+                    file
+                } else {
+                    root.join(file)
+                };
+                app.open_file(&path);
+            }
+            // Dev aid for scripted testing: run the configure step at startup.
+            if std::env::var_os("CTHROUGH_AUTOCONFIGURE").is_some()
+                && app.build_system() != BuildSystem::None
+                && !app.has_compile_db()
+            {
+                app.run_configure();
+            }
+        }
+        app
+    }
+
+    fn wake(&self) -> impl Fn() + Send + Sync + 'static {
+        let ctx = self.ctx.clone();
+        move || ctx.request_repaint()
+    }
+
+    fn log_line(&mut self, line: impl Into<String>) {
+        self.log.push(line.into());
+        if self.log.len() > LOG_LIMIT {
+            self.log.drain(..self.log.len() - LOG_LIMIT);
+        }
+    }
+
+    // ---------------------------------------------------------------- project
+
+    fn open_project(&mut self, root: PathBuf) {
+        let root = std::fs::canonicalize(&root).unwrap_or(root);
+        if !root.is_dir() {
+            self.status = format!("not a directory: {}", root.display());
+            return;
+        }
+        if let Some(lsp) = self.lsp.take() {
+            lsp.shutdown();
+        }
+        // The previous project's configure job must not restart clangd here.
+        self.job = None;
+        self.docs.clear();
+        self.dock = DockState::new(Vec::new());
+        self.log_line(format!("opened project {}", root.display()));
+        self.history.add_recent(&root);
+        self.history.save();
+        self.project = Some(Project::open(root, self.wake()));
+        self.symbols = ProjectSymbols::default();
+        self.scan_symbols();
+        self.start_lsp();
+    }
+
+    /// (Re)scan the project's declared names on a background thread.
+    fn scan_symbols(&mut self) {
+        let Some(root) = self.root().map(Path::to_path_buf) else {
+            return;
+        };
+        let (tx, rx) = channel();
+        let wake = self.wake();
+        std::thread::spawn(move || {
+            let _ = tx.send(symbols::scan(&root));
+            wake();
+        });
+        self.symbols_scan = Some(rx);
+    }
+
+    fn poll_symbols(&mut self) {
+        if let Some(files) = self.symbols_scan.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.symbols = ProjectSymbols::new(files);
+            self.symbols_scan = None;
+        }
+    }
+
+    fn root(&self) -> Option<&Path> {
+        self.project.as_ref().map(|p| p.root.as_path())
+    }
+
+    fn build_dir(&self) -> Option<PathBuf> {
+        self.root().map(|r| r.join(&self.cfg.build_dir))
+    }
+
+    fn pick_folder(&mut self) {
+        let mut dialog = rfd::FileDialog::new().set_title("Open project folder");
+        if let Some(root) = self.root() {
+            dialog = dialog.set_directory(root.parent().unwrap_or(root));
+        }
+        if let Some(dir) = dialog.pick_folder() {
+            self.request_open_project(dir);
+        }
+    }
+
+    /// Open another project, asking first if files have unsaved changes
+    /// (opening a project closes all tabs).
+    fn request_open_project(&mut self, dir: PathBuf) {
+        if self.any_dirty() {
+            self.confirm_switch = Some(dir);
+        } else {
+            self.open_project(dir);
+        }
+    }
+
+    // ------------------------------------------------------------- documents
+
+    fn open_file(&mut self, path: &Path) {
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if let Some(id) = self
+            .docs
+            .values()
+            .find(|d| d.canonical == canonical)
+            .map(|d| d.id)
+        {
+            if let Some(tab) = self.dock.find_tab(&id) {
+                let _ = self.dock.set_active_tab(tab);
+                self.dock.set_focused_node_and_surface(tab.node_path());
+            }
+            return;
+        }
+        match Document::open(self.next_id, path) {
+            Ok(doc) => {
+                let id = doc.id;
+                self.next_id += 1;
+                if doc.is_c_like()
+                    && let Some(lsp) = self.lsp.as_mut()
+                {
+                    lsp.did_open(&doc.uri, doc.version, &doc.text);
+                }
+                self.docs.insert(id, doc);
+                self.dock.push_to_focused_leaf(id);
+                if let Some(tab) = self.dock.find_tab(&id) {
+                    let _ = self.dock.set_active_tab(tab);
+                    self.dock.set_focused_node_and_surface(tab.node_path());
+                }
+            }
+            Err(e) => self.status = format!("cannot open {}: {e}", path.display()),
+        }
+    }
+
+    fn active_doc(&mut self) -> Option<DocId> {
+        active_tab(&mut self.dock)
+    }
+
+    fn save_doc(&mut self, id: DocId) -> bool {
+        let root = self.root().map(Path::to_path_buf);
+        let Some(doc) = self.docs.get_mut(&id) else {
+            return false;
+        };
+        match doc.save() {
+            Ok(()) => {
+                self.status = format!("saved {}", doc.path.display());
+                if doc.is_c_like()
+                    && let Some(lsp) = self.lsp.as_mut()
+                {
+                    send_pending_change(lsp, doc);
+                    lsp.did_save(&doc.uri);
+                }
+                if doc.is_c_like() && root.as_ref().is_some_and(|r| doc.canonical.starts_with(r)) {
+                    let names = doc.declared_names().as_ref().clone();
+                    self.symbols.set_file(doc.canonical.clone(), names);
+                }
+                // Saving the project's Makefile refreshes the compile database.
+                let root_makefile = crate::makedb::is_makefile(&doc.path)
+                    && doc.canonical.parent() == root.as_deref();
+                if root_makefile && self.build_system() == BuildSystem::Make {
+                    self.log_line("Makefile saved; regenerating compile_commands.json");
+                    self.run_configure();
+                }
+                true
+            }
+            Err(e) => {
+                self.status = format!("save failed: {e}");
+                false
+            }
+        }
+    }
+
+    /// Forget a document whose tab is already gone.
+    fn forget_doc(&mut self, id: DocId) {
+        if let Some(doc) = self.docs.remove(&id)
+            && doc.is_c_like()
+            && let Some(lsp) = self.lsp.as_mut()
+        {
+            lsp.did_close(&doc.uri);
+        }
+    }
+
+    /// Remove the tab and the document.
+    fn close_doc(&mut self, id: DocId) {
+        if let Some(tab) = self.dock.find_tab(&id) {
+            self.dock.remove_tab(tab);
+        }
+        self.forget_doc(id);
+    }
+
+    fn request_close(&mut self, id: DocId) {
+        if self.docs.get(&id).is_some_and(|d| d.dirty) {
+            self.confirm_close = Some(id);
+        } else {
+            self.close_doc(id);
+        }
+    }
+
+    fn any_dirty(&self) -> bool {
+        self.docs.values().any(|d| d.dirty)
+    }
+
+    // -------------------------------------------------------------------- ui
+
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.input_mut(|i| i.consume_shortcut(&SAVE))
+            && let Some(id) = self.active_doc()
+        {
+            self.save_doc(id);
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&CLOSE))
+            && let Some(id) = self.active_doc()
+        {
+            self.request_close(id);
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&OPEN)) {
+            self.pick_folder();
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&REINDENT_ALT) || i.consume_shortcut(&REINDENT)) {
+            self.request_reindent();
+        }
+    }
+
+    fn request_reindent(&mut self) {
+        if let Some(id) = self.active_doc()
+            && let Some(doc) = self.docs.get_mut(&id)
+        {
+            doc.pending_reindent = true;
+        }
+    }
+}
+
+/// The tab in the focused leaf, or else the active tab of the first leaf
+/// (no leaf is "focused" until the user clicks into the dock area).
+fn active_tab(dock: &mut DockState<DocId>) -> Option<DocId> {
+    if let Some((_, id)) = dock.find_active_focused() {
+        return Some(*id);
+    }
+    dock.main_surface_mut().find_active().map(|(_, id)| *id)
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+
+        // Follow the active dark/light visuals (OS theme or Settings menu).
+        let dark = ui.visuals().dark_mode;
+        if dark != self.theme.dark {
+            self.theme = Theme::new(self.theme.font.clone(), self.theme.tab_width, dark);
+        }
+
+        // Background work first, so this frame shows the latest state.
+        self.poll_lsp();
+        self.poll_job();
+        self.poll_symbols();
+        if self.project.as_mut().is_some_and(Project::poll_changes) {
+            self.scan_symbols();
+        }
+        self.flush_changes();
+        self.release_held_diagnostics();
+        self.shortcuts(&ctx);
+
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_quit && self.any_dirty() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.confirm_quit = true;
+        }
+
+        egui::Panel::top("menu").show(ui, |ui| {
+            self.menu_bar(ui);
+            self.banner(ui);
+        });
+        egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
+        if self.show_log {
+            egui::Panel::bottom("log")
+                .resizable(true)
+                .default_size(180.0)
+                .show(ui, |ui| self.log_panel(ui));
+        }
+        egui::Panel::left("files")
+            .resizable(true)
+            .default_size(230.0)
+            .show(ui, |ui| self.file_tree(ui));
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ui, |ui| {
+                if self.docs.is_empty() {
+                    ui.centered_and_justified(|ui| {
+                        ui.weak(if self.project.is_some() {
+                            "Select a file in the project tree"
+                        } else {
+                            "Open a project folder (File > Open Folder…)"
+                        });
+                    });
+                    return;
+                }
+                let mut viewer = Viewer {
+                    docs: &mut self.docs,
+                    hl: &mut self.hl,
+                    theme: &self.theme,
+                    closed: Vec::new(),
+                    confirm_close: &mut self.confirm_close,
+                };
+                DockArea::new(&mut self.dock)
+                    .show_close_buttons(true)
+                    .show_add_buttons(false)
+                    .show_leaf_collapse_buttons(false)
+                    .show_inside(ui, &mut viewer);
+                let closed = std::mem::take(&mut viewer.closed);
+                for id in closed {
+                    self.forget_doc(id);
+                }
+            });
+
+        self.request_completion();
+        self.request_signature();
+        self.dialogs(&ctx);
+        self.maybe_screenshot(&ctx);
+    }
+
+    fn on_exit(&mut self) {
+        if let Some(lsp) = self.lsp.take() {
+            lsp.shutdown();
+        }
+    }
+}

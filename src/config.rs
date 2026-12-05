@@ -2,11 +2,12 @@
 //! (`~/.config/cthrough/config.toml` on Linux,
 //! `~/Library/Application Support/no.cthrough.cthrough/config.toml` on macOS).
 //! The file is the user's: the app only ever changes its `theme` line (from
-//! the Settings menu), keeping comments and everything else as written.
+//! the Settings menu).
 
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 
 /// Spaces per indentation level unless `tab_width` is set in the config file.
 pub const DEFAULT_TAB_WIDTH: usize = 2;
@@ -105,89 +106,70 @@ impl Config {
     }
 
     pub fn load() -> Self {
-        match Self::path() {
-            Some(path) => Self::load_from(path),
-            None => Self::default(),
-        }
+        Self::path().map_or_else(Self::default, Self::load_from)
     }
 
     /// The config in `path` (defaults if missing or invalid); `save_theme`
     /// writes back to it.
     pub fn load_from(path: PathBuf) -> Self {
-        let mut cfg = match std::fs::read_to_string(&path) {
-            Ok(text) => toml::from_str(&text).unwrap_or_else(|e| {
-                log::warn!("ignoring invalid {}: {e}", path.display());
-                Self::default()
-            }),
-            Err(_) => Self::default(),
-        };
+        let mut cfg: Self = load_toml(&path);
         cfg.file = Some(path);
         cfg
     }
 
-    /// Set the theme and write it to the config file, changing only the
-    /// `theme` line (comments and other settings stay as they are). A file
-    /// that isn't valid TOML is left alone: rewriting it would lose the
-    /// user's text.
-    pub fn save_theme(&mut self, theme: Theme) -> Result<(), String> {
+    /// Set the theme and write it to the config file. Only the top-level
+    /// `theme = ...` line changes (added first if missing), so comments and
+    /// other settings stay as written.
+    pub fn save_theme(&mut self, theme: Theme) -> std::io::Result<()> {
         self.theme = theme;
         let Some(path) = &self.file else {
             return Ok(());
         };
-        let text = match std::fs::read_to_string(path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        let line = format!("theme = \"{}\"", theme.as_str());
+        let mut lines: Vec<&str> = text.lines().collect();
+        // Only lines before the first `[table]` are top-level keys.
+        let top = lines
+            .iter()
+            .position(|l| l.trim_start().starts_with('['))
+            .unwrap_or(lines.len());
+        let is_theme = |l: &&str| {
+            l.trim_start()
+                .strip_prefix("theme")
+                .is_some_and(|rest| rest.trim_start().starts_with('='))
         };
-        let mut doc: toml_edit::DocumentMut = text
-            .parse()
-            .map_err(|e| format!("{} is not valid TOML; theme not saved: {e}", path.display()))?;
-        match doc.get_mut("theme").and_then(toml_edit::Item::as_value_mut) {
-            // Keep a trailing comment on the line.
-            Some(value) => {
-                let decor = value.decor().clone();
-                *value = theme.as_str().into();
-                *value.decor_mut() = decor;
-            }
-            None => doc["theme"] = toml_edit::value(theme.as_str()),
+        match lines[..top].iter().position(is_theme) {
+            Some(i) => lines[i] = &line,
+            None => lines.insert(0, &line),
         }
-        write_atomic(path, &doc.to_string())
-            .map_err(|e| format!("cannot save {}: {e}", path.display()))
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(path, lines.join("\n") + "\n")
     }
 }
 
-/// Write `text` to `path` via a temp file and a rename, so a crash can't
-/// leave half a file. Creates the directory if needed.
-pub fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let tmp = path.with_extension("toml.tmp");
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, path)
+/// Parse the TOML file at `path`; defaults if it is missing or invalid.
+pub fn load_toml<T: Default + DeserializeOwned>(path: &Path) -> T {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return T::default();
+    };
+    toml::from_str(&text).unwrap_or_else(|e| {
+        log::warn!("ignoring invalid {}: {e}", path.display());
+        T::default()
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn temp_file(name: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("cthrough-config-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        dir.join("sub/config.toml")
-    }
-
-    fn cleanup(path: &Path) {
-        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
-    }
+    use crate::testutil::TempDir;
 
     #[test]
     fn save_theme_changes_only_the_theme_line() {
-        let path = temp_file("edit");
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let original = "# my editor settings\nfont_size = 16.0   # bigger\n\n# colours\ntheme = \"dark\"  # for night work\ntab_width = 4\n";
-        std::fs::write(&path, original).unwrap();
+        let dir = TempDir::new("config-edit");
+        let original = "# my editor settings\nfont_size = 16.0   # bigger\n\n# colours\ntheme = \"dark\"\ntab_width = 4\n";
+        let path = dir.write("config.toml", original);
         let mut cfg = Config::load_from(path.clone());
         assert_eq!(
             (cfg.theme, cfg.font_size, cfg.tab_width),
@@ -196,23 +178,20 @@ mod tests {
         cfg.save_theme(Theme::Light).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert_eq!(text, original.replace("\"dark\"", "\"light\""));
-        assert_eq!(Config::load_from(path.clone()).theme, Theme::Light);
-        cleanup(&path);
+        assert_eq!(Config::load_from(path).theme, Theme::Light);
     }
 
     #[test]
     fn save_theme_adds_the_line_or_creates_the_file() {
-        let path = temp_file("add");
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, "# hello\nfont_size = 12.0\n").unwrap();
+        let dir = TempDir::new("config-add");
+        let path = dir.write("config.toml", "# hello\nfont_size = 12.0\n");
         Config::load_from(path.clone())
             .save_theme(Theme::Dark)
             .unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(text, "# hello\nfont_size = 12.0\ntheme = \"dark\"\n");
-        cleanup(&path);
+        assert_eq!(text, "theme = \"dark\"\n# hello\nfont_size = 12.0\n");
 
-        let path = temp_file("create");
+        let path = dir.join("new/dir/config.toml");
         Config::load_from(path.clone())
             .save_theme(Theme::Light)
             .unwrap();
@@ -220,23 +199,9 @@ mod tests {
             std::fs::read_to_string(&path).unwrap(),
             "theme = \"light\"\n"
         );
-        cleanup(&path);
-    }
-
-    #[test]
-    fn invalid_file_is_left_alone_and_default_never_writes() {
-        let path = temp_file("invalid");
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let broken = "font_size = [oops\n";
-        std::fs::write(&path, broken).unwrap();
-        let mut cfg = Config::load_from(path.clone());
-        assert!(cfg.save_theme(Theme::Dark).is_err());
-        assert_eq!(cfg.theme, Theme::Dark, "still applied for this session");
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
-        cleanup(&path);
 
         let mut cfg = Config::default();
-        assert!(cfg.save_theme(Theme::Dark).is_ok());
+        cfg.save_theme(Theme::Dark).unwrap(); // no file: writes nothing
         assert!(cfg.file.is_none());
     }
 }

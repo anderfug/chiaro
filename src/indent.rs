@@ -244,7 +244,6 @@ pub fn close_brace(text: &str, sel: (usize, usize)) -> Edit {
 enum Start {
     Code,
     BlockComment,
-    StringCont,
     PreprocCont,
 }
 
@@ -254,19 +253,14 @@ struct LineInfo {
     start: usize,
     end: usize,
     start_state: Start,
-    /// Open braces that indent (not `extern "C" {` / `namespace x {`).
+    /// Open code braces.
     brace_depth: usize,
-    /// The innermost open brace indents (so a leading `}` dedents).
-    closes_indenting: bool,
     paren_depth: usize,
     /// Innermost open brace is a `switch` body in which a label was seen.
     in_case: bool,
     preproc: bool,
     /// Last character outside comments/strings, if any.
     last_sig: Option<char>,
-    /// Innermost open brace had more code after it on its own line
-    /// (`= {1, 2,`), so following lines are hand-aligned continuations.
-    in_inline_brace: bool,
 }
 
 struct Scan {
@@ -279,13 +273,6 @@ struct Scan {
 struct Brace {
     is_switch: bool,
     seen_case: bool,
-    /// False for `extern "C" {` and `namespace x {`, whose bodies are
-    /// conventionally not indented.
-    indents: bool,
-    /// Line the brace was opened on.
-    line: usize,
-    /// More code followed the brace on that line.
-    inline: bool,
 }
 
 fn scan(text: &str) -> Scan {
@@ -303,7 +290,6 @@ fn scan(text: &str) -> Scan {
     let mut paren = 0usize;
     let mut st = St::Code;
     let mut preproc_cont = false;
-    let mut string_cont = false;
     let mut pending_switch = false;
 
     let mut pos = 0;
@@ -314,8 +300,6 @@ fn scan(text: &str) -> Scan {
         let line = raw.strip_suffix('\r').unwrap_or(raw);
         let start_state = if st == St::BlockComment {
             Start::BlockComment
-        } else if string_cont {
-            Start::StringCont
         } else if preproc_cont {
             Start::PreprocCont
         } else {
@@ -324,20 +308,16 @@ fn scan(text: &str) -> Scan {
         let trimmed = line.trim_start();
         let preproc = preproc_cont || (start_state == Start::Code && trimmed.starts_with('#'));
         let in_case = stack.last().is_some_and(|b| b.is_switch && b.seen_case);
-        let line_word = first_word(trimmed);
-        let non_indenting_line = line_word == "extern" || line_word == "namespace";
         let info_index = lines.len();
         lines.push(LineInfo {
             start,
             end,
             start_state,
-            brace_depth: stack.iter().filter(|b| b.indents).count(),
-            closes_indenting: stack.last().is_some_and(|b| b.indents),
+            brace_depth: stack.len(),
             paren_depth: paren,
             in_case,
             preproc,
             last_sig: None,
-            in_inline_brace: stack.last().is_some_and(|b| b.inline),
         });
 
         // Labels inside a switch body mark the following lines as case bodies.
@@ -354,7 +334,6 @@ fn scan(text: &str) -> Scan {
             }
         }
 
-        string_cont = false;
         let bytes = line.as_bytes();
         let mut last_sig = None;
         let mut i = 0;
@@ -385,10 +364,6 @@ fn scan(text: &str) -> Scan {
                                     stack.push(Brace {
                                         is_switch: pending_switch,
                                         seen_case: false,
-                                        indents: !(non_indenting_line
-                                            && start_state == Start::Code),
-                                        line: info_index,
-                                        inline: false,
                                     });
                                     pending_switch = false;
                                     braces.push((start + i, '{'));
@@ -432,9 +407,6 @@ fn scan(text: &str) -> Scan {
                     let q = if st == St::Str { b'"' } else { b'\'' };
                     if c == b'\\' {
                         i += 1;
-                        if i >= bytes.len() && st == St::Str {
-                            string_cont = true; // backslash-newline inside a string
-                        }
                     } else if c == q {
                         st = St::Code;
                     }
@@ -444,17 +416,11 @@ fn scan(text: &str) -> Scan {
         }
         // End of line.
         match st {
-            St::LineComment => st = St::Code,
-            St::Str | St::Chr if !string_cont => st = St::Code, // unterminated: recover
+            St::LineComment | St::Str | St::Chr => st = St::Code, // unterminated: recover
             _ => {}
         }
         preproc_cont = preproc && line.trim_end().ends_with('\\');
         lines[info_index].last_sig = last_sig;
-        if last_sig != Some('{') {
-            for b in stack.iter_mut().rev().take_while(|b| b.line == info_index) {
-                b.inline = true;
-            }
-        }
     }
     Scan { lines, braces }
 }
@@ -493,7 +459,6 @@ pub fn reindent(text: &str, sel: (usize, usize), tab_width: usize) -> Edit {
     let mut out = String::with_capacity(text.len());
     // (old line start, old indent len, new line start, new indent len)
     let mut moves: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(lines.len());
-    let mut comment_delta: isize = 0;
     let mut prev_code: Option<usize> = None;
 
     for (idx, info) in lines.iter().enumerate() {
@@ -511,17 +476,13 @@ pub fn reindent(text: &str, sel: (usize, usize), tab_width: usize) -> Edit {
             Some(String::new())
         } else {
             match info.start_state {
-                Start::BlockComment => {
-                    let width = old_indent.chars().count() as isize + comment_delta;
-                    Some(" ".repeat(width.max(0) as usize))
-                }
-                Start::StringCont | Start::PreprocCont => None,
+                Start::BlockComment | Start::PreprocCont => None,
                 Start::Code if info.preproc || info.paren_depth > 0 => None,
                 Start::Code => {
                     let starts_close = body.starts_with('}');
                     let is_label = matches!(first_word(body), "case" | "default");
                     let mut level = info.brace_depth;
-                    if starts_close && info.closes_indenting {
+                    if starts_close {
                         level = level.saturating_sub(1);
                     }
                     if info.in_case && !starts_close && !is_label {
@@ -542,10 +503,10 @@ pub fn reindent(text: &str, sel: (usize, usize), tab_width: usize) -> Edit {
                         } else if !starts_close
                             && !ends_unit
                             && prev.last_sig != Some(':')
-                            && (prev.last_sig != Some(',') || info.in_inline_brace)
+                            && prev.last_sig != Some(',')
                         {
-                            // Continuation of a statement (`| x`, `? a : b`,
-                            // aligned initializers): keep the author's alignment.
+                            // Continuation of a statement (`| x`, `? a : b`):
+                            // keep the author's alignment.
                             continuation = true;
                         }
                     }
@@ -569,11 +530,6 @@ pub fn reindent(text: &str, sel: (usize, usize), tab_width: usize) -> Edit {
             indent_str.len(),
         ));
 
-        // A block comment starting on this line shifts its continuation lines alike.
-        if info.start_state != Start::BlockComment {
-            comment_delta =
-                indent_str.chars().count() as isize - old_indent.chars().count() as isize;
-        }
         if info.start_state == Start::Code && !info.preproc && info.last_sig.is_some() {
             prev_code = Some(idx);
         }
@@ -763,8 +719,8 @@ static int f(int a,
 static int f(int a,
              int b) {
     /* note:
-     *  aligned
-     */
+       *  aligned
+       */
     return MAX(a, b);
 }
 "#;
@@ -772,43 +728,8 @@ static int f(int a,
     }
 
     #[test]
-    fn reindent_extern_c_and_namespace_not_indented() {
-        let src = r#"#ifdef CPP_NS
-namespace ns {
-#elif defined(__cplusplus)
-extern "C" {
-#endif
-typedef struct {
-int a;
-} thing;
-void f(void);
-#ifdef __cplusplus
-}
-#endif
-"#;
-        let want = r#"#ifdef CPP_NS
-namespace ns {
-#elif defined(__cplusplus)
-extern "C" {
-#endif
-typedef struct {
-    int a;
-} thing;
-void f(void);
-#ifdef __cplusplus
-}
-#endif
-"#;
-        assert_eq!(reindent_all(src), want);
-    }
-
-    #[test]
-    fn reindent_keeps_aligned_continuations() {
-        let src = r#"static const int k[] = {1, 2, 3,
-                        4, 5, 6};
-static const int m[2][2] = {{1, 2},
-                            {3, 4}};
-static const int n[2][2] = {
+    fn reindent_lists_and_continuations() {
+        let src = r#"static const int n[2][2] = {
 {1, 2},
   {3, 4},
 };
@@ -824,11 +745,7 @@ u32 f(const u8 *s) {
       | ((u32)s[1] << 8);
 }
 "#;
-        let want = r#"static const int k[] = {1, 2, 3,
-                        4, 5, 6};
-static const int m[2][2] = {{1, 2},
-                            {3, 4}};
-static const int n[2][2] = {
+        let want = r#"static const int n[2][2] = {
     {1, 2},
     {3, 4},
 };

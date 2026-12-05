@@ -1,12 +1,12 @@
 //! Project file tree: lazily listed directories, kept fresh by a file watcher.
 
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, channel};
 
-use crossbeam_channel::{Receiver, unbounded};
 use notify::{RecursiveMode, Watcher};
 
 /// Directory names never shown in the tree.
-pub(crate) const HIDDEN_DIRS: &[&str] = &["build", ".git", "target", ".cache", "node_modules"];
+const HIDDEN_DIRS: &[&str] = &["build", ".git", "target", ".cache", "node_modules"];
 
 pub struct TreeNode {
     pub path: PathBuf,
@@ -37,50 +37,32 @@ impl TreeNode {
 
     /// Re-read every directory that has been listed, keeping the same
     /// lazily-loaded shape.
-    fn refresh(&mut self) {
+    pub fn refresh(&mut self) {
         let Some(old) = self.children.take() else {
             return;
         };
-        let mut fresh = list_dir(&self.path);
-        for child in &mut fresh {
-            if let Some(prev) = old.iter().find(|o| o.path == child.path)
-                && prev.children.is_some()
-            {
-                child.children = Some(Vec::new()); // placeholder, filled below
-            }
-        }
-        for child in &mut fresh {
-            if child.children.is_some() {
-                child.children = Some(list_dir(&child.path));
-                // Recurse into grandchildren that were open before.
-                if let Some(prev) = old.iter().find(|o| o.path == child.path) {
-                    restore_open(child, prev);
-                }
-            }
-        }
-        self.children = Some(fresh);
+        self.children = Some(list_dir(&self.path));
+        restore_open(self, &old);
     }
 }
 
-fn restore_open(node: &mut TreeNode, prev: &TreeNode) {
-    let (Some(kids), Some(prev_kids)) = (node.children.as_mut(), prev.children.as_ref()) else {
-        return;
-    };
-    for kid in kids.iter_mut() {
-        if let Some(p) = prev_kids.iter().find(|p| p.path == kid.path)
-            && p.children.is_some()
+/// Re-list the children of `node` that were listed in `old`.
+fn restore_open(node: &mut TreeNode, old: &[TreeNode]) {
+    for kid in node.children.iter_mut().flatten() {
+        if let Some(prev) = old.iter().find(|p| p.path == kid.path)
+            && let Some(prev_kids) = &prev.children
         {
             kid.children = Some(list_dir(&kid.path));
-            restore_open(kid, p);
+            restore_open(kid, prev_kids);
         }
     }
 }
 
-/// List one directory: dirs first, then files, both alphabetically.
-/// Honors `.gitignore` and hides dotfiles and build output.
-pub fn list_dir(dir: &Path) -> Vec<TreeNode> {
-    let walker = ignore::WalkBuilder::new(dir)
-        .max_depth(Some(1))
+/// Walks `dir` like the file tree shows it: honors `.gitignore`, hides
+/// dotfiles and [`HIDDEN_DIRS`].
+pub fn walker(dir: &Path) -> ignore::WalkBuilder {
+    let mut builder = ignore::WalkBuilder::new(dir);
+    builder
         .hidden(true)
         .git_ignore(true)
         .git_global(false)
@@ -89,9 +71,15 @@ pub fn list_dir(dir: &Path) -> Vec<TreeNode> {
         .filter_entry(|e| {
             let name = e.file_name().to_string_lossy();
             !(e.file_type().is_some_and(|t| t.is_dir()) && HIDDEN_DIRS.contains(&name.as_ref()))
-        })
-        .build();
-    let mut nodes: Vec<TreeNode> = walker
+        });
+    builder
+}
+
+/// List one directory: dirs first, then files, both alphabetically.
+pub fn list_dir(dir: &Path) -> Vec<TreeNode> {
+    let mut nodes: Vec<TreeNode> = walker(dir)
+        .max_depth(Some(1))
+        .build()
         .flatten()
         .filter(|e| e.depth() == 1)
         .map(|e| {
@@ -118,7 +106,7 @@ impl Project {
     pub fn open(root: PathBuf, wake: impl Fn() + Send + Sync + 'static) -> Self {
         let mut tree = TreeNode::new(root.clone(), true);
         tree.children();
-        let (tx, rx) = unbounded();
+        let (tx, rx) = channel();
         let watch_root = root.clone();
         let watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
             let Ok(event) = res else { return };
@@ -164,10 +152,6 @@ impl Project {
             self.tree.refresh();
         }
         changed
-    }
-
-    pub fn reload(&mut self) {
-        self.tree.refresh();
     }
 }
 

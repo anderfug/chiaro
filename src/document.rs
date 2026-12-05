@@ -68,11 +68,7 @@ fn hash_str(s: &str) -> u64 {
 
 impl Document {
     pub fn open(id: DocId, path: &Path) -> std::io::Result<Self> {
-        let bytes = std::fs::read(path)?;
-        let text = match String::from_utf8(bytes) {
-            Ok(s) => s,
-            Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
-        };
+        let text = String::from_utf8_lossy(&std::fs::read(path)?).into_owned();
         let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         Ok(Self {
             id,
@@ -257,7 +253,6 @@ mod tests {
             severity: Severity::Error,
             message: message.into(),
             code: None,
-            source: None,
         }
     }
 
@@ -270,10 +265,8 @@ mod tests {
 
     #[test]
     fn new_diagnostics_wait_fixed_ones_go_at_once() {
-        let dir = std::env::temp_dir().join(format!("cthrough-doc-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("a.c");
-        std::fs::write(&path, "int x;\n").unwrap();
+        let dir = crate::testutil::TempDir::new("doc");
+        let path = dir.write("a.c", "int x;\n");
         let mut doc = Document::open(1, &path).unwrap();
         let hold = Duration::from_secs(60);
 
@@ -302,6 +295,5 @@ mod tests {
         doc.save().unwrap();
         assert_eq!(doc.release_held(hold), None);
         assert_eq!(shown(&doc).len(), 2);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

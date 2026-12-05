@@ -14,6 +14,8 @@ mod makedb;
 mod project;
 mod signature;
 mod symbols;
+#[cfg(test)]
+mod testutil;
 mod toolchain;
 
 use std::path::PathBuf;

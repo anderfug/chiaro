@@ -24,36 +24,21 @@ pub enum Kind {
     Delimiter,
 }
 
-/// Capture names we recognise, in the same order as [`KIND_FOR_NAME`].
-const NAMES: &[&str] = &[
-    "comment",
-    "constant",
-    "function",
-    "keyword",
-    "preproc",
-    "label",
-    "number",
-    "operator",
-    "property",
-    "string",
-    "type",
-    "delimiter",
-    "variable",
-];
-const KIND_FOR_NAME: &[Kind] = &[
-    Kind::Comment,
-    Kind::Constant,
-    Kind::Function,
-    Kind::Keyword,
-    Kind::Preproc,
-    Kind::Label,
-    Kind::Number,
-    Kind::Operator,
-    Kind::Property,
-    Kind::String,
-    Kind::Type,
-    Kind::Delimiter,
-    Kind::Plain,
+/// Capture names we recognise and their colour kind.
+const CAPTURES: &[(&str, Kind)] = &[
+    ("comment", Kind::Comment),
+    ("constant", Kind::Constant),
+    ("function", Kind::Function),
+    ("keyword", Kind::Keyword),
+    ("preproc", Kind::Preproc),
+    ("label", Kind::Label),
+    ("number", Kind::Number),
+    ("operator", Kind::Operator),
+    ("property", Kind::Property),
+    ("string", Kind::String),
+    ("type", Kind::Type),
+    ("delimiter", Kind::Delimiter),
+    ("variable", Kind::Plain),
 ];
 
 /// Extra patterns appended after the grammar's own query. When several
@@ -86,7 +71,8 @@ impl Highlighter {
         let mut config =
             HighlightConfiguration::new(tree_sitter_c::LANGUAGE.into(), "c", &query, "", "")
                 .expect("valid C highlight query");
-        config.configure(NAMES);
+        let names: Vec<&str> = CAPTURES.iter().map(|(name, _)| *name).collect();
+        config.configure(&names);
         Self {
             config,
             ts: TsHighlighter::new(),
@@ -106,7 +92,7 @@ impl Highlighter {
         for event in events {
             match event {
                 Ok(HighlightEvent::HighlightStart(h)) => {
-                    stack.push(KIND_FOR_NAME.get(h.0).copied().unwrap_or(Kind::Plain));
+                    stack.push(CAPTURES.get(h.0).map_or(Kind::Plain, |c| c.1));
                 }
                 Ok(HighlightEvent::HighlightEnd) => {
                     stack.pop();

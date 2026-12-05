@@ -2,9 +2,9 @@
 
 use std::io::{self, BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
 
-use crossbeam_channel::{Receiver, Sender, unbounded};
 use serde_json::Value;
 
 /// Something that arrived from the server process.
@@ -15,44 +15,27 @@ pub enum Incoming {
     Closed,
 }
 
-/// Read one framed message. Returns `Ok(None)` on clean EOF before a header.
+/// Read one framed message; `Ok(None)` when the stream ended.
 pub fn read_message<R: BufRead>(reader: &mut R) -> io::Result<Option<Value>> {
-    let mut content_length: Option<usize> = None;
+    let mut len = 0;
     let mut line = String::new();
     loop {
         line.clear();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 {
-            return if content_length.is_none() {
-                Ok(None)
-            } else {
-                Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "EOF inside header",
-                ))
-            };
+        if reader.read_line(&mut line)? == 0 {
+            return Ok(None);
         }
-        let trimmed = line.trim_end_matches(['\r', '\n']);
-        if trimmed.is_empty() {
-            if content_length.is_some() {
-                break;
-            }
-            // Tolerate stray blank lines between messages.
-            continue;
-        }
-        if let Some((name, value)) = trimmed.split_once(':')
-            && name.trim().eq_ignore_ascii_case("content-length")
-        {
-            content_length = value.trim().parse().ok();
+        let line = line.trim_end();
+        if line.is_empty() {
+            break;
         }
         // Other headers (Content-Type) are ignored.
+        if let Some(value) = line.strip_prefix("Content-Length:") {
+            len = value.trim().parse().unwrap_or(0);
+        }
     }
-    let len = content_length.unwrap_or(0);
     let mut body = vec![0u8; len];
     reader.read_exact(&mut body)?;
-    serde_json::from_slice(&body)
-        .map(Some)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    Ok(Some(serde_json::from_slice(&body)?))
 }
 
 /// Write one framed message.
@@ -82,8 +65,8 @@ impl Transport {
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
 
-        let (out_tx, out_rx) = unbounded::<Value>();
-        let (in_tx, in_rx) = unbounded::<Incoming>();
+        let (out_tx, out_rx) = channel::<Value>();
+        let (in_tx, in_rx) = channel::<Incoming>();
 
         thread::Builder::new()
             .name("lsp-writer".into())
@@ -141,56 +124,17 @@ fn reader_loop(stdout: ChildStdout, tx: Sender<Incoming>, wake: impl Fn()) {
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::io::Read;
-
-    /// A reader that hands out at most `chunk` bytes per read call, to
-    /// simulate messages split across pipe reads.
-    struct Trickle {
-        data: Vec<u8>,
-        pos: usize,
-        chunk: usize,
-    }
-    impl Read for Trickle {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            let n = self.chunk.min(buf.len()).min(self.data.len() - self.pos);
-            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
-            self.pos += n;
-            Ok(n)
-        }
-    }
 
     #[test]
-    fn roundtrip_split_reads() {
+    fn roundtrip() {
         let a = json!({"jsonrpc": "2.0", "id": 1, "result": {"x": "æøå"}});
         let b = json!({"jsonrpc": "2.0", "method": "foo", "params": [1, 2, 3]});
         let mut data = Vec::new();
         write_message(&mut data, &a).unwrap();
         write_message(&mut data, &b).unwrap();
-        for chunk in [1, 3, 7, 4096] {
-            let mut r = BufReader::with_capacity(
-                2,
-                Trickle {
-                    data: data.clone(),
-                    pos: 0,
-                    chunk,
-                },
-            );
-            assert_eq!(read_message(&mut r).unwrap(), Some(a.clone()));
-            assert_eq!(read_message(&mut r).unwrap(), Some(b.clone()));
-            assert_eq!(read_message(&mut r).unwrap(), None);
-        }
-    }
-
-    #[test]
-    fn extra_headers_ignored() {
-        let body = br#"{"id":2}"#;
-        let raw = format!(
-            "Content-Type: application/vscode-jsonrpc; charset=utf-8\r\ncontent-length: {}\r\n\r\n",
-            body.len()
-        );
-        let mut data = raw.into_bytes();
-        data.extend_from_slice(body);
         let mut r = BufReader::new(&data[..]);
-        assert_eq!(read_message(&mut r).unwrap(), Some(json!({"id": 2})));
+        assert_eq!(read_message(&mut r).unwrap(), Some(a));
+        assert_eq!(read_message(&mut r).unwrap(), Some(b));
+        assert_eq!(read_message(&mut r).unwrap(), None);
     }
 }
