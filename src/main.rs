@@ -7,10 +7,13 @@ mod diagnostics;
 mod document;
 mod editor;
 mod highlight;
+mod history;
 mod indent;
 mod lsp;
 mod makedb;
 mod project;
+mod signature;
+mod symbols;
 mod toolchain;
 
 use std::path::PathBuf;
@@ -28,6 +31,7 @@ fn main() -> eframe::Result {
     let root: Option<PathBuf> = args.next();
     let files: Vec<PathBuf> = args.collect();
     let cfg = config::Config::load();
+    let history = history::History::load();
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -40,6 +44,6 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "cthrough",
         options,
-        Box::new(move |cc| Ok(Box::new(app::App::new(cc, cfg, root, files)))),
+        Box::new(move |cc| Ok(Box::new(app::App::new(cc, cfg, history, root, files)))),
     )
 }

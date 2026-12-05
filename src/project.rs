@@ -6,7 +6,7 @@ use crossbeam_channel::{Receiver, unbounded};
 use notify::{RecursiveMode, Watcher};
 
 /// Directory names never shown in the tree.
-const HIDDEN_DIRS: &[&str] = &["build", ".git", "target", ".cache", "node_modules"];
+pub(crate) const HIDDEN_DIRS: &[&str] = &["build", ".git", "target", ".cache", "node_modules"];
 
 pub struct TreeNode {
     pub path: PathBuf,

@@ -1,6 +1,6 @@
 //! Top-level application state and layout.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -17,10 +17,23 @@ use crate::diagnostics::{LineIndex, byte_index};
 use crate::document::{DocId, Document};
 use crate::editor;
 use crate::highlight::{Highlighter, Theme};
+use crate::history::History;
 use crate::lsp::client::RequestId;
 use crate::lsp::{LspClient, LspEvent, uri_to_path};
 use crate::project::{Project, TreeNode};
+use crate::signature;
+use crate::symbols::{self, ProjectSymbols};
 use crate::toolchain::Toolchain;
+
+/// Send a document's unsent edits to clangd now (requests must see the
+/// current text, not the debounced one).
+fn send_pending_change(lsp: &mut LspClient, doc: &mut Document) {
+    if doc.lsp_pending {
+        doc.version += 1;
+        doc.lsp_pending = false;
+        lsp.did_change(&doc.uri, doc.version, &doc.text);
+    }
+}
 
 /// Quiet time after the last keystroke before the text is sent to clangd.
 const DID_CHANGE_DEBOUNCE: Duration = Duration::from_millis(300);
@@ -74,6 +87,12 @@ pub struct App {
     lsp: Option<LspClient>,
     /// The completion request in flight (at most one) and its document.
     completion_req: Option<(RequestId, DocId)>,
+    /// The signature help request in flight (at most one) and its document.
+    signature_req: Option<(RequestId, DocId)>,
+    /// Names declared in the project's files (completion ranks them first).
+    symbols: ProjectSymbols,
+    /// A background project scan for `symbols`.
+    symbols_scan: Option<Receiver<HashMap<PathBuf, HashSet<String>>>>,
     lsp_status: String,
     lsp_server: String,
     job: Option<Receiver<JobMsg>>,
@@ -81,7 +100,11 @@ pub struct App {
     show_log: bool,
     confirm_close: Option<DocId>,
     confirm_quit: bool,
+    /// Project to open once the user decided about unsaved changes.
+    confirm_switch: Option<PathBuf>,
     allow_quit: bool,
+    /// Recently opened projects (`history.toml`).
+    history: History,
     status: String,
     /// Dev aid: `CTHROUGH_SCREENSHOT=out.ppm` saves a screenshot after
     /// `CTHROUGH_SCREENSHOT_DELAY_MS` (default 3000) and quits.
@@ -92,12 +115,15 @@ impl App {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         cfg: Config,
+        history: History,
         root: Option<PathBuf>,
         files: Vec<PathBuf>,
     ) -> Self {
         let ctx = cc.egui_ctx.clone();
-        // Dark/light follows the OS until changed in the Settings menu (not saved).
-        ctx.set_theme(egui::ThemePreference::System);
+        // Dark/light from config.toml (the Settings menu writes it; default: the OS).
+        ctx.set_theme(egui::ThemePreference::from(cfg.theme));
+        // Without a project argument, reopen the last project (if it still exists).
+        let root = root.or_else(|| history.last_project());
         let tc = Toolchain::discover(&cfg);
         let theme = Theme::new(
             FontId::monospace(cfg.font_size),
@@ -116,6 +142,9 @@ impl App {
             next_id: 1,
             lsp: None,
             completion_req: None,
+            signature_req: None,
+            symbols: ProjectSymbols::default(),
+            symbols_scan: None,
             lsp_status: "no project".into(),
             lsp_server: String::new(),
             job: None,
@@ -123,7 +152,9 @@ impl App {
             show_log: false,
             confirm_close: None,
             confirm_quit: false,
+            confirm_switch: None,
             allow_quit: false,
+            history,
             status: String::new(),
             screenshot: std::env::var_os("CTHROUGH_SCREENSHOT").map(|p| {
                 let delay = std::env::var("CTHROUGH_SCREENSHOT_DELAY_MS")
@@ -201,8 +232,33 @@ impl App {
         for line in lines {
             self.log_line(line);
         }
+        self.history.add_recent(&root);
+        self.history.save();
         self.project = Some(Project::open(root, self.wake()));
+        self.symbols = ProjectSymbols::default();
+        self.scan_symbols();
         self.start_lsp();
+    }
+
+    /// (Re)scan the project's declared names on a background thread.
+    fn scan_symbols(&mut self) {
+        let Some(root) = self.root().map(Path::to_path_buf) else {
+            return;
+        };
+        let (tx, rx) = unbounded();
+        let wake = self.wake();
+        std::thread::spawn(move || {
+            let _ = tx.send(symbols::scan(&root));
+            wake();
+        });
+        self.symbols_scan = Some(rx);
+    }
+
+    fn poll_symbols(&mut self) {
+        if let Some(files) = self.symbols_scan.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.symbols = ProjectSymbols::new(files);
+            self.symbols_scan = None;
+        }
     }
 
     fn root(&self) -> Option<&Path> {
@@ -249,6 +305,16 @@ impl App {
             dialog = dialog.set_directory(root.parent().unwrap_or(root));
         }
         if let Some(dir) = dialog.pick_folder() {
+            self.request_open_project(dir);
+        }
+    }
+
+    /// Open another project, asking first if files have unsaved changes
+    /// (opening a project closes all tabs).
+    fn request_open_project(&mut self, dir: PathBuf) {
+        if self.any_dirty() {
+            self.confirm_switch = Some(dir);
+        } else {
             self.open_project(dir);
         }
     }
@@ -267,6 +333,7 @@ impl App {
             return;
         };
         self.completion_req = None;
+        self.signature_req = None;
         let args = self.tc.clangd_args(&db_dir);
         self.log_line(format!("starting {} {}", clangd.display(), args.join(" ")));
         match LspClient::start(&clangd, &args, &root, self.wake()) {
@@ -275,6 +342,7 @@ impl App {
                     doc.version += 1;
                     doc.lsp_pending = false;
                     client.did_open(&doc.uri, doc.version, &doc.text);
+                    doc.built = false;
                 }
                 self.lsp = Some(client);
                 self.lsp_status = "clangd starting…".into();
@@ -313,6 +381,18 @@ impl App {
                     let canonical = std::fs::canonicalize(&path).unwrap_or(path);
                     if let Some(doc) = self.docs.values_mut().find(|d| d.canonical == canonical) {
                         doc.set_diagnostics(diagnostics, DIAGNOSTICS_HOLD);
+                        // The first diagnostics mean clangd has parsed the file
+                        // with its headers. A completion answered before that
+                        // came from clangd's fallback (no headers): ask again.
+                        if !std::mem::replace(&mut doc.built, true)
+                            && doc.completion.is_some()
+                            && doc.completion_wanted.is_none()
+                        {
+                            doc.completion_wanted = Some(completion::Trigger {
+                                cursor: doc.cursor_char,
+                                character: None,
+                            });
+                        }
                     }
                 }
                 LspEvent::Status(s) => {
@@ -334,12 +414,28 @@ impl App {
                             Ok(value) => self.apply_completion(doc_id, &value),
                             Err(e) => log::debug!("completion failed: {e}"),
                         }
+                    } else if method == "textDocument/signatureHelp"
+                        && let Some((req, doc_id)) = self.signature_req
+                        && req == id
+                    {
+                        self.signature_req = None;
+                        if let Some(doc) = self.docs.get_mut(&doc_id) {
+                            doc.signature = match result {
+                                Ok(value) => signature::parse(&value),
+                                Err(e) => {
+                                    log::debug!("signature help failed: {e}");
+                                    None
+                                }
+                            };
+                        }
+                        self.ctx.request_repaint();
                     } else {
                         log::debug!("unhandled response to {method}: {result:?}");
                     }
                 }
                 LspEvent::Exited => {
                     self.completion_req = None;
+                    self.signature_req = None;
                     self.lsp_status = "clangd exited".into();
                     self.log_line("clangd exited");
                     self.lsp = None;
@@ -378,11 +474,7 @@ impl App {
             return;
         }
         // clangd must complete on the current text, not the debounced one.
-        if doc.lsp_pending {
-            doc.version += 1;
-            doc.lsp_pending = false;
-            lsp.did_change(&doc.uri, doc.version, &doc.text);
-        }
+        send_pending_change(lsp, doc);
         let pos =
             LineIndex::new(&doc.text).lsp_of(&doc.text, byte_index(&doc.text, trigger.cursor));
         let id = lsp.request(
@@ -396,12 +488,57 @@ impl App {
         self.completion_req = Some((id, doc.id));
     }
 
+    /// Send the signature help request an editor asked for (same pattern as
+    /// [`Self::request_completion`]).
+    fn request_signature(&mut self) {
+        let Some(lsp) = self.lsp.as_mut() else {
+            for doc in self.docs.values_mut() {
+                doc.signature_wanted = None;
+            }
+            return;
+        };
+        if !lsp.is_ready() || self.signature_req.is_some() {
+            return;
+        }
+        let Some(doc) = self
+            .docs
+            .values_mut()
+            .find(|d| d.signature_wanted.is_some())
+        else {
+            return;
+        };
+        let Some(trigger) = doc.signature_wanted.take() else {
+            return;
+        };
+        if !doc.is_c_like() {
+            doc.signature = None;
+            return;
+        }
+        send_pending_change(lsp, doc);
+        let pos =
+            LineIndex::new(&doc.text).lsp_of(&doc.text, byte_index(&doc.text, trigger.cursor));
+        let id = lsp.request(
+            "textDocument/signatureHelp",
+            serde_json::json!({
+                "textDocument": {"uri": doc.uri},
+                "position": {"line": pos.line, "character": pos.character},
+                "context": trigger.context(),
+            }),
+        );
+        self.signature_req = Some((id, doc.id));
+    }
+
     /// A completion reply: fill the document's session (if still open).
     fn apply_completion(&mut self, doc_id: DocId, value: &serde_json::Value) {
         let Some(doc) = self.docs.get_mut(&doc_id) else {
             return;
         };
-        let (start, items) = completion::parse(value, &doc.text, doc.cursor_char);
+        // The open file counts with its unsaved text (new functions, locals).
+        let local = doc.declared_names();
+        let symbols = &self.symbols;
+        let (start, items) = completion::parse(value, &doc.text, doc.cursor_char, |name| {
+            local.contains(name) || symbols.contains(name)
+        });
         let Some(session) = doc.completion.as_mut() else {
             return;
         };
@@ -663,12 +800,12 @@ impl App {
                 if doc.is_c_like()
                     && let Some(lsp) = self.lsp.as_mut()
                 {
-                    if doc.lsp_pending {
-                        doc.version += 1;
-                        doc.lsp_pending = false;
-                        lsp.did_change(&doc.uri, doc.version, &doc.text);
-                    }
+                    send_pending_change(lsp, doc);
                     lsp.did_save(&doc.uri);
+                }
+                if doc.is_c_like() && root.as_ref().is_some_and(|r| doc.canonical.starts_with(r)) {
+                    let names = doc.declared_names().as_ref().clone();
+                    self.symbols.set_file(doc.canonical.clone(), names);
                 }
                 // Saving the project's Makefile refreshes the compile database.
                 let root_makefile = crate::makedb::is_makefile(&doc.path)
@@ -757,6 +894,7 @@ impl App {
                 {
                     self.pick_folder();
                 }
+                ui.menu_button("Open Recent", |ui| self.recent_menu(ui));
                 if ui
                     .add(egui::Button::new("Save").shortcut_text(ui.ctx().format_shortcut(&SAVE)))
                     .clicked()
@@ -830,9 +968,75 @@ impl App {
                 ui.radio_value(&mut pref, egui::ThemePreference::Light, "Light mode");
                 if pref != before {
                     ui.ctx().set_theme(pref);
+                    if let Err(e) = self.cfg.save_theme(pref.into()) {
+                        log::warn!("{e}");
+                        self.status = e;
+                    }
                 }
             });
         });
+    }
+
+    /// File → Open Recent: the last projects, newest first.
+    fn recent_menu(&mut self, ui: &mut egui::Ui) {
+        if self.history.recent.is_empty() {
+            ui.add_enabled(false, egui::Button::new("No recent projects"));
+            return;
+        }
+        let home = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf());
+        let mut open = None;
+        for dir in &self.history.recent {
+            let name = dir.file_name().map_or_else(
+                || dir.display().to_string(),
+                |n| n.to_string_lossy().into_owned(),
+            );
+            // `~/Projects` rather than `/home/me/Projects`.
+            let parent = dir.parent().map_or(String::new(), |p| {
+                match home.as_deref().and_then(|h| p.strip_prefix(h).ok()) {
+                    Some(rel) if rel.as_os_str().is_empty() => "~".to_string(),
+                    Some(rel) => format!("~/{}", rel.display()),
+                    None => p.display().to_string(),
+                }
+            });
+            let exists = dir.is_dir();
+            let current = self.root() == Some(dir.as_path());
+            let mut text = egui::text::LayoutJob::default();
+            let style = ui.style();
+            let strong = egui::TextFormat {
+                color: style.visuals.text_color(),
+                font_id: egui::TextStyle::Button.resolve(style),
+                ..Default::default()
+            };
+            let weak = egui::TextFormat {
+                color: style.visuals.weak_text_color(),
+                ..strong.clone()
+            };
+            text.append(&name, 0.0, strong);
+            text.append(&parent, 12.0, weak.clone());
+            if !exists {
+                text.append("(missing)", 8.0, weak);
+            }
+            if ui
+                .add_enabled(exists && !current, egui::Button::new(text))
+                .on_hover_text(dir.display().to_string())
+                .on_disabled_hover_text(if current {
+                    "Already open".to_string()
+                } else {
+                    format!("{} no longer exists", dir.display())
+                })
+                .clicked()
+            {
+                open = Some(dir.clone());
+            }
+        }
+        ui.separator();
+        if ui.button("Clear Recent").clicked() {
+            self.history.recent.clear();
+            self.history.save();
+        }
+        if let Some(dir) = open {
+            self.request_open_project(dir);
+        }
     }
 
     fn banner(&mut self, ui: &mut egui::Ui) {
@@ -981,6 +1185,50 @@ impl App {
                     self.confirm_close = None;
                 }
                 Some(_) => self.confirm_close = None,
+                None => {}
+            }
+        }
+        if let Some(dir) = self.confirm_switch.clone() {
+            let mut choice = None;
+            egui::Modal::new(egui::Id::unique("confirm-switch")).show(ctx, |ui| {
+                ui.heading("Unsaved changes");
+                ui.label(format!(
+                    "Some files have unsaved changes. Opening {} closes all tabs.",
+                    dir.file_name().map_or_else(
+                        || dir.display().to_string(),
+                        |n| n.to_string_lossy().into_owned()
+                    )
+                ));
+                ui.horizontal(|ui| {
+                    if ui.button("Save all and open").clicked() {
+                        choice = Some(1);
+                    }
+                    if ui.button("Open without saving").clicked() {
+                        choice = Some(2);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        choice = Some(0);
+                    }
+                });
+            });
+            match choice {
+                Some(1) => {
+                    self.confirm_switch = None;
+                    let dirty: Vec<DocId> = self
+                        .docs
+                        .values()
+                        .filter(|d| d.dirty)
+                        .map(|d| d.id)
+                        .collect();
+                    if dirty.into_iter().all(|id| self.save_doc(id)) {
+                        self.open_project(dir);
+                    }
+                }
+                Some(2) => {
+                    self.confirm_switch = None;
+                    self.open_project(dir);
+                }
+                Some(_) => self.confirm_switch = None,
                 None => {}
             }
         }
@@ -1183,8 +1431,9 @@ impl eframe::App for App {
         // Background work first, so this frame shows the latest state.
         self.poll_lsp();
         self.poll_job();
-        if let Some(p) = self.project.as_mut() {
-            p.poll_changes();
+        self.poll_symbols();
+        if self.project.as_mut().is_some_and(Project::poll_changes) {
+            self.scan_symbols();
         }
         self.flush_changes();
         self.release_held_diagnostics();
@@ -1243,6 +1492,7 @@ impl eframe::App for App {
             });
 
         self.request_completion();
+        self.request_signature();
         self.dialogs(&ctx);
         self.maybe_screenshot(&ctx);
     }
@@ -1297,7 +1547,13 @@ mod tests {
         let mut harness = Harness::builder()
             .with_size(egui::vec2(1200.0, 800.0))
             .build_eframe(move |cc| {
-                App::new(cc, Config::default(), Some(root_for_app), Vec::new())
+                App::new(
+                    cc,
+                    Config::default(),
+                    History::in_memory(),
+                    Some(root_for_app),
+                    Vec::new(),
+                )
             });
         harness.run_steps(3);
 
@@ -1366,11 +1622,189 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// A path for a temp `config.toml`/`history.toml` (the file doesn't exist).
+    fn temp_file(name: &str) -> PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("cthrough-ui-{name}-{}.toml", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        path
+    }
+
+    fn canonical(p: &Path) -> PathBuf {
+        std::fs::canonicalize(p).unwrap()
+    }
+
+    fn open_recent_menu(harness: &mut Harness<'_, App>) {
+        harness.get_by_label("File").click();
+        harness.run_steps(2);
+        harness.get_by_label("Open Recent").click();
+        harness.run_steps(2);
+    }
+
+    fn app_with(cfg: PathBuf, history: PathBuf, root: Option<PathBuf>) -> Harness<'static, App> {
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1000.0, 700.0))
+            .build_eframe(move |cc| {
+                App::new(
+                    cc,
+                    Config::load_from(cfg.clone()),
+                    History::load_from(history.clone()),
+                    root.clone(),
+                    vec![],
+                )
+            });
+        harness.run_steps(2);
+        harness
+    }
+
+    #[test]
+    fn theme_goes_to_config_toml_and_projects_to_history() {
+        use egui_kittest::kittest::{By, NodeT};
+        let (cfg, hist) = (temp_file("theme-config"), temp_file("theme-history"));
+        std::fs::write(&cfg, "# my settings\nfont_size = 14.0\n").unwrap();
+        let (a, b) = (temp_project("recent-a"), temp_project("recent-b"));
+        let mut harness = app_with(cfg.clone(), hist.clone(), Some(a.clone()));
+        let saved = || History::load_from(hist.clone()).recent;
+        assert_eq!(saved(), [canonical(&a)], "opening a project records it");
+
+        // The theme is written into config.toml, keeping what was there.
+        harness.get_by_label("Settings").click();
+        harness.run_steps(2);
+        harness.get_by_label("Light mode").click();
+        harness.run_steps(2);
+        harness.key_press(Key::Escape);
+        harness.run_steps(2);
+        assert_eq!(
+            std::fs::read_to_string(&cfg).unwrap(),
+            "# my settings\nfont_size = 14.0\ntheme = \"light\"\n"
+        );
+
+        // Newest first; the open project is listed but disabled.
+        harness.state_mut().open_project(b.clone());
+        harness.run_steps(2);
+        assert_eq!(saved(), [canonical(&b), canonical(&a)]);
+        open_recent_menu(&mut harness);
+        // (The open project's name is also in the file tree: look at buttons.)
+        let name = |p: &Path| p.file_name().unwrap().to_string_lossy().into_owned();
+        let (name_a, name_b) = (name(&a), name(&b));
+        assert!(
+            harness
+                .get(By::new().role(Role::Button).label_contains(&name_b))
+                .accesskit_node()
+                .is_disabled()
+        );
+        harness
+            .get(By::new().role(Role::Button).label_contains(&name_a))
+            .click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().root(), Some(canonical(&a).as_path()));
+        assert_eq!(saved(), [canonical(&a), canonical(&b)]);
+
+        // A new start reads the theme back and reopens the last project.
+        let restarted = app_with(cfg.clone(), hist.clone(), None);
+        assert_eq!(restarted.state().cfg.theme, crate::config::Theme::Light);
+        assert_eq!(restarted.state().root(), Some(canonical(&a).as_path()));
+        for dir in [&a, &b] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        let _ = std::fs::remove_file(&cfg);
+        let _ = std::fs::remove_file(&hist);
+    }
+
+    #[test]
+    fn last_project_reopens_unless_one_is_given() {
+        let (cfg, hist) = (temp_file("reopen-config"), temp_file("reopen-history"));
+        let (a, b, c) = (
+            temp_project("reopen-a"),
+            temp_project("reopen-b"),
+            temp_project("reopen-c"),
+        );
+        let mut pre = History::load_from(hist.clone());
+        pre.add_recent(&a);
+        pre.add_recent(&b);
+        pre.save();
+
+        // The newest one opens.
+        let app = app_with(cfg.clone(), hist.clone(), None);
+        assert_eq!(app.state().root(), Some(canonical(&b).as_path()));
+        drop(app);
+
+        // A project argument wins (and becomes the newest).
+        let app = app_with(cfg.clone(), hist.clone(), Some(c.clone()));
+        assert_eq!(app.state().root(), Some(canonical(&c).as_path()));
+        drop(app);
+
+        // A deleted folder is skipped.
+        let _ = std::fs::remove_dir_all(&c);
+        let app = app_with(cfg.clone(), hist.clone(), None);
+        assert_eq!(app.state().root(), Some(canonical(&b).as_path()));
+        drop(app);
+        for dir in [&a, &b] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        let _ = std::fs::remove_file(&hist);
+        assert!(!cfg.exists(), "nothing wrote config.toml");
+    }
+
+    #[test]
+    fn switching_project_with_unsaved_changes_asks_first() {
+        let path = temp_file("switch-history");
+        let (a, b) = (temp_project("switch-a"), temp_project("switch-b"));
+        let mut pre = History::load_from(path.clone());
+        pre.add_recent(&b);
+        pre.save();
+        let (path_app, a_app) = (path.clone(), a.clone());
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1000.0, 700.0))
+            .build_eframe(move |cc| {
+                App::new(
+                    cc,
+                    Config::default(),
+                    History::load_from(path_app.clone()),
+                    Some(a_app.clone()),
+                    vec!["src/util.c".into()],
+                )
+            });
+        harness.run_steps(2);
+        harness.get_by_role(Role::MultilineTextInput).focus();
+        harness.run_steps(1);
+        harness.get_by_role(Role::MultilineTextInput).type_text("x");
+        harness.run_steps(2);
+        assert!(harness.state().any_dirty());
+        let b_name = b.file_name().unwrap().to_string_lossy().into_owned();
+
+        // Cancel keeps the project and the edit.
+        open_recent_menu(&mut harness);
+        harness.get_by_label_contains(&b_name).click();
+        harness.run_steps(2);
+        harness.get_by_label("Unsaved changes");
+        harness.get_by_label("Cancel").click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().root(), Some(canonical(&a).as_path()));
+        assert!(harness.state().any_dirty());
+        assert!(harness.query_by_label("Unsaved changes").is_none());
+
+        // "Open without saving" switches and drops the edit.
+        open_recent_menu(&mut harness);
+        harness.get_by_label_contains(&b_name).click();
+        harness.run_steps(2);
+        harness.get_by_label("Open without saving").click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().root(), Some(canonical(&b).as_path()));
+        assert!(harness.state().docs.is_empty());
+        let util = std::fs::read_to_string(a.join("src/util.c")).unwrap();
+        assert!(!util.starts_with('x'), "nothing was saved");
+        for dir in [&a, &b] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
     #[test]
     fn settings_menu_switches_theme_and_menus_show_shortcuts() {
         let mut harness = Harness::builder()
             .with_size(egui::vec2(1000.0, 700.0))
-            .build_eframe(|cc| App::new(cc, Config::default(), None, vec![]));
+            .build_eframe(|cc| App::new(cc, Config::default(), History::in_memory(), None, vec![]));
         harness.run_steps(2);
         // (egui_kittest forces its own theme, so the OS default isn't testable here.)
         let pref = |h: &Harness<'_, App>| h.ctx.options(|o| o.theme_preference);
@@ -1411,6 +1845,7 @@ mod tests {
                 App::new(
                     cc,
                     Config::default(),
+                    History::in_memory(),
                     Some(root_for_app.clone()),
                     vec!["src/demo.c".into()],
                 )
@@ -1520,6 +1955,7 @@ mod tests {
                 App::new(
                     cc,
                     Config::default(),
+                    History::in_memory(),
                     Some(root_for_app.clone()),
                     vec!["src/demo.c".into()],
                 )
@@ -1575,6 +2011,233 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// A harness on a temp host-c11 copy plus `files` (`src/demo.c` is
+    /// opened), or `None` (dir removed) when there is no clangd.
+    fn completion_harness(
+        name: &str,
+        files: &[(&str, &str)],
+    ) -> Option<(PathBuf, Harness<'static, App>)> {
+        let root = temp_project(name);
+        for (path, text) in files {
+            std::fs::write(root.join(path), text).unwrap();
+        }
+        let root_for_app = root.clone();
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1200.0, 800.0))
+            .build_eframe(move |cc| {
+                App::new(
+                    cc,
+                    Config::default(),
+                    History::in_memory(),
+                    Some(root_for_app.clone()),
+                    vec!["src/demo.c".into()],
+                )
+            });
+        harness.run_steps(3);
+        if harness.state().tc.clangd.is_none() {
+            let _ = std::fs::remove_dir_all(&root);
+            return None;
+        }
+        harness.get_by_role(Role::MultilineTextInput).focus();
+        harness.run_steps(2);
+        Some((root, harness))
+    }
+
+    fn the_doc(app: &App) -> &Document {
+        app.docs.values().next().unwrap()
+    }
+
+    #[test]
+    fn completion_ranks_project_symbols_first() {
+        let Some((root, mut harness)) = completion_harness(
+            "rank",
+            &[
+                ("src/pr.h", "void pump_ready(void);\n"),
+                (
+                    "src/demo.c",
+                    "#include <stdio.h>\n#include \"pr.h\"\nint main(void) {\n  ",
+                ),
+            ],
+        ) else {
+            return; // needs a real clangd
+        };
+        // The scan runs in the background: wait until it found pr.h.
+        assert!(step_until(&mut harness, 10, |app| app
+            .symbols
+            .contains("pump_ready")));
+        harness
+            .get_by_role(Role::MultilineTextInput)
+            .type_text("pr");
+        assert!(
+            step_until(&mut harness, 20, |app| the_doc(app)
+                .completion
+                .as_ref()
+                .is_some_and(|s| s.items.iter().any(|i| i.insert == "printf"))),
+            "clangd suggests printf for `pr`; got {:?}",
+            the_doc(harness.state()).completion.as_ref().map(|s| s
+                .items
+                .iter()
+                .map(|i| i.insert.clone())
+                .collect::<Vec<_>>())
+        );
+        let items = &the_doc(harness.state()).completion.as_ref().unwrap().items;
+        assert_eq!(items[0].insert, "pump_ready", "project symbol first");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn signature_help_follows_the_call() {
+        let Some((root, mut harness)) = completion_harness(
+            "signature",
+            &[("src/demo.c", "#include \"util.h\"\nint main(void) {\n  ")],
+        ) else {
+            return; // needs a real clangd
+        };
+        let active = |app: &App| {
+            the_doc(app)
+                .signature
+                .as_ref()
+                .filter(|s| s.label.starts_with("clamp_i32("))
+                .map(|s| s.active)
+        };
+        harness
+            .get_by_role(Role::MultilineTextInput)
+            .type_text("clamp_i");
+        assert!(step_until(&mut harness, 20, |app| the_doc(app)
+            .completion
+            .as_ref()
+            .is_some_and(|s| s
+                .items
+                .iter()
+                .any(|i| i.insert == "clamp_i32"))));
+        harness.run_steps(2);
+
+        // Accepting the function shows its parameters, first one active.
+        harness.key_press(Key::Tab);
+        assert!(
+            step_until(&mut harness, 10, |app| active(app) == Some(Some(0))),
+            "signature after Tab: {:?}",
+            the_doc(harness.state()).signature
+        );
+        harness.run_steps(2);
+        assert!(
+            harness
+                .query_by_label_contains("clamp_i32(int32_t v, int32_t lo")
+                .is_some(),
+            "the hint is on screen"
+        );
+
+        // A comma moves to the next parameter.
+        harness
+            .get_by_role(Role::MultilineTextInput)
+            .type_text("1, ");
+        assert!(step_until(&mut harness, 10, |app| active(app) == Some(Some(1))));
+
+        // Escape closes the hint but keeps the editor focused.
+        harness.key_press(Key::Escape);
+        harness.run_steps(2);
+        assert!(the_doc(harness.state()).signature.is_none());
+        harness.get_by_role(Role::MultilineTextInput).type_text("2");
+        harness.run_steps(2);
+        assert!(the_doc(harness.state()).text.ends_with("clamp_i32(1, 2)"));
+
+        // The next comma brings it back; leaving the call closes it.
+        harness.get_by_role(Role::MultilineTextInput).type_text(",");
+        assert!(step_until(&mut harness, 10, |app| active(app) == Some(Some(2))));
+        harness.key_press(Key::End);
+        assert!(
+            step_until(&mut harness, 10, |app| the_doc(app).signature.is_none()),
+            "cursor after `)` closes the hint"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn diagnostic_popup_stays_and_text_can_be_copied() {
+        let Some((root, mut harness)) = completion_harness(
+            "diagpopup",
+            &[(
+                "src/demo.c",
+                "#include \"nope.h\"\nint main(void) { return 0; }\n",
+            )],
+        ) else {
+            return; // needs a real clangd
+        };
+        assert!(step_until(&mut harness, 20, |app| the_doc(app)
+            .diagnostics
+            .iter()
+            .any(|d| d.is_include_error())));
+        // Rest the pointer on the gutter of line 1 (the include error).
+        let editor = harness.get_by_role(Role::MultilineTextInput).rect();
+        let row_h = harness
+            .ctx
+            .fonts_mut(|f| f.row_height(&egui::FontId::monospace(Config::default().font_size)));
+        let gutter = egui::pos2(editor.left() + 8.0, editor.top() + 4.0 + row_h / 2.0);
+        harness.hover_at(gutter);
+        let popup_text = "file not found";
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while harness.query_by_label_contains(popup_text).is_none() && Instant::now() < deadline {
+            harness.step();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            harness.query_by_label_contains(popup_text).is_some(),
+            "popup opens after resting on the gutter"
+        );
+
+        // Moving onto the popup keeps it open (it doesn't follow the pointer).
+        let label = harness.get_by_label_contains(popup_text).rect();
+        harness.hover_at(label.center());
+        harness.run_steps(3);
+        assert!(harness.query_by_label_contains(popup_text).is_some());
+
+        // Drag across the message and copy it.
+        let (a, b) = (
+            label.left_center() + egui::vec2(1.0, 0.0),
+            label.right_center() - egui::vec2(1.0, 0.0),
+        );
+        harness.hover_at(a);
+        harness.run_steps(1);
+        harness.drag_at(a);
+        harness.run_steps(1);
+        harness.hover_at(b);
+        harness.run_steps(1);
+        harness.event(egui::Event::PointerButton {
+            pos: b,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        });
+        harness.run_steps(1);
+        harness.event(egui::Event::Copy);
+        harness.step();
+        let copied: Vec<String> = harness
+            .output()
+            .platform_output
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                egui::OutputCommand::CopyText(t) => Some(t.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            copied.iter().any(|t| t.contains("'nope.h' file not found")),
+            "copied {copied:?}"
+        );
+        assert!(harness.query_by_label_contains(popup_text).is_some());
+        assert!(
+            harness.get_by_role(Role::MultilineTextInput).is_focused(),
+            "selecting in the popup keeps the editor focused"
+        );
+
+        // Leaving it closes it.
+        harness.hover_at(egui::pos2(editor.right() - 20.0, editor.bottom() - 20.0));
+        harness.run_steps(3);
+        assert!(harness.query_by_label_contains(popup_text).is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn closing_dirty_tab_asks_first() {
         let root = temp_project("close");
@@ -1585,6 +2248,7 @@ mod tests {
                 App::new(
                     cc,
                     Config::default(),
+                    History::in_memory(),
                     Some(root_for_app.clone()),
                     vec!["src/util.c".into()],
                 )
@@ -1634,6 +2298,7 @@ mod tests {
                 App::new(
                     cc,
                     Config::default(),
+                    History::in_memory(),
                     Some(root_for_app.clone()),
                     Vec::new(),
                 )
@@ -1702,6 +2367,7 @@ mod tests {
                 App::new(
                     cc,
                     Config::default(),
+                    History::in_memory(),
                     Some(root_for_app.clone()),
                     vec!["src/demo.c".into()],
                 )

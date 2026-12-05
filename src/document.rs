@@ -1,5 +1,6 @@
 //! An open file: text, dirty state, LSP sync state and cached highlighting.
 
+use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -43,6 +44,15 @@ pub struct Document {
     pub completion: Option<crate::completion::Session>,
     /// Completion request wanted by the editor; sent by `App`.
     pub completion_wanted: Option<crate::completion::Trigger>,
+    /// Signature help popup for the call the cursor is in.
+    pub signature: Option<crate::signature::Signature>,
+    /// Signature help request wanted by the editor; sent by `App`.
+    pub signature_wanted: Option<crate::signature::Trigger>,
+    /// clangd has published diagnostics since the file was (re)opened, i.e.
+    /// it has parsed it with its headers.
+    pub built: bool,
+    /// Names declared in `text`, keyed by its hash (for completion ranking).
+    names_cache: Option<(u64, Arc<HashSet<String>>)>,
 }
 
 /// Identity of a diagnostic across edits (its position shifts as you type).
@@ -84,6 +94,10 @@ impl Document {
             pending_reindent: false,
             completion: None,
             completion_wanted: None,
+            signature: None,
+            signature_wanted: None,
+            names_cache: None,
+            built: false,
         })
     }
 
@@ -104,6 +118,19 @@ impl Document {
                 .as_deref(),
             Some("c" | "h" | "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "inc")
         )
+    }
+
+    /// Names declared in the current (possibly unsaved) text.
+    pub fn declared_names(&mut self) -> Arc<HashSet<String>> {
+        let hash = hash_str(&self.text);
+        match &self.names_cache {
+            Some((h, names)) if *h == hash => names.clone(),
+            _ => {
+                let names = Arc::new(crate::symbols::declared_names(&self.text));
+                self.names_cache = Some((hash, names.clone()));
+                names
+            }
+        }
     }
 
     pub fn save(&mut self) -> std::io::Result<()> {

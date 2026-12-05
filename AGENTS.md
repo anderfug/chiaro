@@ -3,88 +3,115 @@
 Context, plan and conventions for agents (and humans) working on this repo.
 User-facing docs live in `README.md`.
 
-## Goal
+## Goal and scope
 
 A lightweight desktop editor for **C11 microcontroller projects**, mainly the
-**Raspberry Pi Pico** with pico-sdk and CMake (`CMAKE_C_STANDARD 11`).
+**Raspberry Pi Pico** with pico-sdk and CMake (`CMAKE_C_STANDARD 11`), plus simple Makefile projects.
 
-- Project file tree, tabs, C syntax highlighting.
-- Include/import error highlighting, plus general diagnostics.
-- Room to grow into completion, function-call suggestions, signature help and go-to-definition.
+- **In scope:**
+  - file tree, tabs, highlighting, smart indentation
+  - code intelligence from clangd: diagnostics, completion, parameter hints, and next navigation
+  - later, git awareness
+- **Out of scope:** build and flash buttons. The user builds and flashes from a separate terminal. CMake/Makefile files are read only to produce `compile_commands.json` for clangd.
 
-## Platform targets
+## Platforms
 
 - **Primary:** Linux (`x86_64-unknown-linux-gnu`). All development and testing happens here.
-- **Secondary:** the code must compile for **Intel macOS** (`x86_64-apple-darwin`, macOS 10.15+).
-  - Build on a Mac (natively, or `--target x86_64-apple-darwin` on Apple Silicon). Linux → macOS cross-compiling is not supported, because tree-sitter compiles C through the `cc` crate and needs Apple's SDK.
-  - CI (`.github/workflows/ci.yml`) builds the Intel binary on a macOS runner.
-  - Keep platform-specific code small and behind `#[cfg(target_os = "macos")]`.
+- **Secondary:** the code must compile for **Intel macOS** (`x86_64-apple-darwin`, 10.15+).
+  - Build on a Mac (natively, or `--target x86_64-apple-darwin` on Apple Silicon). Linux → macOS cross-compiling isn't supported, because tree-sitter compiles C via the `cc` crate and needs Apple's SDK.
+  - CI (`.github/workflows/ci.yml`) builds it on a macOS runner.
+  - Keep platform code small and behind `#[cfg(target_os = "macos")]`.
 
 ## Key decisions
 
-- **Rust + egui/eframe** (pure Rust, no system GUI libraries). A C + GTK4/GtkSourceView version was considered and dropped: shipping a GTK app on macOS (dylib bundling, signing) is too painful.
-- **No C parsing of our own:** diagnostics, and later completion, come from **clangd over LSP**, fed CMake's `compile_commands.json`.
-- **Pico detail:** clangd runs with `--query-driver=<dir of arm-none-eabi-gcc>/arm-none-eabi-*,...` so newlib system headers resolve through the cross compiler.
-- **Include errors** are detected by `code == "pp_file_not_found"` (or a "file not found" message) and get a whole-line tint.
+- **Rust + egui/eframe**: pure Rust, no system GUI libraries. A C + GTK4 version was dropped, because shipping GTK on macOS (dylib bundling, signing) is too painful.
+- **No C parsing of our own for semantics.** Diagnostics, completion and signature help come from **clangd over LSP**, fed `compile_commands.json`. tree-sitter is used only for highlighting and the project-symbol scan.
+- **Pico:** clangd gets `--query-driver=<dir of arm-none-eabi-gcc>/arm-none-eabi-*,…` plus every compiler named in the compile database (resolved with `which`), so newlib/system headers resolve.
+- **Makefile projects:** `compile_commands.json` is generated in the **project root** by parsing `make -n -B -k -w` (`makedb.rs`). No Bear or compiledb dependency. CMake wins when both build files exist.
 - **pico-sdk is optional:** only pico-sdk projects need it, at the CMake configure step.
-- **Makefile projects:** `compile_commands.json` is generated in the **project root** (the user's choice) by parsing `make -n -B -k -w` (`src/makedb.rs`). No Bear or compiledb dependency. CMake wins when both build files exist.
-- **`--query-driver`** also includes every compiler named in the compile database (resolved with `which`), so unusual compiler paths still get their system headers.
+- **Include errors** (`code == "pp_file_not_found"` or a "file not found" message) get a whole-line tint.
+- **User files:**
+  - `config.toml` is the user's. The app only ever changes its `theme` line.
+  - `history.toml` (data dir) is app-written: recent projects.
 
 ## Architecture
 
 ```
 src/
-  main.rs          entry; CLI: cthrough [PROJECT_DIR] [FILES...]
-  app.rs           App state/layout, egui_dock tabs, menus, banners, dialogs,
-                   clangd lifecycle, debounced didChange (300 ms), new diagnostics held until 2000 ms of quiet (`DIAGNOSTICS_HOLD`), CMake configure job
-  editor.rs        TextEdit + highlight layouter; gutter painted in the left margin;
-                   squiggles via galley.pos_from_cursor; hover tooltips;
-                   handle_indent_keys() intercepts Enter/Tab/Shift+Tab/`}` + pending reindent
-  completion.rs    pure completion logic: parse clangd replies (textEdit start, labels),
-                   fuzzy refilter, accept (`()` for functions), ghost suffix, Session/Trigger
-  indent.rs        pure smart-indent functions (newline, tab, shift_tab, close_brace,
-                   reindent) on (text, char selection) → Edit; small C lexer `scan()`
-  highlight.rs     tree-sitter-c highlighting → byte spans → egui LayoutJob
+  main.rs          entry; CLI: cthrough [PROJECT_DIR] [FILES...] (no dir → last project)
+  app.rs           App state/layout, egui_dock tabs, menus, banners, dialogs; clangd lifecycle,
+                   debounced didChange (300 ms), DIAGNOSTICS_HOLD (2000 ms); completion/signature
+                   requests; CMake/Makefile configure job; project switching + history
+  editor.rs        TextEdit + highlight layouter; gutter in the left margin; squiggles;
+                   diagnostic popup; completion keys/ghost text/list; parameter hint;
+                   indent key interception
+  completion.rs    pure: parse clangd completion replies, project-first ranking, fuzzy
+                   refilter, accept (`()` for functions), ghost suffix; Session/Trigger
+  signature.rs     pure: parse signature help (UTF-16 label offsets → bytes, active param),
+                   doxygen \brief summary + \param texts; Trigger
+  symbols.rs       names declared in the project's .c/.h (tree-sitter); background scan
+  indent.rs        pure smart indent: newline, tab, shift_tab, close_brace, reindent → Edit;
+                   small C lexer `scan()`
+  highlight.rs     tree-sitter-c highlighting → byte spans → egui LayoutJob; Theme palette
   diagnostics.rs   Diagnostic, LineIndex (LSP UTF-16 ↔ byte), char/byte helpers
-  document.rs      Document (text, dirty via hash, LSP version, layout cache)
-  project.rs       lazy file tree (ignore crate), notify watcher
-  makedb.rs        Makefile projects: parse `make -n` dry run → <root>/compile_commands.json;
-                   compilers_in_db() for --query-driver
-  toolchain.rs     find clangd/cmake/make/arm-none-eabi-gcc (validates with --version),
-                   query-driver globs, macOS login-shell env import
-  config.rs        optional TOML config (directories crate)
-  lsp/transport.rs Content-Length framing, reader/writer/stderr threads
-  lsp/client.rs    generic client: request ids → method, notifications, progress,
-                   replies to server requests; initialize declares completion,
-                   signatureHelp, hover and definition already
-fixtures/host-c11  plain C11 CMake project (no ARM toolchain needed)
+  document.rs      open file: text, dirty (hash), LSP version, layout cache, editor state
+  project.rs       lazy file tree (ignore crate), notify watcher, HIDDEN_DIRS
+  makedb.rs        `make -n` dry run → <root>/compile_commands.json; compilers_in_db()
+  toolchain.rs     find clangd/cmake/make/arm-none-eabi-gcc (--version check), query-driver
+                   globs, macOS login-shell env import
+  config.rs        config.toml (read; save_theme edits in place via toml_edit); write_atomic
+  history.rs       history.toml: recent projects (RECENT_MAX = 8), last_project()
+  lsp/transport.rs Content-Length framing; reader/writer/stderr threads
+  lsp/client.rs    generic client: request ids → method, notifications, progress, server
+                   requests; initialize declares completion, signatureHelp, hover, definition
+fixtures/host-c11   plain C11 CMake project (no ARM toolchain needed)
 fixtures/pico-blink pico-sdk blink with a deliberately missing header
-fixtures/make-c99  plain Makefile project (-std=c99 -Isrc), deliberately missing header
-testproject/        the user's own projects for real-world checks (git-ignored)
+fixtures/make-c99   plain Makefile project, deliberately missing header
+testproject/        the user's own projects for real-world checks (git-ignored; never modify
+                    the user's sources there)
 ```
 
 ## Status
 
-| Milestone | Status |
+| Area | Status |
 |---|---|
-| M0: cargo skeleton, fixtures, README, toolchain setup | ✅ done |
-| M1: window, open folder, file tree, tabs, open/edit/save, ⌘/Ctrl shortcuts, unsaved-changes prompts | ✅ done |
-| M2: tree-sitter highlighting + line-number gutter | ✅ done |
-| M3: toolchain discovery, LSP client, squiggles/gutter/tooltips, include-error tint, Configure banner + log panel | ✅ done, verified with real clangd 21 + pico-sdk + arm-none-eabi-gcc 14 |
-| Makefile projects: "Generate from Makefile", regenerate on Makefile save, DB in project root | ✅ done, verified on a real Makefile project (10 entries; only real error is `<bsd/stdlib.h>` without libbsd-dev) |
-| Smart indentation: Enter keeps/extends indent, Tab = `tab_width` spaces (default `config::DEFAULT_TAB_WIDTH` = 2), `}` snap, reindent (⌘/Ctrl+L, ⌘/Ctrl+Shift+L, Edit menu) | ✅ done, checked on a real Makefile project at width 4 (monocypher untouched; own code only 2→4 spaces) |
-| Intel macOS build | ⏳ code is cfg-gated and CI is set up; not yet built on a real Mac |
-| M4a: completion: ghost text + list, Tab accepts, Ctrl+Space, `.`/`->`/`#include` paths | ✅ done, verified with clangd 21 on `testproject/pico2-blink` (dark + light screenshots) and two kittest UI tests |
-| M4b: signature help, hover, go-to-definition | ⏭ next |
+| Window, file tree, tabs, open/edit/save, shortcuts, unsaved-changes prompts | ✅ |
+| tree-sitter highlighting, line-number gutter, dark/light theme | ✅ |
+| clangd: diagnostics (squiggles, gutter dots, selectable popup), include-error tint, held new diagnostics | ✅ verified with clangd 21 + pico-sdk + arm-none-eabi-gcc 14 |
+| CMake configure banner; Makefile → compile database (regenerated on Makefile save) | ✅ verified on a real Makefile project |
+| Smart indentation, `{`+Enter auto-close, reindent (⌘/Ctrl+L, ⌘/Ctrl+Shift+L) | ✅ |
+| Completion: ghost text + list, Tab accepts, Ctrl+Space, `.`/`->`/`#include` paths; project symbols first | ✅ verified on `testproject/pico2-blink` |
+| Signature help: parameter hint popup with doxygen docs | ✅ verified on `testproject/pico2-blink` |
+| Theme in `config.toml`, Open Recent, last project reopens | ✅ |
+| Intel macOS build | ⏳ cfg-gated, CI set up; not yet built on a real Mac |
 
-## Next steps (M4)
+## Roadmap
 
-Out of scope: build and flash buttons. The user builds and flashes from a separate terminal. CMake/Makefile files are read only to produce `compile_commands.json` for clangd (diagnostics, include checking, later completion).
+### 1. Navigation (next)
+- **Go to definition, IntelliJ-style:** **Ctrl+B** (⌘B on macOS) and Ctrl+click on a name jump to its definition via `textDocument/definition` (already declared, `linkSupport: false`).
+  - Jumps into other files open them as tabs. That includes pico-sdk and libc headers outside the project; consider showing those as read-only.
+  - Like IntelliJ, Ctrl+B on a definition itself could list usages (`textDocument/references`).
+- **Back / forward:** a navigation history stack of (file, cursor), pushed on every jump.
+  - IntelliJ uses Ctrl+Alt+← / → (⌘[ / ⌘] on macOS). On GNOME, Ctrl+Alt+arrows switch workspaces, so also offer Alt+← / → and the mouse back/forward buttons.
+  - Closed tabs reopen when navigating back to them.
+- **Hover docs:** `textDocument/hover` on mouse rest, in a popup like the diagnostic one.
+- Follow the completion/signature pattern: the request comes from `App`, at most one in flight, `send_pending_change` first, the reply is handled in `poll_lsp`'s `Response` arm.
+- Possibly later: a symbol outline / "go to symbol in file" (`textDocument/documentSymbol`) and "go to symbol in project" (`workspace/symbol`).
 
-1. **Signature help** on `(`: parameter hints for the call being typed (the user's preferred way to see parameters; accepting a function only inserts `name()`). Then **hover** docs and **go to definition** (F12 / ⌘-click). Follow the completion pattern: request from `App`, at most one in flight, reply handled in `poll_lsp`'s `Response` arm.
-2. Maybe snippet placeholders for function parameters (needs `snippetSupport: true` + tab-stop state).
-3. Possibly switch to a rope-based (`ropey`) editor widget if large files or undo grouping become a problem.
-4. Possible extras: incremental tree-sitter parsing, an outline view, find/replace, Tab on multi-line selection, comment continuation, auto-close pairs.
+### 2. Git integration
+- **Gutter change markers** against HEAD (added / modified / deleted lines), updated live as you type.
+  - Diff the buffer in-process against the HEAD blob, rather than calling `git diff` per keystroke.
+  - Combine with the existing diagnostic dots in the gutter.
+- **File tree status colours** (modified, added, untracked, ignored) and the **current branch** in the status bar.
+- Maybe: line blame on hover, revert hunk, a diff view of the current file.
+- **Choice to make:** `gix` (pure Rust, fits "no system libs") or shelling out to the `git` CLI (simplest, and the user has git anyway). Avoid `git2`, since libgit2 complicates the macOS build.
+- **Watcher:** `project.rs` ignores dot dirs, so it needs to watch `.git/HEAD` and `.git/index` (or poll) to refresh status after commits and checkouts made in the terminal.
+
+### 3. Other ideas
+- **Quick fixes** for clangd's "(fix available)": declare `publishDiagnostics.codeActionsInline: true` and show a "Fix: insert ';'" button in the diagnostic popup that applies the edit (undoable).
+- Snippet placeholders for function parameters (`snippetSupport: true` + tab-stop state).
+- Find/replace, Tab on multi-line selection, comment continuation, auto-close pairs.
+- Incremental tree-sitter parsing, or a rope-based widget (`ropey`), if large files or undo grouping become a problem.
 
 ## Commands
 
@@ -95,45 +122,101 @@ cargo build --release
 ```
 
 Dev hooks for scripted checks:
-- `CTHROUGH_SCREENSHOT=out.ppm` (+ `CTHROUGH_SCREENSHOT_DELAY_MS`) saves a screenshot and quits.
-  - Needed on GNOME Wayland, where external screenshot tools see black windows.
-  - Convert with Python PIL.
+- `CTHROUGH_SCREENSHOT=out.ppm` (+ `CTHROUGH_SCREENSHOT_DELAY_MS`, default 3000) saves a screenshot and quits.
+  - It's needed on GNOME Wayland, where external screenshot tools see black windows. Convert the output with Python PIL.
+  - Occasionally no file appears if the window was never painted (occluded). Rerun, and use `timeout 25`.
 - `CTHROUGH_AUTOCONFIGURE=1` runs the configure step (CMake or Makefile) at startup.
+- Run the real app against temp `XDG_CONFIG_HOME`/`XDG_DATA_HOME` so it doesn't touch the user's `config.toml`/`history.toml`.
 
 ## Conventions and gotchas
 
-- **egui 0.38 API** differs from older docs. Check `~/.cargo/registry/src/*/egui-0.38.0` when unsure. Key differences:
+### egui / egui_dock / fonts
+- **egui 0.38 API** differs from older docs; check `~/.cargo/registry/src/*/egui-0.38.0` when unsure.
   - `App::ui(&mut self, ui, frame)` replaces `update`.
   - `egui::Panel::left/top/bottom(..).show(ui, ..)`.
-  - `Id::unique`, since `Id::new` is deprecated.
-  - `TextEditOutput.response` is a `WidgetAtomResponse`; reach the inner `Response` through `.response`.
-  - `CharIndex(usize)` / `ByteIndex(usize)` newtypes.
+  - Use `Id::unique`; `Id::new` is deprecated.
+  - `TextEditOutput.response` is a `WidgetAtomResponse`; the inner `Response` is `.response`.
+  - `CharIndex`/`ByteIndex` are newtypes.
   - `LayoutSection` requires `wrap_indent`.
-  - `ColorImage::resolution()` and `pixels()`.
-- **egui_dock 0.23:** `OnCloseResponse` lives at `egui_dock::tab_viewer::OnCloseResponse`.
-- **Fonts:** egui is built with `monochrome_emoji_fonts` so icons look the same on Linux and macOS. Use only glyphs those bundled fonts contain.
-  - egui_kittest panics on missing glyphs. `●`, `Ⓒ` and `→` are missing; use `•`, `📝`, `⚙`, `📄`, `📁`, `⚠`, `✖` and `>`.
-- **tree-sitter-highlight:** for the same node, the *later* (innermost) capture wins. That's why `EXTRA_QUERY` is appended after the stock C query.
+- **egui_dock 0.23:** `OnCloseResponse` is at `egui_dock::tab_viewer::OnCloseResponse`. The tab context menu can't show shortcuts; keep the standard one.
+- **Fonts:** egui is built with `monochrome_emoji_fonts`. egui_kittest panics on missing glyphs: `●`, `Ⓒ` and `→` are missing, so use `•`, `📝`, `⚙`, `📄`, `📁`, `⚠`, `✖` and `>`.
+- **tree-sitter-highlight:** for the same node the *later* capture wins, so `EXTRA_QUERY` is appended after the stock C query.
+
+### Editor: keys, focus, popups
+- **Key interception:** `TextEdit` reads `ui.input().events`.
+  - Handlers remove their events *before* `TextEdit::show`, edit the text, and set the cursor with `TextEditState::load/store` + `set_char_range` (`cursor_of`/`set_cursor`).
+  - Order: `handle_completion_keys`, then `handle_indent_keys`.
+  - `REINDENT_ALT` (Shift) is consumed before `REINDENT`.
+  - Reindent sets `Document::pending_reindent`, which is applied on the next editor frame.
+- **Escape:** egui's `Memory::begin_pass` unfocuses on Esc before any widget code runs. While the completion list or the parameter hint is open, the TextEdit's `EventFilter.escape` is set. Esc closes the list first, then the hint (`take_escape`).
+- **Clicking a popup** (completion list, diagnostic popup) must not unfocus the editor. While the pointer is over their layer, `surrender_focus_on = Never` is set. Both tricks come from egui's own `CompletionPopup`, which we don't use: it anchors to the whole widget and is synchronous.
+- **Ghost text** is painted over the galley, so it only shows when the cursor is at the end of a line.
+- **Diagnostic popup:** this is not an egui tooltip, because tooltips follow the pointer and turn `selectable_labels` off.
+  - It's its own `Area`, with state `DiagHover` in egui temp data. It opens after `tooltip_delay` resting on a squiggle or gutter hit box, at a fixed spot below it, showing a snapshot of the messages.
+  - It stays open within `DIAG_POPUP_SLACK` of the popup or its target, or during a selection drag that started inside. It closes on typing.
+  - TextEdit ignores Copy when its selection is empty, so ⌘/Ctrl+C copies the label selection.
+- **Parameter hint:** a non-interactive `Area` above the cursor row (below if the completion list flipped above), x aligned with the call's name (`call_name_start`).
+
+### clangd / LSP
 - **Paths:** documents are matched to server URIs by **canonical** path. The project path may go through a symlink, so compare canonical paths.
-- **Tool discovery** runs each candidate with `--version`, to skip broken shims such as the pip `~/.local/bin/cmake`.
+- **Request pattern** (completion, signature help):
+  - The editor sets `Document::*_wanted`.
+  - `App::request_*` sends it with one request in flight (`completion_req`/`signature_req`); newer wants overwrite.
+  - It waits until clangd is ready.
+  - `send_pending_change` flushes didChange first, bypassing the 300 ms debounce; the diagnostics hold still applies.
+- **Completion:**
+  - `update_completion` opens, refreshes or closes the `Session` from this frame's `Event::Text`.
+  - clangd fuzzy-matches (`gpio_p` → `check_gpio_param`), so the local refilter is a subsequence match too.
+  - With `--header-insertion=never`, only symbols visible through the file's includes are offered. Nothing appears inside comments or strings.
+- **Fallback completion:** a request sent before clangd has built the file's preamble gets a header-less reply (only `__PRETTY_FUNCTION__` for `pr`). `Document::built` is cleared on didOpen and set by the first publishDiagnostics; if a session is open then, completion is re-requested. Before this fix it was a 1-in-6 test flake.
+- **Ranking:** clangd doesn't say which header a suggestion comes from, so `symbols.rs` collects names *declared* in project files (file-tree filters, > 1 MB skipped), plus the current doc's unsaved names (`Document::declared_names`, cached by hash).
+  - Ranking by "included with quotes" was rejected, because pico-sdk is included with `""` too.
+  - The partition happens before truncating to `MAX_ITEMS`.
+  - Rescans happen on open and on watcher add/remove/rename; a save updates that file's entry.
+- **Signature help:**
+  - Requested when `(`/`,` is typed, after a *function* was accepted (cursor right after its `(`), and on every text change or cursor move while the hint shows.
+  - clangd answers `null` outside a call, which closes the hint, so there's no paren matching of our own.
+  - Capabilities declare `labelOffsetSupport` and `activeParameterSupport`.
+  - pico-sdk docs arrive as raw doxygen (`\brief`, `\ingroup`, `\param`); `signature::parse_doc` cleans them up.
+- **"(fix available)"** is appended by clangd itself whenever it has a fix-it. The edits only arrive with `publishDiagnostics.codeActionsInline: true` (checked with clangd 21: `insert ';'`, `remove #include directive`) or via `textDocument/codeAction`. Not used yet; see the roadmap.
+- **unused-includes on `pico/stdlib.h`** is a false positive: it's an umbrella header without IWYU export pragmas. Users can silence it with a `.clangd` `Diagnostics: Includes: IgnoreHeader`.
+
+### Indentation (`indent.rs`)
+- **Reindent style:**
+  - brace depth × `tab_width`
+  - `case` one level inside `switch`, with its body +1
+  - braceless control headers +1
+- **Left alone:**
+  - preprocessor lines and continuations
+  - `paren_depth > 0`
+  - statement continuations: the previous code line doesn't end in `; { } :`, or ends in `,` inside a brace opened mid-line
+  - string continuations
+  - braces opened on `extern`/`namespace` lines don't indent
+- Keep `reindent(reindent(x)) == reindent(x)`.
+- **Auto-close on Enter** adds `}` only when the `{` ends the line, is a code brace (per `scan`), and the file's brace balance is > 0.
+- `close_brace` steps over a lone `}` on the next line when the balance is ≤ 0, so a habitual `}` isn't doubled.
+
+### Config, history, theme
+- **Theme:**
+  - `App::new` applies `cfg.theme`. The Settings menu calls `Config::save_theme`, which edits `config.toml` in place with `toml_edit`: only the theme value changes, a trailing comment on that line is kept, and an invalid file is never rewritten (the error goes to the status bar).
+  - `App::ui` rebuilds `highlight::Theme` when `dark_mode` changes, and the layout cache key includes `theme.dark`.
+  - egui_kittest forces its own theme after `App::new`, so tests can't check the theme applied at startup.
+- **History:**
+  - `open_project` records the root in `history.toml`.
+  - With no project argument, `App::new` opens `history.last_project()`.
+  - Open Folder… and Open Recent go through `request_open_project`, which shows the unsaved-changes modal, because `open_project` clears all docs.
+
+### Build system / toolchain
+- **Build system:** `App::build_system()` → `BuildSystem::{CMake, Make, None}`, and `run_configure()` dispatches on it. `compile_db_dir()` prefers `<root>/compile_commands.json` over `build/`.
+- **Makefile parser:**
+  - make runs with `LC_ALL=C`, so "Entering directory" lines aren't translated.
+  - `cd X &&` only applies within one recipe line.
+  - If a file appears twice, the later entry wins.
+- **Tool discovery** runs each candidate with `--version`, to skip broken shims such as pip's `~/.local/bin/cmake`.
 - **macOS env import** (`toolchain::import_login_shell_env`) must run before any threads start, because it uses `set_var`.
-- **App build-system logic:** `App::build_system()` → `BuildSystem::{CMake, Make, None}`; `run_configure()` dispatches on it. `compile_db_dir()` prefers `<root>/compile_commands.json` over `build/`.
-- **Makefile parser:** runs make with `LC_ALL=C` so "Entering directory" lines aren't translated. `cd X &&` only applies within one recipe line. If a file appears twice, the later entry wins.
-- **Screenshot hook:** on Wayland it can occasionally produce no file if the window never gets painted (occluded). Just rerun.
-- **Key interception:** egui's `TextEdit` reads keys from `ui.input().events`. `editor::handle_indent_keys` removes Enter (no modifiers), Tab/Shift+Tab and `Event::Text("}")` from `i.events` *before* `TextEdit::show`, edits the text and stores the cursor via `TextEditState::load/store` + `set_char_range`. Shortcuts: `REINDENT_ALT` (Shift) is consumed before `REINDENT`, or Ctrl+L would swallow Ctrl+Shift+L. Reindent sets `Document::pending_reindent`, applied on the next editor frame.
-- **Auto-close on Enter** (`indent::newline`): adds `}` only if the `{` ends the line, is a code brace (per `scan`) and the file's brace balance is > 0. `close_brace` steps over a lone `}` on the next line when the balance is already ≤ 0, so typing `}` out of habit doesn't double it.
-- **Completion flow:**
-  - `editor.rs` decides when to open, refresh or close a `completion::Session`, in `update_completion` after `TextEdit::show` (based on this frame's `Event::Text`).
-  - It sets `Document::completion_wanted`. `App::request_completion` sends it and keeps one request in flight (`App::completion_req`); newer typing just overwrites `completion_wanted`.
-  - Before requesting, any pending `didChange` is flushed so clangd sees the current text. That bypasses the 300 ms debounce; the diagnostics hold still applies.
-  - Replies fill the session in `App::apply_completion`. They are dropped if the session was closed meanwhile.
-  - clangd fuzzy-matches (`gpio_p` → `check_gpio_param`), so the local refilter (`completion::visible`) is a subsequence match too.
-  - With `--header-insertion=never`, clangd only offers symbols visible through the file's includes (checked: `pwm_set_w` without `hardware/pwm.h` → 0 items). Nothing shows inside comments or strings.
-- **Completion keys/focus** (`handle_completion_keys`, before the indent keys):
-  - Tab, ↑/↓ and Esc are taken only while the list has visible items; Ctrl+Space always.
-  - Esc would otherwise unfocus the editor in egui's `Memory::begin_pass`, before any widget code runs. So while the list is open, the TextEdit's `EventFilter.escape` is set.
-  - Clicking the list must not unfocus the editor, so `surrender_focus_on` is set to `Never` while the pointer is over the popup layer. Both tricks come from egui's own `CompletionPopup` (`text_edit/completion.rs`), which we don't use: it anchors to the whole widget and asks for suggestions synchronously.
-- **Ghost text** is painted over the galley, so it is only drawn when the cursor is at the end of a line.
-- **Reindent style** (`indent.rs`): brace depth × `tab_width`; `case` one level inside `switch`, its body +1; braceless control headers +1. Left alone: preprocessor lines and continuations, `paren_depth > 0`, statement continuations (previous code line doesn't end in `; { } :`, or ends in `,` inside a brace opened mid-line), string continuations. Braces opened on `extern`/`namespace` lines don't indent. Keep `reindent(reindent(x)) == reindent(x)`.
-- **Theme:** `App::new` sets `ThemePreference::System`; Settings menu switches it (not persisted: eframe's `persistence` feature is off). Each frame `App::ui` rebuilds `highlight::Theme` when `ui.visuals().dark_mode` changes; the layout cache key includes `theme.dark`. `editor::severity_color(sev, dark)` has a palette per mode. egui_kittest forces its own theme after `App::new`, so tests can't check the OS default.
-- **Tests:** UI tests (egui_kittest) and the clangd integration test skip their LSP parts when clangd is not on `PATH`. Give each test its own temp dir, because tests run in parallel.
+
+### Tests
+- UI tests (egui_kittest) and the clangd integration test skip their LSP parts when clangd isn't on `PATH`.
+- Give each test its own temp dir; tests run in parallel.
+- **Never** use `Config::load()` / `History::load()` in tests. Use `Config::default()` / `History::in_memory()`, or `load_from(temp path)`, so the user's files are never written.
+- **For timing-sensitive clangd tests,** check that a test fails without the feature (a control run). The ranking test uses `pump_ready` vs `printf` because clangd alone puts `printf` first.

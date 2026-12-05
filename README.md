@@ -6,8 +6,9 @@ A small desktop editor for C11 microcontroller projects, mainly Raspberry Pi Pic
 - **Tabs**: closable. `•` marks unsaved changes. Closing or quitting with unsaved files asks first.
 - **C syntax highlighting** with tree-sitter.
 - **Smart indentation**: Enter keeps the indent, `{` + Enter opens a level and adds the `}`, `}` snaps back, Tab inserts spaces, and ⌘/Ctrl+L reindents (see [Editing](#editing)).
-- **Completion from clangd**: suggestions as you type, shown as grey text at the cursor plus a list; Tab accepts (see [Completion](#completion)).
-- **Diagnostics from clangd** (LSP): red and yellow squiggles, gutter dots, hover tooltips and error/warning counts.
+- **Completion from clangd**: suggestions as you type, your own project's symbols first, shown as grey text at the cursor plus a list; Tab accepts (see [Completion](#completion)).
+- **Parameter hints**: inside a call, a popup above the line shows the function's parameters with the current one highlighted, plus its doc comment (see [Parameter hints](#parameter-hints)).
+- **Diagnostics from clangd** (LSP): red and yellow squiggles, gutter dots, error/warning counts, and a popup when you rest the mouse on a squiggle or dot. The popup stays put while you move onto it, so you can select its text and copy it (⌘/Ctrl+C).
 - **Include errors** (`'foo.h' file not found`) are highlighted on the whole `#include` line.
 - **CMake integration**: if `build/compile_commands.json` is missing, a banner offers *Configure (CMake)*. It runs `cmake -S . -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON` and restarts clangd so include paths and defines are correct.
 - **Makefile projects**: for a folder with a `Makefile`/`makefile` (and no `CMakeLists.txt`), the banner offers *Generate from Makefile*. It parses a dry run (`make -n -B -k -w`, nothing is compiled) into `<project>/compile_commands.json`, so clangd uses the Makefile's real flags (`-std=`, `-I`, `-D`…). Saving the Makefile in the editor regenerates it. Add `compile_commands.json` to your `.gitignore`.
@@ -46,9 +47,11 @@ cargo run --release -- ~/code/my-pico-project            # open a project
 cargo run --release -- ~/code/my-pico-project main.c     # ...and open files in tabs
 ```
 
-Or use **File → Open Folder…** (⌘/Ctrl+O). Menu items show their shortcuts.
+Started without a folder, cthrough reopens the last project you had open, if it still exists.
 
-**Settings → Theme**: *Follow system* (default), *Dark mode* or *Light mode*. The choice is not saved; each start follows the OS again.
+Or use **File → Open Folder…** (⌘/Ctrl+O). **File → Open Recent** lists the last 8 projects, newest first. The project already open is greyed out, and so is a folder that no longer exists, marked "(missing)". *Clear Recent* empties the list. Opening another project closes all tabs, so if files have unsaved changes it asks first: *Save all and open*, *Open without saving* or *Cancel*. Menu items show their shortcuts.
+
+**Settings → Theme**: *Follow system* (default), *Dark mode* or *Light mode*. The choice is saved as `theme = …` in `config.toml` (see [Configuration](#configuration-optional)).
 
 | Shortcut | Action |
 |---|---|
@@ -82,6 +85,8 @@ Block-comment lines move along with the line that opens the comment. The bodies 
 
 Suggestions come from clangd and cover what the file can see through its `#include`s: your project, the pico-sdk headers you include, and libc/newlib. That means functions, types, macros, constants, locals, and struct fields after `.` or `->`. Functions from headers you haven't included are not offered.
 
+Names declared in your own project (any `.c`/`.h` under the project folder, except `build/` and ignored files, plus the unsaved text of the file you're editing) come first. pico-sdk, libc and keywords follow, in clangd's order. The list is refreshed when you save a file or files are added/removed.
+
 The list opens:
 - after 2 identifier characters
 - after `.` and `->`
@@ -99,6 +104,18 @@ Nothing shows inside comments or strings.
 | Click | Accept that suggestion |
 
 The selected suggestion's remaining text is shown in grey at the cursor when the cursor is at the end of a line. Mid-line only the list is shown, so the grey text never covers code.
+
+### Parameter hints
+
+Typing `(` or `,` in a call, or accepting a function with Tab (`gpio_put(|)`), shows a popup above the line:
+
+```
+gpio_put(uint gpio, bool value) -> void
+Drive a single GPIO high/low
+gpio: GPIO number
+```
+
+The parameter the cursor is on is underlined and moves as you type commas. Below it are the doc comment's summary (`\brief`) and that parameter's `\param` text, when the function has them (pico-sdk functions do). The popup follows the cursor and closes when the cursor leaves the call's parentheses, on Esc (the editor keeps focus), or when the editor loses focus.
 
 ### Building for an Intel Mac
 
@@ -130,7 +147,12 @@ make = "/usr/local/bin/gmake"                # Makefile projects
 make_args = ["all", "CC=arm-none-eabi-gcc"]  # extra args for the `make -n` dry run
 font_size = 14.0
 tab_width = 2                                # spaces per indent level
+theme = "system"                             # system | dark | light (the Settings menu writes this)
 ```
+
+cthrough only ever changes the `theme` line here, when you pick a theme in the Settings menu. Your comments and other settings stay exactly as written, and a file with a syntax error is left alone (the status bar says the theme wasn't saved). If there is no file yet, picking a theme creates it.
+
+The recent projects are kept separately, in `history.toml` in the data folder: `~/.local/share/cthrough/history.toml` on Linux, next to `config.toml` on macOS. cthrough writes that one itself.
 
 ### Makefile support: limits
 
@@ -142,14 +164,17 @@ It's meant for simple Makefiles: compiler lines must appear in `make -n` output 
 src/
   main.rs          entry point, CLI args
   app.rs           window layout, tabs, menus, clangd lifecycle, CMake configure job
-  editor.rs        code editor widget: TextEdit + highlighting + gutter + squiggles + tooltips,
-                   completion keys, ghost text and suggestion list
-  completion.rs    clangd completion replies → suggestions; filtering, accepting, ghost text
+  editor.rs        code editor widget: TextEdit + highlighting + gutter + squiggles + diagnostic popup,
+                   completion keys, ghost text, suggestion list and parameter hint
+  completion.rs    clangd completion replies → suggestions; ranking, filtering, accepting, ghost text
+  symbols.rs       names declared in the project's files (tree-sitter), for ranking
+  signature.rs     clangd signature help replies → parameter hint (incl. doxygen \brief/\param)
   indent.rs        smart indentation: Enter/Tab/`}` handling and reindent (small C lexer)
   highlight.rs     tree-sitter C highlighting → egui LayoutJob
   diagnostics.rs   LSP diagnostics, UTF-16 position mapping, include-error detection
   document.rs      open file state (dirty, LSP version, layout cache)
   project.rs       file tree + file watcher
+  history.rs       recent projects in history.toml (Open Recent, reopen last project)
   makedb.rs        Makefile projects: make dry run → compile_commands.json
   toolchain.rs     finding clangd / cmake / make / arm-none-eabi-gcc on Linux & macOS
   config.rs        config file
@@ -167,9 +192,9 @@ fixtures/
 cargo test
 ```
 
-- Unit tests: LSP framing, UTF-16 mapping, include-error detection, highlighting, and the `make -n` parser (cd, line continuations, nested make, ccache, cross compilers), indentation (Enter, Tab, `}`, reindent of blocks, switch, braceless ifs, macros, continuations), and completion (parsing clangd replies, filtering, accepting, ghost text). The parser is also run against real `make` on the fixture.
+- Unit tests: LSP framing, UTF-16 mapping, include-error detection, highlighting, and the `make -n` parser (cd, line continuations, nested make, ccache, cross compilers), indentation (Enter, Tab, `}`, reindent of blocks, switch, braceless ifs, macros, continuations), completion (parsing clangd replies, ranking project symbols first, filtering, accepting, ghost text), project symbol scanning, and signature help (parameter ranges, doxygen docs). The parser is also run against real `make` on the fixture.
 - An LSP integration test runs against a real clangd, if one is on `PATH`.
-- Seven headless UI tests use egui_kittest: open a file from the tree, type, check the `•` marker, save with Ctrl+S, see the include error appear and clear, get the unsaved-changes prompt, generate the compile database for a Makefile project, type with smart indent and reindent with both shortcuts, switch dark/light in the Settings menu, and complete with real clangd: `clamp_` + Tab → `clamp_i32()`, struct fields after `.`, `#include "ut` → `util.h`, Esc closes.
+- Thirteen headless UI tests use egui_kittest: open a file from the tree, type, check the `•` marker, save with Ctrl+S, see the include error appear and clear, get the unsaved-changes prompt, generate the compile database for a Makefile project, type with smart indent and reindent with both shortcuts, switch dark/light in the Settings menu, and complete with real clangd: `clamp_` + Tab → `clamp_i32()`, struct fields after `.`, `#include "ut` → `util.h`, Esc closes; a project function ranked above `printf`; and the parameter hint after Tab, moving with commas, closed by Esc and by leaving the call; and the diagnostic popup staying open while hovered, with its text selected and copied; the theme written to `config.toml` with its comments kept, the recent projects in `history.toml` with Open Recent switching projects, the last project reopening at start (a project argument wins, deleted folders skipped); and the unsaved-changes prompt when switching.
 
 Dev aids for scripted checks:
 - `CTHROUGH_SCREENSHOT=out.ppm` saves a screenshot after `CTHROUGH_SCREENSHOT_DELAY_MS` and quits.
@@ -177,8 +202,9 @@ Dev aids for scripted checks:
 
 ## Roadmap
 
-Building and flashing stay in your own terminal; cthrough only reads the build setup (CMake/Makefile) to give clangd the right flags. The roadmap is about code intelligence. Completion is done. The LSP client already declares signature-help, hover and definition support, so each next step is one request plus UI:
+Building and flashing stay in your own terminal; cthrough only reads the build setup (CMake/Makefile) to give clangd the right flags. The roadmap is about code intelligence and git. Completion and parameter hints are done; the LSP client already declares hover and definition support.
 
-1. **Signature help** on `(` (parameter hints for the function being called), **hover** docs, **go to definition** (F12 / ⌘-click).
-2. Maybe parameter placeholders when accepting a function (`gpio_put(gpio, value)` with Tab between them).
-3. Possibly a rope-based (`ropey`) editor widget if very large files or undo grouping become a limit.
+1. **Navigation**: go to definition with Ctrl+B / Ctrl+click (⌘B on macOS) and back/forward through jumps, like IntelliJ; hover docs.
+2. **Git**: changed-line markers in the gutter, file status colours in the tree, current branch in the status bar.
+3. Maybe parameter placeholders when accepting a function (`gpio_put(gpio, value)` with Tab between them).
+4. Possibly a rope-based (`ropey`) editor widget if very large files or undo grouping become a limit.

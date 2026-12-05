@@ -86,12 +86,19 @@ impl LspClient {
                     "textDocument": {
                         "synchronization": {"didSave": true, "dynamicRegistration": false},
                         "publishDiagnostics": {"relatedInformation": false, "codeDescriptionSupport": true},
-                        // Declared now so completion & friends can be added later.
+                        // Hover and definition are declared ahead of use.
                         "completion": {
                             "completionItem": {"snippetSupport": false, "documentationFormat": ["plaintext"]},
                             "contextSupport": true
                         },
-                        "signatureHelp": {"signatureInformation": {"documentationFormat": ["plaintext"]}},
+                        "signatureHelp": {
+                            "signatureInformation": {
+                                "documentationFormat": ["plaintext"],
+                                "parameterInformation": {"labelOffsetSupport": true},
+                                "activeParameterSupport": true
+                            },
+                            "contextSupport": true
+                        },
                         "hover": {"contentFormat": ["plaintext"]},
                         "definition": {"linkSupport": false}
                     }

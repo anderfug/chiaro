@@ -153,8 +153,15 @@ pub fn prefix_ok(text: &str, start: usize, cursor: usize) -> bool {
 }
 
 /// Parse a completion reply (a `CompletionItem[]` or `CompletionList`).
-/// Returns the replace start (char index) and the items in clangd's order.
-pub fn parse(result: &Value, text: &str, cursor: usize) -> (usize, Vec<Item>) {
+/// Returns the replace start (char index) and at most [`MAX_ITEMS`] items:
+/// those `is_project` accepts (declared in the user's own files) first, then
+/// the rest, each group in clangd's order.
+pub fn parse(
+    result: &Value,
+    text: &str,
+    cursor: usize,
+    is_project: impl Fn(&str) -> bool,
+) -> (usize, Vec<Item>) {
     let raw = match result {
         Value::Array(items) => items.as_slice(),
         Value::Object(list) => list
@@ -165,7 +172,7 @@ pub fn parse(result: &Value, text: &str, cursor: usize) -> (usize, Vec<Item>) {
     };
     let mut start = None;
     let mut items = Vec::new();
-    for it in raw.iter().take(MAX_ITEMS) {
+    for it in raw {
         let s = |key: &str| it.get(key).and_then(Value::as_str);
         let edit = it.get("textEdit");
         let new_text = edit.and_then(|e| e.get("newText")).and_then(Value::as_str);
@@ -205,6 +212,11 @@ pub fn parse(result: &Value, text: &str, cursor: usize) -> (usize, Vec<Item>) {
             insert,
         });
     }
+    // Ranked before truncating, so a project symbol far down the reply stays.
+    let (mut items, rest): (Vec<Item>, Vec<Item>) =
+        items.into_iter().partition(|it| is_project(&it.filter));
+    items.extend(rest);
+    items.truncate(MAX_ITEMS);
     let start = start
         .filter(|&s| s <= cursor)
         .unwrap_or_else(|| ident_start(text, cursor));
@@ -319,7 +331,7 @@ mod tests {
     fn parse_clangd_reply() {
         let text = "int main(void) {\n    gpio_p\n}";
         let cursor = char_index(text, text.find("gpio_p").unwrap() + 6);
-        let (start, items) = parse(&reply(), text, cursor);
+        let (start, items) = parse(&reply(), text, cursor, |_| false);
         assert_eq!(start, cursor - 6);
         assert_eq!(items.len(), 4);
         assert_eq!(items[0].label, "gpio_put(uint gpio, bool value)");
@@ -330,14 +342,27 @@ mod tests {
         assert_eq!(items[3].kind, Kind::Type);
         // A bare array without textEdit falls back to the identifier start.
         let arr = json!([{"label": "foo", "kind": 6}]);
-        let (start, items) = parse(&arr, "x = fo", 6);
+        let (start, items) = parse(&arr, "x = fo", 6, |_| false);
         assert_eq!((start, items[0].insert.as_str()), (4, "foo"));
-        assert!(parse(&Value::Null, "", 0).1.is_empty());
+        assert!(parse(&Value::Null, "", 0, |_| false).1.is_empty());
+    }
+
+    #[test]
+    fn project_symbols_rank_first_before_truncation() {
+        let mut raw: Vec<Value> = (0..80)
+            .map(|i| json!({"label": format!("sdk_{i}"), "kind": 3}))
+            .collect();
+        raw.insert(70, json!({"label": "my_fn", "kind": 3}));
+        raw.insert(5, json!({"label": "my_var", "kind": 6}));
+        let (_, items) = parse(&Value::Array(raw), "my", 2, |n| n.starts_with("my_"));
+        assert_eq!(items.len(), MAX_ITEMS);
+        let names: Vec<&str> = items.iter().take(3).map(|i| i.insert.as_str()).collect();
+        assert_eq!(names, ["my_var", "my_fn", "sdk_0"]);
     }
 
     #[test]
     fn visible_filters_fuzzily_in_order() {
-        let (_, items) = parse(&reply(), "\n    gpio_p", 11);
+        let (_, items) = parse(&reply(), "\n    gpio_p", 11, |_| false);
         let names = |idx: Vec<usize>| -> Vec<String> {
             idx.into_iter().map(|i| items[i].insert.clone()).collect()
         };
