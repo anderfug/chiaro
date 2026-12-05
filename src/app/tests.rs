@@ -3,7 +3,7 @@ use super::*;
 use crate::testutil::TempDir;
 use egui::accesskit::Role;
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use std::time::Instant;
 
 // ------------------------------------------------------------ helpers
@@ -645,4 +645,206 @@ fn diagnostic_popup_stays_and_text_can_be_copied() {
     harness.hover_at(egui::pos2(editor.right() - 20.0, editor.bottom() - 20.0));
     harness.run_steps(3);
     assert!(harness.query_by_label_contains(popup_text).is_none());
+}
+
+// ------------------------------------------------- navigation
+
+/// Wait until clangd answers requests.
+fn wait_ready(harness: &mut Harness<'_, App>) {
+    assert!(step_until(harness, 20, |h| h
+        .state()
+        .lsp
+        .as_ref()
+        .is_some_and(|l| l.is_ready())));
+}
+
+/// Put the active editor's cursor at char index `at` (as a jump would).
+fn place_cursor(harness: &mut Harness<'_, App>, at: usize) {
+    let id = harness.state_mut().active_doc().unwrap();
+    harness.state_mut().docs.get_mut(&id).unwrap().jump = Some(Jump {
+        cursor: at,
+        scroll: None,
+    });
+    harness.run_steps(2);
+}
+
+/// File name and cursor of the active editor.
+fn active(harness: &mut Harness<'_, App>) -> (String, usize) {
+    let id = harness.state_mut().active_doc().unwrap();
+    let doc = &harness.state().docs[&id];
+    (doc.file_name(), doc.cursor_char)
+}
+
+fn back(harness: &mut Harness<'_, App>) {
+    harness.key_press_modifiers(Modifiers::ALT, Key::ArrowLeft);
+    harness.run_steps(3);
+}
+
+fn forward(harness: &mut Harness<'_, App>) {
+    harness.key_press_modifiers(Modifiers::ALT, Key::ArrowRight);
+    harness.run_steps(3);
+}
+
+#[test]
+fn ctrl_b_goes_to_a_header_and_back_and_forward() {
+    let pt = "#pragma once\ntypedef struct { int x; } point_t;\n";
+    let demo = "#include \"pt.h\"\nint main(void) {\n  point_t p = {0};\n  return p.x;\n}\n";
+    let Some((_dir, mut harness)) =
+        clangd_app("goto-header", &[("src/pt.h", pt), ("src/demo.c", demo)])
+    else {
+        return;
+    };
+    wait_ready(&mut harness);
+    let use_at = demo.find("point_t").unwrap() + 2;
+    place_cursor(&mut harness, use_at);
+    // Nothing to go back to yet.
+    harness.get_by_label("Navigate").click();
+    harness.run_steps(2);
+    let back_item = harness.get_by_label_contains("Back");
+    assert!(back_item.accesskit_node().is_disabled());
+    harness.key_press(Key::Escape);
+    harness.run_steps(2);
+    focus_editor(&mut harness);
+    place_cursor(&mut harness, use_at);
+
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::B);
+    let def_at = pt.find("point_t").unwrap();
+    assert!(
+        step_until(&mut harness, 20, |h| h.state().docs.len() == 2),
+        "pt.h opens"
+    );
+    harness.run_steps(2);
+    assert_eq!(active(&mut harness), ("pt.h".into(), def_at));
+
+    back(&mut harness);
+    assert_eq!(active(&mut harness), ("demo.c".into(), use_at));
+    forward(&mut harness);
+    assert_eq!(active(&mut harness), ("pt.h".into(), def_at));
+}
+
+#[test]
+fn same_file_jump_scrolls_and_back_restores_the_view() {
+    let demo = format!(
+        "static int helper(void);\nint main(void) {{\n  return helper();\n}}\n{}static int helper(void) {{\n  return 1;\n}}\n",
+        "\n".repeat(120)
+    );
+    // 60 fps steps (kittest's default 0.25 s would hide a scroll animation).
+    let dir = project("goto-same", &[("src/demo.c", &demo)]);
+    let root = dir.to_path_buf();
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(1200.0, 800.0))
+        .with_step_dt(1.0 / 60.0)
+        .build_eframe(move |cc| {
+            let files = vec![PathBuf::from("src/demo.c")];
+            App::new(
+                cc,
+                Config::default(),
+                History::in_memory(),
+                Some(root),
+                files,
+            )
+        });
+    harness.run_steps(3);
+    if harness.state().tc.clangd.is_none() {
+        return;
+    }
+    focus_editor(&mut harness);
+    wait_ready(&mut harness);
+    let call_at = demo.find("helper()").unwrap() + 1;
+    place_cursor(&mut harness, call_at);
+
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::B);
+    let def_at = demo.rfind("helper").unwrap();
+    assert!(step_until(&mut harness, 20, |h| the_doc(h.state())
+        .cursor_char
+        == def_at));
+    // Scrolling is instant: the view doesn't move after the jump's frame.
+    harness.run_steps(1);
+    let scrolled = the_doc(harness.state()).scroll.y;
+    assert!(scrolled > 500.0, "the definition is scrolled into view");
+    harness.run_steps(5);
+    assert_eq!(the_doc(harness.state()).scroll.y, scrolled, "no animation");
+
+    harness.key_press_modifiers(Modifiers::ALT, Key::ArrowLeft);
+    harness.run_steps(2);
+    let doc = the_doc(harness.state());
+    assert_eq!(doc.cursor_char, call_at);
+    assert_eq!(doc.scroll.y, 0.0, "the view is back at the top");
+}
+
+#[test]
+fn ctrl_click_goes_to_the_definition() {
+    let pt = "#pragma once\ntypedef struct { int x; } point_t;\n";
+    let demo = "#include \"pt.h\"\npoint_t origin;\n";
+    let Some((_dir, mut harness)) =
+        clangd_app("goto-click", &[("src/pt.h", pt), ("src/demo.c", demo)])
+    else {
+        return;
+    };
+    wait_ready(&mut harness);
+    // Line 2, column 3: inside `point_t`.
+    let editor = harness.get_by_role(Role::MultilineTextInput).rect();
+    let font = egui::FontId::monospace(Config::default().font_size);
+    let (row_h, char_w) = harness
+        .ctx
+        .fonts_mut(|f| (f.row_height(&font), f.glyph_width(&font, '0')));
+    let gutter_w = 3.0 * char_w + 22.0;
+    let pos = egui::pos2(
+        editor.left() + gutter_w + 2.5 * char_w,
+        editor.top() + 4.0 + 1.5 * row_h,
+    );
+    harness.hover_at(pos);
+    harness.run_steps(1);
+    // Hold Ctrl over the press and release frames.
+    harness.event(egui::Event::ModifiersChanged(Modifiers::COMMAND));
+    for pressed in [true, false] {
+        harness.event(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::COMMAND,
+        });
+        harness.run_steps(1);
+    }
+    harness.event(egui::Event::ModifiersChanged(Modifiers::NONE));
+    assert!(
+        step_until(&mut harness, 20, |h| h.state().docs.len() == 2),
+        "pt.h opens"
+    );
+    harness.run_steps(2);
+    assert_eq!(active(&mut harness).0, "pt.h");
+}
+
+#[test]
+fn definitions_outside_the_project_open_read_only() {
+    let demo = "#include <stdio.h>\nint main(void) {\n  printf(\"hi\");\n}\n";
+    let Some((_dir, mut harness)) = clangd_app("goto-external", &[("src/demo.c", demo)]) else {
+        return;
+    };
+    wait_ready(&mut harness);
+    let call_at = demo.find("printf").unwrap() + 2;
+    place_cursor(&mut harness, call_at);
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::B);
+    assert!(
+        step_until(&mut harness, 20, |h| h.state().docs.len() == 2),
+        "stdio.h opens"
+    );
+    harness.run_steps(2);
+    let id = harness.state_mut().active_doc().unwrap();
+    let header = &harness.state().docs[&id];
+    assert!(header.read_only, "{} is read-only", header.path.display());
+    let before = header.text.clone();
+
+    // Typing, Enter and Tab change nothing; Ctrl+S refuses.
+    type_text(&mut harness, "x");
+    harness.key_press(Key::Enter);
+    harness.key_press(Key::Tab);
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::S);
+    harness.run_steps(2);
+    let header = &harness.state().docs[&id];
+    assert_eq!(header.text, before);
+    assert!(!header.dirty);
+
+    back(&mut harness);
+    assert_eq!(active(&mut harness), ("demo.c".into(), call_at));
 }

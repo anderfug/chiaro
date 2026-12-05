@@ -53,6 +53,23 @@ pub struct Document {
     pub built: bool,
     /// Names declared in `text`, keyed by its hash (for completion ranking).
     names_cache: Option<(u64, Arc<HashSet<String>>)>,
+    /// Outside the project (SDK/libc headers reached by Ctrl+B): not editable.
+    pub read_only: bool,
+    /// Go to definition at the cursor wanted (Ctrl+B / Ctrl+click); sent by `App`.
+    pub definition_wanted: bool,
+    /// A cursor move for the editor to apply on its next frame.
+    pub jump: Option<Jump>,
+    /// The editor's scroll offset, as of the last frame.
+    pub scroll: egui::Vec2,
+}
+
+/// Where the editor should put the cursor (a navigation target).
+#[derive(Clone, Copy, Debug)]
+pub struct Jump {
+    /// Char index.
+    pub cursor: usize,
+    /// Scroll offset to restore (Back/Forward); `None` centres the cursor.
+    pub scroll: Option<egui::Vec2>,
 }
 
 /// Identity of a diagnostic across edits (its position shifts as you type).
@@ -94,6 +111,10 @@ impl Document {
             signature_wanted: None,
             names_cache: None,
             built: false,
+            read_only: false,
+            definition_wanted: false,
+            jump: None,
+            scroll: egui::Vec2::ZERO,
         })
     }
 
@@ -130,6 +151,9 @@ impl Document {
     }
 
     pub fn save(&mut self) -> std::io::Result<()> {
+        if self.read_only {
+            return Err(std::io::Error::other("read-only file"));
+        }
         std::fs::write(&self.path, self.text.as_bytes())?;
         self.saved_hash = hash_str(&self.text);
         self.dirty = false;

@@ -23,13 +23,14 @@ use std::sync::mpsc::{Receiver, channel};
 
 use crate::completion;
 use crate::config::Config;
-use crate::diagnostics::{LineIndex, byte_index};
-use crate::document::{DocId, Document};
+use crate::diagnostics::{LineIndex, LspPos, byte_index, char_index};
+use crate::document::{DocId, Document, Jump};
 use crate::editor;
 use crate::highlight::{Highlighter, Theme};
 use crate::history::History;
 use crate::lsp::client::RequestId;
 use crate::lsp::{LspClient, LspEvent, uri_to_path};
+use crate::navigation::{self, NavPos};
 use crate::project::{Project, TreeNode};
 use crate::signature;
 use crate::symbols::{self, ProjectSymbols};
@@ -45,6 +46,22 @@ const OPEN: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::O)
 const REINDENT_ALT: KeyboardShortcut =
     KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::L);
 const REINDENT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::L);
+const GOTO_DEFINITION: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::B);
+/// Back/Forward, IntelliJ style: Ctrl+Alt+arrows (⌥⌘ on macOS) and ⌘[ / ⌘].
+/// GNOME takes Ctrl+Alt+arrows for workspaces, so Linux also gets Alt+arrows
+/// (on macOS those move by word). Checked in order: Ctrl+Alt before Alt.
+const BACK: &[KeyboardShortcut] = &[
+    KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::ALT), Key::ArrowLeft),
+    KeyboardShortcut::new(Modifiers::COMMAND, Key::OpenBracket),
+    #[cfg(not(target_os = "macos"))]
+    KeyboardShortcut::new(Modifiers::ALT, Key::ArrowLeft),
+];
+const FORWARD: &[KeyboardShortcut] = &[
+    KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::ALT), Key::ArrowRight),
+    KeyboardShortcut::new(Modifiers::COMMAND, Key::CloseBracket),
+    #[cfg(not(target_os = "macos"))]
+    KeyboardShortcut::new(Modifiers::ALT, Key::ArrowRight),
+];
 
 pub struct App {
     ctx: egui::Context,
@@ -62,6 +79,10 @@ pub struct App {
     /// The signature help request in flight (at most one): its document,
     /// and the cursor and LSP version it was asked for (to spot stale replies).
     signature_req: Option<SignatureReq>,
+    /// The go-to-definition request in flight and where it was asked from.
+    definition_req: Option<(RequestId, NavPos)>,
+    /// Jump history for Back/Forward.
+    nav: navigation::History,
     /// Names declared in the project's files (completion ranks them first).
     symbols: ProjectSymbols,
     /// A background project scan for `symbols` (a newer one replaces it).
@@ -115,6 +136,8 @@ impl App {
             next_id: 1,
             lsp: None,
             completion_req: None,
+            definition_req: None,
+            nav: navigation::History::default(),
             signature_req: None,
             symbols: ProjectSymbols::default(),
             symbols_scan: None,
@@ -188,6 +211,8 @@ impl App {
         self.job = None;
         self.docs.clear();
         self.dock = DockState::new(Vec::new());
+        self.nav = navigation::History::default();
+        self.definition_req = None;
         self.log_line(format!("opened project {}", root.display()));
         self.history.add_recent(&root);
         self.history.save();
@@ -248,7 +273,8 @@ impl App {
 
     // ------------------------------------------------------------- documents
 
-    fn open_file(&mut self, path: &Path) {
+    /// Open `path` in a tab (or activate its tab); its id unless it failed.
+    fn open_file(&mut self, path: &Path) -> Option<DocId> {
         let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         if let Some(id) = self
             .docs
@@ -260,10 +286,12 @@ impl App {
                 let _ = self.dock.set_active_tab(tab);
                 self.dock.set_focused_node_and_surface(tab.node_path());
             }
-            return;
+            return Some(id);
         }
+        let in_project = self.root().is_some_and(|r| canonical.starts_with(r));
         match Document::open(self.next_id, path) {
-            Ok(doc) => {
+            Ok(mut doc) => {
+                doc.read_only = !in_project;
                 let id = doc.id;
                 self.next_id += 1;
                 if doc.is_c_like()
@@ -277,8 +305,64 @@ impl App {
                     let _ = self.dock.set_active_tab(tab);
                     self.dock.set_focused_node_and_surface(tab.node_path());
                 }
+                Some(id)
             }
-            Err(e) => self.status = format!("cannot open {}: {e}", path.display()),
+            Err(e) => {
+                self.status = format!("cannot open {}: {e}", path.display());
+                None
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ navigation
+
+    /// Where the cursor is now, for the jump history.
+    fn current_pos(&mut self) -> Option<NavPos> {
+        let id = self.active_doc()?;
+        let doc = self.docs.get(&id)?;
+        Some(NavPos {
+            path: doc.canonical.clone(),
+            cursor: doc.cursor_char,
+            scroll: doc.scroll,
+        })
+    }
+
+    /// Open `path` and move its cursor to `jump` (which may need the text).
+    fn go_to(&mut self, path: &Path, jump: impl FnOnce(&str) -> Jump) -> bool {
+        let Some(id) = self.open_file(path) else {
+            return false;
+        };
+        let doc = self.docs.get_mut(&id).expect("just opened");
+        doc.jump = Some(jump(&doc.text));
+        true
+    }
+
+    /// Jump to a definition clangd found, remembering `from` for Back.
+    fn go_to_definition(&mut self, from: NavPos, path: &Path, pos: LspPos) {
+        let target = |text: &str| Jump {
+            cursor: char_index(text, LineIndex::new(text).byte_of(text, pos)),
+            scroll: None,
+        };
+        if self.go_to(path, target) {
+            self.nav.jumped(from);
+        }
+    }
+
+    /// Back (`forward == false`) or Forward in the jump history.
+    fn navigate(&mut self, forward: bool) {
+        let Some(current) = self.current_pos() else {
+            return;
+        };
+        let to = if forward {
+            self.nav.forward(current)
+        } else {
+            self.nav.back(current)
+        };
+        if let Some(to) = to {
+            self.go_to(&to.path, |text| Jump {
+                cursor: to.cursor.min(text.chars().count()),
+                scroll: Some(to.scroll),
+            });
         }
     }
 
@@ -368,6 +452,29 @@ impl App {
         }
         if ctx.input_mut(|i| i.consume_shortcut(&REINDENT_ALT) || i.consume_shortcut(&REINDENT)) {
             self.request_reindent();
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&GOTO_DEFINITION)) {
+            self.request_goto_definition();
+        }
+        let pressed = |keys: &[KeyboardShortcut], button| {
+            ctx.input_mut(|i| {
+                keys.iter().any(|k| i.consume_shortcut(k)) || i.pointer.button_pressed(button)
+            })
+        };
+        if pressed(BACK, egui::PointerButton::Extra1) {
+            self.navigate(false);
+        }
+        if pressed(FORWARD, egui::PointerButton::Extra2) {
+            self.navigate(true);
+        }
+    }
+
+    /// Ask for the definition of the name at the active editor's cursor.
+    fn request_goto_definition(&mut self) {
+        if let Some(id) = self.active_doc()
+            && let Some(doc) = self.docs.get_mut(&id)
+        {
+            doc.definition_wanted = true;
         }
     }
 
@@ -466,6 +573,7 @@ impl eframe::App for App {
             });
 
         self.request_completion();
+        self.request_definition();
         self.request_signature();
         self.dialogs(&ctx);
         self.maybe_screenshot(&ctx);

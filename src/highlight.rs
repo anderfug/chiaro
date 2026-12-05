@@ -121,19 +121,23 @@ pub struct Theme {
     pub dark: bool,
     pub plain: Color32,
     pub include_error_bg: Color32,
+    /// Background of read-only files (editor and tab): a yellow tint.
+    pub read_only_bg: Color32,
 }
 
 impl Theme {
     pub fn new(font: FontId, tab_width: usize, dark: bool) -> Self {
-        let (plain, include_error_bg) = if dark {
+        let (plain, include_error_bg, read_only_bg) = if dark {
             (
                 Color32::from_rgb(0xd4, 0xd4, 0xd4),
                 Color32::from_rgba_unmultiplied(0xf1, 0x4c, 0x4c, 0x38),
+                Color32::from_rgb(0x2a, 0x26, 0x0e),
             )
         } else {
             (
                 Color32::from_rgb(0x1f, 0x1f, 0x1f),
                 Color32::from_rgba_unmultiplied(0xe5, 0x14, 0x00, 0x24),
+                Color32::from_rgb(0xfd, 0xf6, 0xd3),
             )
         };
         Self {
@@ -142,6 +146,7 @@ impl Theme {
             dark,
             plain,
             include_error_bg,
+            read_only_bg,
         }
     }
 
@@ -263,6 +268,7 @@ mod tests {
             dark: true,
             plain: Color32::WHITE,
             include_error_bg: Color32::RED,
+            read_only_bg: Color32::YELLOW,
         };
         let tinted = vec![std::ops::Range { start: 0, end: 6 }];
         let job = layout_job(text, &spans, &tinted, &theme);

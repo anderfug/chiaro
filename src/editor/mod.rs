@@ -47,14 +47,25 @@ pub fn show(ui: &mut Ui, doc: &mut Document, hl: &mut Highlighter, theme: &Theme
     let gutter_w = digits as f32 * char_w + 22.0;
 
     let mut changed = false;
-    egui::ScrollArea::both()
+    let mut scroll_area = egui::ScrollArea::both()
         .id_salt(("editor-scroll", doc.id))
-        .auto_shrink([false, false])
+        .auto_shrink([false, false]);
+    // Back/Forward restore the exact view.
+    if let Some(offset) = doc.jump.and_then(|j| j.scroll) {
+        scroll_area = scroll_area.scroll_offset(offset);
+    }
+    let scrolled = scroll_area
         .show(ui, |ui| {
             // Take the text out so the layouter can borrow the document
             // (for its highlight cache) while TextEdit edits the string.
             let mut text = std::mem::take(&mut doc.text);
             let edit_id = Id::unique(("editor", doc.id));
+            // A navigation target: move the cursor there before TextEdit runs.
+            let jump = doc.jump.take();
+            if let Some(jump) = jump {
+                set_cursor(ui, edit_id, (jump.cursor, jump.cursor));
+                ui.memory_mut(|m| m.request_focus(edit_id));
+            }
             let popup_id = Id::unique(("completion", doc.id));
             let diag_popup_id = Id::unique(("diagnostic-popup", doc.id));
             let focused = ui.memory(|m| m.has_focus(edit_id));
@@ -74,7 +85,10 @@ pub fn show(ui: &mut Ui, doc: &mut Document, hl: &mut Highlighter, theme: &Theme
                     .collect()
             });
             let popup_open = focused && visible_items(&text, cursor_of(ui, edit_id), doc).is_some();
-            let accepted = if focused {
+            // Files outside the project are read-only: no edit keys, and
+            // TextEdit gets a `&str` (cursor and selection still work).
+            let editable = !doc.read_only;
+            let accepted = if focused && editable {
                 handle_completion_keys(
                     ui,
                     edit_id,
@@ -93,7 +107,8 @@ pub fn show(ui: &mut Ui, doc: &mut Document, hl: &mut Highlighter, theme: &Theme
                 doc.signature_wanted = None;
             }
             let reindent = std::mem::take(&mut doc.pending_reindent);
-            let indented = handle_indent_keys(ui, edit_id, &mut text, reindent, theme.tab_width);
+            let indented = editable
+                && handle_indent_keys(ui, edit_id, &mut text, reindent, theme.tab_width);
 
             // Clicking the completion list or the diagnostic popup must not
             // take focus from the editor.
@@ -115,7 +130,14 @@ pub fn show(ui: &mut Ui, doc: &mut Document, hl: &mut Highlighter, theme: &Theme
                     let job = doc.layout_job(buf.as_str(), hl, theme);
                     ui.ctx().fonts_mut(|f| f.layout_job((*job).clone()))
                 };
-                let edit = egui::TextEdit::multiline(&mut text)
+                let mut view: &str;
+                let buffer: &mut dyn TextBuffer = if editable {
+                    &mut text
+                } else {
+                    view = text.as_str();
+                    &mut view
+                };
+                let edit = egui::TextEdit::multiline(buffer)
                     .id(edit_id)
                     .code_editor()
                     .lock_focus(true);
@@ -130,7 +152,11 @@ pub fn show(ui: &mut Ui, doc: &mut Document, hl: &mut Highlighter, theme: &Theme
                     .min_size(ui.available_size())
                     .frame(
                         egui::Frame::NONE
-                            .fill(ui.visuals().extreme_bg_color)
+                            .fill(if editable {
+                                ui.visuals().extreme_bg_color
+                            } else {
+                                theme.read_only_bg
+                            })
                             .inner_margin(Margin {
                                 left: gutter_w as i8,
                                 right: 8,
@@ -170,7 +196,7 @@ pub fn show(ui: &mut Ui, doc: &mut Document, hl: &mut Highlighter, theme: &Theme
 
             // --- completion: keep the session in step, ask for suggestions,
             // draw ghost text + list ------------------------------------------
-            if output.response.response.has_focus() {
+            if output.response.response.has_focus() && editable {
                 let text_changed = indented || output.response.changed();
                 if !completed {
                     update_completion(doc, &typed, text_changed);
@@ -184,6 +210,26 @@ pub fn show(ui: &mut Ui, doc: &mut Document, hl: &mut Highlighter, theme: &Theme
                 .pos_from_cursor(CCursor::new(cursor))
                 .translate(origin.to_vec2());
             // Hidden (not closed) while the cursor is scrolled out of view.
+            // egui draws no cursor for a `&str`; draw it (needed for Ctrl+B).
+            if !editable && output.response.response.has_focus() {
+                ui.painter().line_segment(
+                    [cursor_rect.left_top(), cursor_rect.left_bottom()],
+                    Stroke::new(2.0, ui.visuals().text_cursor.stroke.color),
+                );
+            }
+            // A jump to a new place (not Back/Forward) centres the cursor,
+            // instantly (egui animates `scroll_to_rect` by default).
+            if jump.is_some_and(|j| j.scroll.is_none()) {
+                ui.scroll_to_rect_animation(
+                    cursor_rect,
+                    Some(egui::Align::Center),
+                    egui::style::ScrollAnimation::none(),
+                );
+            }
+            // Ctrl+click goes to the definition of what was clicked.
+            if output.response.response.clicked() && ui.input(|i| i.modifiers.command) {
+                doc.definition_wanted = true;
+            }
             let cursor_in_view = output
                 .text_clip_rect
                 .intersect(ui.clip_rect())
@@ -388,6 +434,7 @@ pub fn show(ui: &mut Ui, doc: &mut Document, hl: &mut Highlighter, theme: &Theme
             }
             ui.data_mut(|d| d.insert_temp(diag_popup_id, state));
         });
+    doc.scroll = scrolled.state.clamped_offset();
     changed
 }
 

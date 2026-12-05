@@ -50,6 +50,43 @@ impl App {
                     self.request_reindent();
                 }
             });
+            ui.menu_button("Navigate", |ui| {
+                if ui
+                    .add_enabled(
+                        !self.docs.is_empty(),
+                        egui::Button::new("Go to Definition")
+                            .shortcut_text(ui.ctx().format_shortcut(&GOTO_DEFINITION)),
+                    )
+                    .clicked()
+                {
+                    self.request_goto_definition();
+                }
+                // The last binding is the one that works everywhere (Alt+arrow
+                // on Linux, ⌘[ / ⌘] on macOS).
+                let ctx = ui.ctx().clone();
+                let shortcut = |keys: &[KeyboardShortcut]| {
+                    keys.last()
+                        .map_or(String::new(), |k| ctx.format_shortcut(k))
+                };
+                if ui
+                    .add_enabled(
+                        self.nav.can_go_back(),
+                        egui::Button::new("Back").shortcut_text(shortcut(BACK)),
+                    )
+                    .clicked()
+                {
+                    self.navigate(false);
+                }
+                if ui
+                    .add_enabled(
+                        self.nav.can_go_forward(),
+                        egui::Button::new("Forward").shortcut_text(shortcut(FORWARD)),
+                    )
+                    .clicked()
+                {
+                    self.navigate(true);
+                }
+            });
             ui.menu_button("Project", |ui| {
                 let has_project = self.project.is_some();
                 if ui
@@ -152,6 +189,9 @@ impl App {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let active = active_tab(&mut self.dock);
                 if let Some(doc) = active.and_then(|id| self.docs.get(&id)) {
+                    if doc.read_only {
+                        ui.weak("read-only");
+                    }
                     if let Some((l, c)) = doc.cursor {
                         ui.label(format!("Ln {l}, Col {c}"));
                     }
@@ -461,6 +501,31 @@ impl TabViewer for Viewer<'_> {
             self.closed.push(*tab);
             OnCloseResponse::Close
         }
+    }
+
+    /// Read-only files get the yellow tint on their tab too.
+    fn tab_style_override(
+        &self,
+        tab: &DocId,
+        global: &egui_dock::TabStyle,
+    ) -> Option<egui_dock::TabStyle> {
+        if !self.docs.get(tab)?.read_only {
+            return None;
+        }
+        let mut style = global.clone();
+        let fill = self.theme.read_only_bg;
+        for state in [
+            &mut style.active,
+            &mut style.inactive,
+            &mut style.focused,
+            &mut style.hovered,
+            &mut style.inactive_with_kb_focus,
+            &mut style.active_with_kb_focus,
+            &mut style.focused_with_kb_focus,
+        ] {
+            state.bg_fill = fill;
+        }
+        Some(style)
     }
 
     fn scroll_bars(&self, _tab: &DocId) -> [bool; 2] {

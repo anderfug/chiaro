@@ -60,6 +60,8 @@ Or use **File → Open Folder…** (⌘/Ctrl+O). **File → Open Recent** lists 
 | ⌘/Ctrl+W | Close current tab |
 | ⌘/Ctrl+L or ⌘/Ctrl+Shift+L | Reindent selection (whole file if nothing is selected) |
 | Ctrl+Space (also on macOS) | Show completion suggestions |
+| ⌘/Ctrl+B, ⌘/Ctrl+click | Go to definition |
+| Alt+← / Alt+→ (macOS: ⌘[ / ⌘]) | Back / Forward |
 
 ### Editing
 
@@ -80,6 +82,19 @@ Reindent puts code at brace depth, plus one level for statements after a bracele
 - the lines after the first line of a block comment
 
 It only changes leading whitespace and can be undone with ⌘/Ctrl+Z.
+
+### Navigation
+
+Like IntelliJ: **Ctrl+B** (⌘B) or **Ctrl+click** on a name jumps to its definition, as clangd finds it. Definitions in another file open it in a tab. Files outside the project (pico-sdk, libc headers) open **read-only**, with a yellow tint on the editor and its tab, and you can keep navigating from there.
+
+**Back** and **Forward** walk through your jumps. They return to the same file, cursor and scroll position, and reopen a tab you closed. They're also in the **Navigate** menu.
+
+| | Linux | macOS |
+|---|---|---|
+| Back | Alt+←, Ctrl+Alt+←, Ctrl+[, mouse back button | ⌘[, ⌥⌘←, mouse back button |
+| Forward | Alt+→, Ctrl+Alt+→, Ctrl+], mouse forward button | ⌘], ⌥⌘→, mouse forward button |
+
+Ctrl+Alt+arrows is IntelliJ's binding, but GNOME uses it to switch workspaces, so Alt+arrows is there too.
 
 ### Completion
 
@@ -171,6 +186,7 @@ src/
   completion.rs    clangd completion replies → suggestions; ranking, filtering, accepting, ghost text
   symbols.rs       names declared in the project's files (tree-sitter), for ranking
   signature.rs     clangd signature help replies → parameter hint (incl. doxygen \brief/\param)
+  navigation.rs    go to definition: parsing clangd's reply, Back/Forward history
   indent.rs        smart indentation: Enter/Tab/`}` handling and reindent (small C lexer)
   highlight.rs     tree-sitter C highlighting → egui LayoutJob
   diagnostics.rs   LSP diagnostics, UTF-16 position mapping, include-error detection
@@ -196,7 +212,7 @@ cargo test
 
 - Unit tests: LSP framing, UTF-16 mapping, include-error detection, highlighting, and the `make -n` parser (cd, line continuations, nested make, ccache, cross compilers), indentation (Enter, Tab, `}`, reindent of blocks, switch, braceless ifs, macros, continuations), completion (parsing clangd replies, ranking project symbols first, filtering, accepting, ghost text), project symbol scanning, and signature help (parameter ranges, doxygen docs). The parser is also run against real `make` on the fixture.
 - An LSP integration test runs against a real clangd, if one is on `PATH`.
-- Eleven headless UI tests use egui_kittest: open a file from the tree, type, check the `•` marker, save with Ctrl+S, see the include error appear and clear, get the unsaved-changes prompt, generate the compile database for a Makefile project, type with smart indent and reindent with both shortcuts, switch dark/light in the Settings menu, and complete with real clangd: `clamp_` + Tab → `clamp_i32()`, struct fields after `.`, `#include "ut` → `util.h`, Esc closes; a project function ranked above `printf`; and the parameter hint after Tab, moving with commas, closed by Esc and by leaving the call; and the diagnostic popup staying open while hovered, with its text selected and copied; the theme written to `config.toml` with its comments kept, the recent projects in `history.toml` with Open Recent switching projects, the last project reopening at start (a project argument wins); and the unsaved-changes prompt when switching.
+- Fifteen headless UI tests use egui_kittest: open a file from the tree, type, check the `•` marker, save with Ctrl+S, see the include error appear and clear, get the unsaved-changes prompt, generate the compile database for a Makefile project, type with smart indent and reindent with both shortcuts, switch dark/light in the Settings menu, and complete with real clangd: `clamp_` + Tab → `clamp_i32()`, struct fields after `.`, `#include "ut` → `util.h`, Esc closes; a project function ranked above `printf`; and the parameter hint after Tab, moving with commas, closed by Esc and by leaving the call; and the diagnostic popup staying open while hovered, with its text selected and copied; the theme written to `config.toml` with its comments kept, the recent projects in `history.toml` with Open Recent switching projects, the last project reopening at start (a project argument wins); the unsaved-changes prompt when switching; and go to definition with Ctrl+B and Ctrl+click (into a header, within the file, and read-only into `stdio.h`), with Back/Forward restoring the cursor and scroll position.
 
 Dev aids for scripted checks:
 - `CTHROUGH_SCREENSHOT=out.ppm` saves a screenshot after `CTHROUGH_SCREENSHOT_DELAY_MS` and quits.
@@ -204,9 +220,9 @@ Dev aids for scripted checks:
 
 ## Roadmap
 
-Building and flashing stay in your own terminal; cthrough only reads the build setup (CMake/Makefile) to give clangd the right flags. The roadmap is about code intelligence and git. Completion and parameter hints are done; the LSP client already declares hover and definition support.
+Building and flashing stay in your own terminal; cthrough only reads the build setup (CMake/Makefile) to give clangd the right flags. The roadmap is about code intelligence and git. Completion, parameter hints and go to definition are done.
 
-1. **Navigation**: go to definition with Ctrl+B / Ctrl+click (⌘B on macOS) and back/forward through jumps, like IntelliJ; hover docs.
+1. **More navigation**: hover docs, usages on Ctrl+B at a definition, go to symbol.
 2. **Git**: changed-line markers in the gutter, file status colours in the tree, current branch in the status bar.
 3. Maybe parameter placeholders when accepting a function (`gpio_put(gpio, value)` with Tab between them).
 4. Possibly a rope-based (`ropey`) editor widget if very large files or undo grouping become a limit.

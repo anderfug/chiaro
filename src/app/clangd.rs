@@ -20,18 +20,18 @@ fn request_at(
     doc: &mut Document,
     method: &str,
     cursor: usize,
-    context: serde_json::Value,
+    context: Option<serde_json::Value>,
 ) -> RequestId {
     send_pending_change(lsp, doc);
     let pos = LineIndex::new(&doc.text).lsp_of(&doc.text, byte_index(&doc.text, cursor));
-    lsp.request(
-        method,
-        serde_json::json!({
-            "textDocument": {"uri": doc.uri},
-            "position": {"line": pos.line, "character": pos.character},
-            "context": context,
-        }),
-    )
+    let mut params = serde_json::json!({
+        "textDocument": {"uri": doc.uri},
+        "position": {"line": pos.line, "character": pos.character},
+    });
+    if let Some(context) = context {
+        params["context"] = context;
+    }
+    lsp.request(method, params)
 }
 
 /// Quiet time after the last keystroke before the text is sent to clangd.
@@ -140,11 +140,19 @@ impl App {
                     {
                         self.signature_req = None;
                         self.apply_signature(req, result);
+                    } else if let Some((_, from)) =
+                        self.definition_req.take_if(|(req, _)| *req == id)
+                    {
+                        match result.as_ref().and_then(navigation::parse_location) {
+                            Some((path, pos)) => self.go_to_definition(from, &path, pos),
+                            None => self.status = "No definition found".into(),
+                        }
                     }
                 }
                 LspEvent::Exited => {
                     self.completion_req = None;
                     self.signature_req = None;
+                    self.definition_req = None;
                     self.lsp_status = "clangd exited".into();
                     self.log_line("clangd exited");
                     self.lsp = None;
@@ -180,9 +188,35 @@ impl App {
             doc,
             "textDocument/completion",
             trigger.cursor,
-            trigger.context(),
+            Some(trigger.context()),
         );
         self.completion_req = Some((id, doc.id));
+    }
+
+    /// Send the go-to-definition request an editor asked for (Ctrl+B or
+    /// Ctrl+click). One at a time; asking again meanwhile does nothing.
+    pub(super) fn request_definition(&mut self) {
+        let Some(id) = self
+            .docs
+            .values_mut()
+            .find_map(|d| std::mem::take(&mut d.definition_wanted).then_some(d.id))
+        else {
+            return;
+        };
+        let Some(from) = self.current_pos() else {
+            return;
+        };
+        let doc = self.docs.get_mut(&id).expect("found above");
+        let Some(lsp) = self.lsp.as_mut().filter(|l| l.is_ready()) else {
+            self.status = "clangd is not ready".into();
+            return;
+        };
+        if self.definition_req.is_some() || !doc.is_c_like() {
+            return;
+        }
+        let cursor = doc.cursor_char;
+        let req = request_at(lsp, doc, "textDocument/definition", cursor, None);
+        self.definition_req = Some((req, from));
     }
 
     /// Send the signature help request an editor asked for (same pattern as
@@ -209,7 +243,7 @@ impl App {
             doc,
             "textDocument/signatureHelp",
             trigger.cursor,
-            trigger.context(),
+            Some(trigger.context()),
         );
         self.signature_req = Some(SignatureReq {
             id,

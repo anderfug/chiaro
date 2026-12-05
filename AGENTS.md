@@ -53,6 +53,7 @@ src/
   editor/popups.rs diagnostic popup, completion list, parameter hint
   completion.rs    pure: parse clangd completion replies, project-first ranking, fuzzy
                    refilter, accept (`()` for functions), ghost suffix; Session/Trigger
+  navigation.rs    pure: NavPos, Back/Forward History, parse_location (definition reply)
   signature.rs     pure: parse signature help (UTF-16 label offsets → bytes, active param),
                    doxygen \brief summary + \param texts; Trigger
   symbols.rs       names declared in the project's .c/.h (tree-sitter); background scan
@@ -89,20 +90,17 @@ testproject/        the user's own projects for real-world checks (git-ignored; 
 | Smart indentation, `{`+Enter auto-close, reindent (⌘/Ctrl+L, ⌘/Ctrl+Shift+L) | ✅ |
 | Completion: ghost text + list, Tab accepts, Ctrl+Space, `.`/`->`/`#include` paths; project symbols first | ✅ verified on `testproject/pico2-blink` |
 | Signature help: parameter hint popup with doxygen docs | ✅ verified on `testproject/pico2-blink` |
+| Go to definition (Ctrl+B / Ctrl+click), Back/Forward, read-only external files | ✅ verified on `testproject/pico2-blink` (`gpio_put` → pico-sdk `gpio.h`) |
 | Theme in `config.toml`, Open Recent, last project reopens | ✅ |
 | Intel macOS build | ⏳ cfg-gated, CI set up; not yet built on a real Mac |
 
 ## Roadmap
 
-### 1. Navigation (next)
-- **Go to definition, IntelliJ-style:** **Ctrl+B** (⌘B on macOS) and Ctrl+click on a name jump to its definition via `textDocument/definition` (already declared, `linkSupport: false`).
-  - Jumps into other files open them as tabs. That includes pico-sdk and libc headers outside the project; consider showing those as read-only.
-  - Like IntelliJ, Ctrl+B on a definition itself could list usages (`textDocument/references`).
-- **Back / forward:** a navigation history stack of (file, cursor), pushed on every jump.
-  - IntelliJ uses Ctrl+Alt+← / → (⌘[ / ⌘] on macOS). On GNOME, Ctrl+Alt+arrows switch workspaces, so also offer Alt+← / → and the mouse back/forward buttons.
-  - Closed tabs reopen when navigating back to them.
+### 1. More navigation (next)
+Go to definition and Back/Forward are done (see the gotchas). What's left:
+- **Usages:** like IntelliJ, Ctrl+B on a definition itself could list usages (`textDocument/references`). Today clangd jumps to the declaration.
 - **Hover docs:** `textDocument/hover` on mouse rest, in a popup like the diagnostic one.
-- Follow the completion/signature pattern: the request comes from `App`, at most one in flight, `send_pending_change` first, the reply is handled in `poll_lsp`'s `Response` arm.
+- **History points:** only jumps are recorded. IntelliJ also records tab switches and big cursor moves.
 - Possibly later: a symbol outline / "go to symbol in file" (`textDocument/documentSymbol`) and "go to symbol in project" (`workspace/symbol`).
 
 ### 2. Git integration
@@ -162,11 +160,14 @@ Dev hooks for scripted checks:
   - It's its own `Area`, with state `DiagHover` in egui temp data. It opens after `tooltip_delay` resting on a squiggle or gutter hit box, at a fixed spot below it, showing a snapshot of the messages.
   - It stays open within `DIAG_POPUP_SLACK` of the popup or its target, or during a selection drag that started inside. It closes on typing.
   - TextEdit ignores Copy when its selection is empty, so ⌘/Ctrl+C copies the label selection.
+- **Read-only docs** (outside the project root, set in `open_file`): TextEdit gets a `&mut &str`, so cursor, selection and copy work but nothing edits. Our key handlers and completion are skipped. egui paints no cursor for an immutable buffer, so the editor draws it (Ctrl+B needs to see where it is). `Document::save` refuses them. They get `Theme::read_only_bg` (yellow tint) as the editor fill and, via `TabViewer::tab_style_override`, on their tab.
+- **Jumps:** `Document::jump` is applied by the editor on its next frame: cursor set and focus requested before `TextEdit::show`. A definition jump centres it instantly (`scroll_to_rect_animation` with `ScrollAnimation::none()`; plain `scroll_to_rect` animates); Back/Forward restore the exact `ScrollArea::scroll_offset`. kittest steps 0.25 s by default, which hides animations: the scroll test uses `with_step_dt(1/60)`. The editor records `Document::scroll` every frame for `NavPos`.
+- **Navigation keys** are consumed in `App::shortcuts` before the editor runs. `matches_logically` allows extra Alt, so Ctrl+Alt+arrow comes before Alt+arrow in `BACK`/`FORWARD`. GNOME takes Ctrl+Alt+arrows for workspaces (hence Alt+arrows), and macOS skips ⌥+arrows (word moves). Ctrl+click is `response.clicked()` with `modifiers.command`. In kittest, hold the modifier with `Event::ModifiersChanged` across the press/release frames.
 - **Parameter hint:** a non-interactive `Area` above the cursor (below if the completion list flipped above).
 
 ### clangd / LSP
 - **Paths:** documents are matched to server URIs by **canonical** path. The project path may go through a symlink, so compare canonical paths.
-- **Request pattern** (completion, signature help):
+- **Request pattern** (completion, signature help, definition):
   - The editor sets `Document::*_wanted`.
   - `App::request_*` sends it with one request in flight (`completion_req`/`signature_req`); newer wants overwrite. Replies (`LspEvent::Response`) are matched by those ids only.
   - It waits until clangd is ready.

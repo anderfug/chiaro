@@ -11,6 +11,7 @@ mod history;
 mod indent;
 mod lsp;
 mod makedb;
+mod navigation;
 mod project;
 mod signature;
 mod symbols;
