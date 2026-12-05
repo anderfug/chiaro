@@ -40,6 +40,8 @@ src/
   editor.rs        TextEdit + highlight layouter; gutter painted in the left margin;
                    squiggles via galley.pos_from_cursor; hover tooltips;
                    handle_indent_keys() intercepts Enter/Tab/Shift+Tab/`}` + pending reindent
+  completion.rs    pure completion logic: parse clangd replies (textEdit start, labels),
+                   fuzzy refilter, accept (`()` for functions), ghost suffix, Session/Trigger
   indent.rs        pure smart-indent functions (newline, tab, shift_tab, close_brace,
                    reindent) on (text, char selection) → Edit; small C lexer `scan()`
   highlight.rs     tree-sitter-c highlighting → byte spans → egui LayoutJob
@@ -72,14 +74,15 @@ testproject/        the user's own projects for real-world checks (git-ignored)
 | Makefile projects: "Generate from Makefile", regenerate on Makefile save, DB in project root | ✅ done, verified on a real Makefile project (10 entries; only real error is `<bsd/stdlib.h>` without libbsd-dev) |
 | Smart indentation: Enter keeps/extends indent, Tab = `tab_width` spaces (default `config::DEFAULT_TAB_WIDTH` = 2), `}` snap, reindent (⌘/Ctrl+L, ⌘/Ctrl+Shift+L, Edit menu) | ✅ done, checked on a real Makefile project at width 4 (monocypher untouched; own code only 2→4 spaces) |
 | Intel macOS build | ⏳ code is cfg-gated and CI is set up; not yet built on a real Mac |
-| M4: completion, signature help, hover, go-to-definition | ⏭ next |
+| M4a: completion: ghost text + list, Tab accepts, Ctrl+Space, `.`/`->`/`#include` paths | ✅ done, verified with clangd 21 on `testproject/pico2-blink` (dark + light screenshots) and two kittest UI tests |
+| M4b: signature help, hover, go-to-definition | ⏭ next |
 
 ## Next steps (M4)
 
 Out of scope: build and flash buttons. The user builds and flashes from a separate terminal. CMake/Makefile files are read only to produce `compile_commands.json` for clangd (diagnostics, include checking, later completion).
 
-1. **Completion popup:** send `textDocument/completion` on `.`, `->` and identifier typing. Positions come from `LineIndex::lsp_of`. Handle the reply in the `LspEvent::Response` arm of `App::poll_lsp`.
-2. **Signature help** on `(`, **hover** docs, **go to definition** (F12 / ⌘-click).
+1. **Signature help** on `(`: parameter hints for the call being typed (the user's preferred way to see parameters; accepting a function only inserts `name()`). Then **hover** docs and **go to definition** (F12 / ⌘-click). Follow the completion pattern: request from `App`, at most one in flight, reply handled in `poll_lsp`'s `Response` arm.
+2. Maybe snippet placeholders for function parameters (needs `snippetSupport: true` + tab-stop state).
 3. Possibly switch to a rope-based (`ropey`) editor widget if large files or undo grouping become a problem.
 4. Possible extras: incremental tree-sitter parsing, an outline view, find/replace, Tab on multi-line selection, comment continuation, auto-close pairs.
 
@@ -119,6 +122,18 @@ Dev hooks for scripted checks:
 - **Screenshot hook:** on Wayland it can occasionally produce no file if the window never gets painted (occluded). Just rerun.
 - **Key interception:** egui's `TextEdit` reads keys from `ui.input().events`. `editor::handle_indent_keys` removes Enter (no modifiers), Tab/Shift+Tab and `Event::Text("}")` from `i.events` *before* `TextEdit::show`, edits the text and stores the cursor via `TextEditState::load/store` + `set_char_range`. Shortcuts: `REINDENT_ALT` (Shift) is consumed before `REINDENT`, or Ctrl+L would swallow Ctrl+Shift+L. Reindent sets `Document::pending_reindent`, applied on the next editor frame.
 - **Auto-close on Enter** (`indent::newline`): adds `}` only if the `{` ends the line, is a code brace (per `scan`) and the file's brace balance is > 0. `close_brace` steps over a lone `}` on the next line when the balance is already ≤ 0, so typing `}` out of habit doesn't double it.
+- **Completion flow:**
+  - `editor.rs` decides when to open, refresh or close a `completion::Session`, in `update_completion` after `TextEdit::show` (based on this frame's `Event::Text`).
+  - It sets `Document::completion_wanted`. `App::request_completion` sends it and keeps one request in flight (`App::completion_req`); newer typing just overwrites `completion_wanted`.
+  - Before requesting, any pending `didChange` is flushed so clangd sees the current text. That bypasses the 300 ms debounce; the diagnostics hold still applies.
+  - Replies fill the session in `App::apply_completion`. They are dropped if the session was closed meanwhile.
+  - clangd fuzzy-matches (`gpio_p` → `check_gpio_param`), so the local refilter (`completion::visible`) is a subsequence match too.
+  - With `--header-insertion=never`, clangd only offers symbols visible through the file's includes (checked: `pwm_set_w` without `hardware/pwm.h` → 0 items). Nothing shows inside comments or strings.
+- **Completion keys/focus** (`handle_completion_keys`, before the indent keys):
+  - Tab, ↑/↓ and Esc are taken only while the list has visible items; Ctrl+Space always.
+  - Esc would otherwise unfocus the editor in egui's `Memory::begin_pass`, before any widget code runs. So while the list is open, the TextEdit's `EventFilter.escape` is set.
+  - Clicking the list must not unfocus the editor, so `surrender_focus_on` is set to `Never` while the pointer is over the popup layer. Both tricks come from egui's own `CompletionPopup` (`text_edit/completion.rs`), which we don't use: it anchors to the whole widget and asks for suggestions synchronously.
+- **Ghost text** is painted over the galley, so it is only drawn when the cursor is at the end of a line.
 - **Reindent style** (`indent.rs`): brace depth × `tab_width`; `case` one level inside `switch`, its body +1; braceless control headers +1. Left alone: preprocessor lines and continuations, `paren_depth > 0`, statement continuations (previous code line doesn't end in `; { } :`, or ends in `,` inside a brace opened mid-line), string continuations. Braces opened on `extern`/`namespace` lines don't indent. Keep `reindent(reindent(x)) == reindent(x)`.
 - **Theme:** `App::new` sets `ThemePreference::System`; Settings menu switches it (not persisted: eframe's `persistence` feature is off). Each frame `App::ui` rebuilds `highlight::Theme` when `ui.visuals().dark_mode` changes; the layout cache key includes `theme.dark`. `editor::severity_color(sev, dark)` has a palette per mode. egui_kittest forces its own theme after `App::new`, so tests can't check the OS default.
 - **Tests:** UI tests (egui_kittest) and the clangd integration test skip their LSP parts when clangd is not on `PATH`. Give each test its own temp dir, because tests run in parallel.

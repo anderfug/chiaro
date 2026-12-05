@@ -1,6 +1,7 @@
 //! cthrough — a small C editor for microcontroller (Raspberry Pi Pico) projects.
 
 mod app;
+mod completion;
 mod config;
 mod diagnostics;
 mod document;

@@ -11,10 +11,13 @@ use egui::{FontId, Key, KeyboardShortcut, Modifiers, RichText};
 use egui_dock::tab_viewer::OnCloseResponse;
 use egui_dock::{DockArea, DockState, TabViewer};
 
+use crate::completion;
 use crate::config::Config;
+use crate::diagnostics::{LineIndex, byte_index};
 use crate::document::{DocId, Document};
 use crate::editor;
 use crate::highlight::{Highlighter, Theme};
+use crate::lsp::client::RequestId;
 use crate::lsp::{LspClient, LspEvent, uri_to_path};
 use crate::project::{Project, TreeNode};
 use crate::toolchain::Toolchain;
@@ -69,6 +72,8 @@ pub struct App {
     dock: DockState<DocId>,
     next_id: DocId,
     lsp: Option<LspClient>,
+    /// The completion request in flight (at most one) and its document.
+    completion_req: Option<(RequestId, DocId)>,
     lsp_status: String,
     lsp_server: String,
     job: Option<Receiver<JobMsg>>,
@@ -110,6 +115,7 @@ impl App {
             dock: DockState::new(Vec::new()),
             next_id: 1,
             lsp: None,
+            completion_req: None,
             lsp_status: "no project".into(),
             lsp_server: String::new(),
             job: None,
@@ -260,6 +266,7 @@ impl App {
             self.log_line("clangd not found: install it (apt install clangd / brew install llvm) or set `clangd` in the config file");
             return;
         };
+        self.completion_req = None;
         let args = self.tc.clangd_args(&db_dir);
         self.log_line(format!("starting {} {}", clangd.display(), args.join(" ")));
         match LspClient::start(&clangd, &args, &root, self.wake()) {
@@ -317,11 +324,22 @@ impl App {
                     self.log_line("clangd: background indexing done");
                     self.lsp_status = format!("{} ready", self.lsp_server);
                 }
-                LspEvent::Response { method, result, .. } => {
-                    // No requests besides initialize yet (completion etc. go here).
-                    log::debug!("unhandled response to {method}: {result:?}");
+                LspEvent::Response { id, method, result } => {
+                    if method == "textDocument/completion"
+                        && let Some((req, doc_id)) = self.completion_req
+                        && req == id
+                    {
+                        self.completion_req = None;
+                        match result {
+                            Ok(value) => self.apply_completion(doc_id, &value),
+                            Err(e) => log::debug!("completion failed: {e}"),
+                        }
+                    } else {
+                        log::debug!("unhandled response to {method}: {result:?}");
+                    }
                 }
                 LspEvent::Exited => {
+                    self.completion_req = None;
                     self.lsp_status = "clangd exited".into();
                     self.log_line("clangd exited");
                     self.lsp = None;
@@ -329,6 +347,70 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Send the completion request an editor asked for. One request is in
+    /// flight at a time; typing meanwhile just updates the wanted request,
+    /// which goes out when the reply arrives.
+    fn request_completion(&mut self) {
+        let Some(lsp) = self.lsp.as_mut() else {
+            for doc in self.docs.values_mut() {
+                doc.completion_wanted = None;
+            }
+            return;
+        };
+        // Still starting: keep the wanted request until clangd is ready.
+        if !lsp.is_ready() || self.completion_req.is_some() {
+            return;
+        }
+        let Some(doc) = self
+            .docs
+            .values_mut()
+            .find(|d| d.completion_wanted.is_some())
+        else {
+            return;
+        };
+        let Some(trigger) = doc.completion_wanted.take() else {
+            return;
+        };
+        if !doc.is_c_like() {
+            doc.completion = None;
+            return;
+        }
+        // clangd must complete on the current text, not the debounced one.
+        if doc.lsp_pending {
+            doc.version += 1;
+            doc.lsp_pending = false;
+            lsp.did_change(&doc.uri, doc.version, &doc.text);
+        }
+        let pos =
+            LineIndex::new(&doc.text).lsp_of(&doc.text, byte_index(&doc.text, trigger.cursor));
+        let id = lsp.request(
+            "textDocument/completion",
+            serde_json::json!({
+                "textDocument": {"uri": doc.uri},
+                "position": {"line": pos.line, "character": pos.character},
+                "context": trigger.context(),
+            }),
+        );
+        self.completion_req = Some((id, doc.id));
+    }
+
+    /// A completion reply: fill the document's session (if still open).
+    fn apply_completion(&mut self, doc_id: DocId, value: &serde_json::Value) {
+        let Some(doc) = self.docs.get_mut(&doc_id) else {
+            return;
+        };
+        let (start, items) = completion::parse(value, &doc.text, doc.cursor_char);
+        let Some(session) = doc.completion.as_mut() else {
+            return;
+        };
+        if completion::prefix_ok(&doc.text, start, doc.cursor_char) {
+            session.start = start;
+        }
+        session.items = items;
+        session.selected = 0;
+        self.ctx.request_repaint();
     }
 
     /// Send debounced didChange notifications.
@@ -1160,6 +1242,7 @@ impl eframe::App for App {
                 }
             });
 
+        self.request_completion();
         self.dialogs(&ctx);
         self.maybe_screenshot(&ctx);
     }
@@ -1311,6 +1394,185 @@ mod tests {
         for label in ["Open Folder… Ctrl+O", "Save Ctrl+S", "Close Tab Ctrl+W"] {
             harness.get_by_label(label);
         }
+    }
+
+    #[test]
+    fn completion_suggests_and_tab_accepts() {
+        let root = temp_project("complete");
+        std::fs::write(
+            root.join("src/demo.c"),
+            "#include \"util.h\"\n\nint main(void) {\n  ",
+        )
+        .unwrap();
+        let root_for_app = root.clone();
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1200.0, 800.0))
+            .build_eframe(move |cc| {
+                App::new(
+                    cc,
+                    Config::default(),
+                    Some(root_for_app.clone()),
+                    vec!["src/demo.c".into()],
+                )
+            });
+        harness.run_steps(3);
+        if harness.state().tc.clangd.is_none() {
+            let _ = std::fs::remove_dir_all(&root);
+            return; // needs a real clangd
+        }
+        let doc = |h: &Harness<'_, App>| {
+            let d = h.state().docs.values().next().unwrap();
+            (d.text.clone(), d.cursor_char, d.dirty)
+        };
+        let has_item = |app: &App, name: &str| {
+            app.docs
+                .values()
+                .next()
+                .unwrap()
+                .completion
+                .as_ref()
+                .is_some_and(|s| s.items.iter().any(|i| i.insert == name))
+        };
+
+        harness.get_by_role(Role::MultilineTextInput).focus();
+        harness.run_steps(2);
+        harness
+            .get_by_role(Role::MultilineTextInput)
+            .type_text("clamp_");
+        assert!(
+            step_until(&mut harness, 20, |app| has_item(app, "clamp_i32")),
+            "clangd suggests clamp_i32 for `clamp_`"
+        );
+        harness.run_steps(2);
+        assert!(
+            harness
+                .query_by_label_contains("clamp_i32(int32_t v")
+                .is_some(),
+            "the list shows the signature"
+        );
+
+        // Tab accepts: `clamp_i32(|)`.
+        harness.key_press(Key::Tab);
+        harness.run_steps(2);
+        let (text, cursor, dirty) = doc(&harness);
+        assert!(text.ends_with("  clamp_i32()"), "{text:?}");
+        assert_eq!(
+            cursor,
+            text.chars().count() - 1,
+            "cursor between the parens"
+        );
+        assert!(dirty);
+        assert!(
+            harness
+                .state()
+                .docs
+                .values()
+                .next()
+                .unwrap()
+                .completion
+                .is_none()
+        );
+
+        // Escape closes an open list and keeps the editor focused; Tab then indents.
+        harness.key_press(Key::End);
+        harness.get_by_role(Role::MultilineTextInput).type_text(";");
+        harness.key_press(Key::Enter);
+        harness
+            .get_by_role(Role::MultilineTextInput)
+            .type_text("clamp");
+        assert!(step_until(&mut harness, 20, |app| has_item(
+            app,
+            "clamp_i32"
+        )));
+        harness.run_steps(2);
+        harness.key_press(Key::Escape);
+        harness.run_steps(2);
+        assert!(
+            harness
+                .state()
+                .docs
+                .values()
+                .next()
+                .unwrap()
+                .completion
+                .is_none()
+        );
+        harness.key_press(Key::Tab);
+        harness.run_steps(2);
+        let (text, _, _) = doc(&harness);
+        // Column 7 -> next 2-space tab stop is one space away.
+        assert!(text.ends_with("  clamp_i32();\n  clamp "), "{text:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn completion_members_and_include_paths() {
+        let root = temp_project("complete2");
+        std::fs::write(
+            root.join("src/demo.c"),
+            "#include \"util.h\"\nstruct pt { int x; int y; };\nint main(void) {\n  struct pt p;\n  p",
+        )
+        .unwrap();
+        let root_for_app = root.clone();
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1200.0, 800.0))
+            .build_eframe(move |cc| {
+                App::new(
+                    cc,
+                    Config::default(),
+                    Some(root_for_app.clone()),
+                    vec!["src/demo.c".into()],
+                )
+            });
+        harness.run_steps(3);
+        if harness.state().tc.clangd.is_none() {
+            let _ = std::fs::remove_dir_all(&root);
+            return; // needs a real clangd
+        }
+        let has_item = |app: &App, name: &str| {
+            app.docs
+                .values()
+                .next()
+                .unwrap()
+                .completion
+                .as_ref()
+                .is_some_and(|s| s.items.iter().any(|i| i.insert == name))
+        };
+        let text = |h: &Harness<'_, App>| h.state().docs.values().next().unwrap().text.clone();
+        harness.get_by_role(Role::MultilineTextInput).focus();
+        harness.run_steps(2);
+
+        // `.` lists the struct's fields; fields get no parens.
+        harness.get_by_role(Role::MultilineTextInput).type_text(".");
+        assert!(
+            step_until(&mut harness, 20, |app| has_item(app, "x")
+                && has_item(app, "y")),
+            "fields after `.`"
+        );
+        harness.run_steps(2);
+        harness.key_press(Key::Tab);
+        harness.run_steps(2);
+        assert!(text(&harness).ends_with("  p.x"), "{:?}", text(&harness));
+
+        // `#include "ut` offers util.h; accepting closes the quote.
+        harness.get_by_role(Role::MultilineTextInput).type_text(";");
+        harness.key_press(Key::Enter);
+        harness
+            .get_by_role(Role::MultilineTextInput)
+            .type_text("#include \"ut");
+        assert!(
+            step_until(&mut harness, 20, |app| has_item(app, "util.h\"")),
+            "include path completion"
+        );
+        harness.run_steps(2);
+        harness.key_press(Key::Tab);
+        harness.run_steps(2);
+        assert!(
+            text(&harness).ends_with("#include \"util.h\""),
+            "{:?}",
+            text(&harness)
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

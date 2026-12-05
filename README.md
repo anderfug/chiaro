@@ -6,6 +6,7 @@ A small desktop editor for C11 microcontroller projects, mainly Raspberry Pi Pic
 - **Tabs**: closable. `•` marks unsaved changes. Closing or quitting with unsaved files asks first.
 - **C syntax highlighting** with tree-sitter.
 - **Smart indentation**: Enter keeps the indent, `{` + Enter opens a level and adds the `}`, `}` snaps back, Tab inserts spaces, and ⌘/Ctrl+L reindents (see [Editing](#editing)).
+- **Completion from clangd**: suggestions as you type, shown as grey text at the cursor plus a list; Tab accepts (see [Completion](#completion)).
 - **Diagnostics from clangd** (LSP): red and yellow squiggles, gutter dots, hover tooltips and error/warning counts.
 - **Include errors** (`'foo.h' file not found`) are highlighted on the whole `#include` line.
 - **CMake integration**: if `build/compile_commands.json` is missing, a banner offers *Configure (CMake)*. It runs `cmake -S . -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON` and restarts clangd so include paths and defines are correct.
@@ -55,6 +56,7 @@ Or use **File → Open Folder…** (⌘/Ctrl+O). Menu items show their shortcuts
 | ⌘/Ctrl+S | Save current tab |
 | ⌘/Ctrl+W | Close current tab |
 | ⌘/Ctrl+L or ⌘/Ctrl+Shift+L | Reindent selection (whole file if nothing is selected) |
+| Ctrl+Space (also on macOS) | Show completion suggestions |
 
 ### Editing
 
@@ -75,6 +77,28 @@ Reindent puts code at brace depth, plus one level for statements after a bracele
 - string continuations
 
 Block-comment lines move along with the line that opens the comment. The bodies of `extern "C" {` and `namespace x {` are not indented. It only changes leading whitespace and can be undone with ⌘/Ctrl+Z.
+
+### Completion
+
+Suggestions come from clangd and cover what the file can see through its `#include`s: your project, the pico-sdk headers you include, and libc/newlib. That means functions, types, macros, constants, locals, and struct fields after `.` or `->`. Functions from headers you haven't included are not offered.
+
+The list opens:
+- after 2 identifier characters
+- after `.` and `->`
+- while typing an `#include "…"` / `<…>` path
+- on Ctrl+Space
+
+Nothing shows inside comments or strings.
+
+| Key | Effect |
+|---|---|
+| Tab | Accept the selected suggestion. Functions get `()` with the cursor inside. With no suggestions showing, Tab indents as usual. |
+| ↑ / ↓ | Choose a suggestion |
+| Esc | Close the list |
+| Enter | Always a new line (never accepts) |
+| Click | Accept that suggestion |
+
+The selected suggestion's remaining text is shown in grey at the cursor when the cursor is at the end of a line. Mid-line only the list is shown, so the grey text never covers code.
 
 ### Building for an Intel Mac
 
@@ -118,7 +142,9 @@ It's meant for simple Makefiles: compiler lines must appear in `make -n` output 
 src/
   main.rs          entry point, CLI args
   app.rs           window layout, tabs, menus, clangd lifecycle, CMake configure job
-  editor.rs        code editor widget: TextEdit + highlighting + gutter + squiggles + tooltips
+  editor.rs        code editor widget: TextEdit + highlighting + gutter + squiggles + tooltips,
+                   completion keys, ghost text and suggestion list
+  completion.rs    clangd completion replies → suggestions; filtering, accepting, ghost text
   indent.rs        smart indentation: Enter/Tab/`}` handling and reindent (small C lexer)
   highlight.rs     tree-sitter C highlighting → egui LayoutJob
   diagnostics.rs   LSP diagnostics, UTF-16 position mapping, include-error detection
@@ -141,9 +167,9 @@ fixtures/
 cargo test
 ```
 
-- Unit tests: LSP framing, UTF-16 mapping, include-error detection, highlighting, and the `make -n` parser (cd, line continuations, nested make, ccache, cross compilers), and indentation (Enter, Tab, `}`, reindent of blocks, switch, braceless ifs, macros, continuations). The parser is also run against real `make` on the fixture.
+- Unit tests: LSP framing, UTF-16 mapping, include-error detection, highlighting, and the `make -n` parser (cd, line continuations, nested make, ccache, cross compilers), indentation (Enter, Tab, `}`, reindent of blocks, switch, braceless ifs, macros, continuations), and completion (parsing clangd replies, filtering, accepting, ghost text). The parser is also run against real `make` on the fixture.
 - An LSP integration test runs against a real clangd, if one is on `PATH`.
-- Five headless UI tests use egui_kittest: open a file from the tree, type, check the `•` marker, save with Ctrl+S, see the include error appear and clear, get the unsaved-changes prompt, generate the compile database for a Makefile project, type with smart indent and reindent with both shortcuts, and switch dark/light in the Settings menu.
+- Seven headless UI tests use egui_kittest: open a file from the tree, type, check the `•` marker, save with Ctrl+S, see the include error appear and clear, get the unsaved-changes prompt, generate the compile database for a Makefile project, type with smart indent and reindent with both shortcuts, switch dark/light in the Settings menu, and complete with real clangd: `clamp_` + Tab → `clamp_i32()`, struct fields after `.`, `#include "ut` → `util.h`, Esc closes.
 
 Dev aids for scripted checks:
 - `CTHROUGH_SCREENSHOT=out.ppm` saves a screenshot after `CTHROUGH_SCREENSHOT_DELAY_MS` and quits.
@@ -151,8 +177,8 @@ Dev aids for scripted checks:
 
 ## Roadmap
 
-Building and flashing stay in your own terminal; cthrough only reads the build setup (CMake/Makefile) to give clangd the right flags. The roadmap is about code intelligence. The LSP client already declares completion, signature-help, hover and definition support, so each next step is one request plus UI:
+Building and flashing stay in your own terminal; cthrough only reads the build setup (CMake/Makefile) to give clangd the right flags. The roadmap is about code intelligence. Completion is done. The LSP client already declares signature-help, hover and definition support, so each next step is one request plus UI:
 
-1. **Completion popup**: `textDocument/completion` on `.`, `->` and identifier typing (`LineIndex::lsp_of` gives the position).
-2. **Signature help** on `(`, **hover** docs, **go to definition** (F12 / ⌘-click).
+1. **Signature help** on `(` (parameter hints for the function being called), **hover** docs, **go to definition** (F12 / ⌘-click).
+2. Maybe parameter placeholders when accepting a function (`gpio_put(gpio, value)` with Tab between them).
 3. Possibly a rope-based (`ropey`) editor widget if very large files or undo grouping become a limit.

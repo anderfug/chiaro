@@ -29,7 +29,6 @@ pub enum LspEvent {
     /// Background work progress (`None` = finished).
     Progress(Option<String>),
     /// A response to a request made with [`LspClient::request`].
-    #[allow(dead_code)] // `id` is for matching replies once completion etc. exist
     Response {
         id: RequestId,
         method: String,
@@ -100,6 +99,11 @@ impl LspClient {
             }),
         );
         Ok(client)
+    }
+
+    /// Has the server finished initializing? Requests must wait for this.
+    pub fn is_ready(&self) -> bool {
+        self.ready
     }
 
     /// Send a request; the response arrives as [`LspEvent::Response`].

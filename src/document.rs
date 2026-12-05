@@ -33,9 +33,16 @@ pub struct Document {
     latest_diagnostics: Vec<Diagnostic>,
     diag_gen: u64,
     layout_cache: Option<(u64, u64, Arc<LayoutJob>)>,
+    /// 1-based (line, column) for the status bar.
     pub cursor: Option<(usize, usize)>,
+    /// Cursor as a char index (what egui and completion use).
+    pub cursor_char: usize,
     /// Reindent requested (shortcut/menu); applied by the editor next frame.
     pub pending_reindent: bool,
+    /// Open completion list (or one waiting for clangd's first reply).
+    pub completion: Option<crate::completion::Session>,
+    /// Completion request wanted by the editor; sent by `App`.
+    pub completion_wanted: Option<crate::completion::Trigger>,
 }
 
 /// Identity of a diagnostic across edits (its position shifts as you type).
@@ -73,7 +80,10 @@ impl Document {
             diag_gen: 0,
             layout_cache: None,
             cursor: None,
+            cursor_char: 0,
             pending_reindent: false,
+            completion: None,
+            completion_wanted: None,
         })
     }
 
