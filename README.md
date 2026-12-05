@@ -16,29 +16,45 @@ A small desktop editor for C11 microcontroller projects, mainly Raspberry Pi Pic
 
 ## Setup
 
+You need a Rust toolchain ([rustup](https://rustup.rs)) to build cthrough, and **clangd** for diagnostics, completion and navigation. The rest depends on your projects:
+
+| Tool | Needed for |
+|---|---|
+| `clangd` | code intelligence (required) |
+| `cmake` + `ninja` | CMake projects (to generate `compile_commands.json`) |
+| `make` | Makefile projects |
+| `arm-none-eabi-gcc` + newlib | Pico / ARM projects, so clangd finds the target's headers |
+| [pico-sdk](https://github.com/raspberrypi/pico-sdk) | only pico-sdk projects, at the CMake configure step |
+
 ### Linux (Ubuntu/Debian)
 
 ```sh
-sudo apt install clangd cmake ninja-build gcc-arm-none-eabi libnewlib-arm-none-eabi
-git clone --recurse-submodules https://github.com/raspberrypi/pico-sdk ~/pico/pico-sdk
-echo 'export PICO_SDK_PATH=~/pico/pico-sdk' >> ~/.profile
+sudo apt install clangd cmake ninja-build make
+sudo apt install gcc-arm-none-eabi libnewlib-arm-none-eabi   # for Pico / ARM projects
 ```
-
-> On this machine `~/.local/bin/cmake` is a broken pip shim. cthrough detects that and uses `/usr/bin/cmake` instead. You may still want to `rm ~/.local/bin/cmake` so your shell uses the right one.
 
 ### macOS (Intel)
 
 ```sh
 xcode-select --install
-brew install llvm cmake ninja          # clangd → /usr/local/opt/llvm/bin/clangd
-brew install --cask gcc-arm-embedded   # or the Arm GNU Toolchain .pkg from developer.arm.com
-git clone --recurse-submodules https://github.com/raspberrypi/pico-sdk ~/pico/pico-sdk
-echo 'export PICO_SDK_PATH=~/pico/pico-sdk' >> ~/.zprofile
+brew install llvm cmake ninja          # clangd -> /usr/local/opt/llvm/bin/clangd
+brew install --cask gcc-arm-embedded   # for Pico / ARM projects; or the Arm GNU Toolchain .pkg
 ```
 
 Avoid the plain `arm-none-eabi-gcc` Homebrew formula: it ships without newlib.
 
 When started from Finder or the Dock, the app imports `PATH` and `PICO_*` variables from your login shell, so tools installed by Homebrew are found.
+
+### pico-sdk (optional)
+
+For pico-sdk projects, clone the SDK and point `PICO_SDK_PATH` at it (use `~/.zprofile` on macOS):
+
+```sh
+git clone --recurse-submodules https://github.com/raspberrypi/pico-sdk ~/pico/pico-sdk
+echo 'export PICO_SDK_PATH=~/pico/pico-sdk' >> ~/.profile
+```
+
+Broken tool shims on `PATH` (such as pip's `~/.local/bin/cmake`) are skipped: cthrough runs each candidate with `--version` and uses the first that works.
 
 ## Build and run
 
@@ -224,3 +240,7 @@ Building and flashing stay in your own terminal; cthrough only reads the build s
 2. **Git**: changed-line markers in the gutter, file status colours in the tree, current branch in the status bar.
 3. Maybe parameter placeholders when accepting a function (`gpio_put(gpio, value)` with Tab between them).
 4. Possibly a rope-based (`ropey`) editor widget if very large files or undo grouping become a limit.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
