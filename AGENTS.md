@@ -20,7 +20,6 @@ A lightweight desktop editor for **C11 microcontroller projects**, mainly the
 - **Primary:** Linux (`x86_64-unknown-linux-gnu`). All development and testing happens here.
 - **Secondary:** the code must compile for **Intel macOS** (`x86_64-apple-darwin`, 10.15+).
   - Build on a Mac (natively, or `--target x86_64-apple-darwin` on Apple Silicon). Linux → macOS cross-compiling isn't supported, because tree-sitter compiles C via the `cc` crate and needs Apple's SDK.
-  - CI (`.github/workflows/ci.yml`) builds it on a macOS runner.
   - Keep platform code small and behind `#[cfg(target_os = "macos")]`.
 
 ## Key decisions
@@ -92,7 +91,7 @@ testproject/        the user's own projects for real-world checks (git-ignored; 
 | Signature help: parameter hint popup with doxygen docs | ✅ verified on `testproject/pico2-blink` |
 | Go to definition (Ctrl+B / Ctrl+click), Back/Forward, read-only external files | ✅ verified on `testproject/pico2-blink` (`gpio_put` → pico-sdk `gpio.h`) |
 | Theme in `config.toml`, Open Recent, last project reopens | ✅ |
-| Intel macOS build | ⏳ cfg-gated, CI set up; not yet built on a real Mac |
+| Intel macOS build | ⏳ cfg-gated; not yet built on a real Mac |
 
 ## Roadmap
 

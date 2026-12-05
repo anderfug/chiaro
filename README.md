@@ -146,8 +146,6 @@ cargo build --release --target x86_64-apple-darwin
 cargo install cargo-bundle && cargo bundle --release --target x86_64-apple-darwin
 ```
 
-`.github/workflows/ci.yml` does the same on a GitHub macOS runner and uploads the x86_64 binary as an artifact.
-
 ## Configuration (optional)
 
 `~/.config/cthrough/config.toml` (Linux) or `~/Library/Application Support/no.cthrough.cthrough/config.toml` (macOS):
