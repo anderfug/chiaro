@@ -208,6 +208,8 @@ Dev hooks for scripted checks:
   - `App::new` applies `cfg.theme`. The Settings menu calls `Config::save_theme`, which replaces the top-level `theme = …` line of `config.toml` (or adds it at the top, before any `[table]`); everything else stays as written.
   - `App::ui` rebuilds `highlight::Theme` when `dark_mode` changes, and the layout cache key includes `theme.dark`.
   - egui_kittest forces its own theme after `App::new`, so tests can't check the theme applied at startup.
+  - **Palettes** (`Theme::color`): dark is VS Code Dark+, light is Xcode's Default (Light) with its "system" colours (we can't tell project symbols from SDK ones). Builtin types (`@type.builtin`) are keyword-coloured in light, and function declaration names (`@function.declaration`) get their own colour. No bold keywords: the bundled Hack font has no bold face.
+  - **Light-mode text:** `App::new` tweaks only the light style: `FontColorTransferFunction::Gamma(0.6)` (egui's light default `Off` draws thin, grayish glyphs) and near-black `noninteractive`/`inactive` widget text (egui's are gray 80/60).
 - **History:**
   - `open_project` records the root in `history.toml`.
   - With no project argument, `App::new` opens `history.last_project()`.

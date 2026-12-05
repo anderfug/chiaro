@@ -116,6 +116,16 @@ impl App {
         let ctx = cc.egui_ctx.clone();
         // Dark/light from config.toml (the Settings menu writes it; default: the OS).
         ctx.set_theme(egui::ThemePreference::from(cfg.theme));
+        // Crisper, blacker text in light mode. egui draws dark-on-light glyphs
+        // with raw coverage, which looks thin and gray, and its UI text is gray.
+        ctx.style_mut_of(egui::Theme::Light, |style| {
+            let v = &mut style.visuals;
+            // alpha = coverage^0.6: darker glyph edges, without looking bold.
+            v.text_options.color_transfer_function =
+                egui::epaint::FontColorTransferFunction::Gamma(0.6);
+            v.widgets.noninteractive.fg_stroke.color = egui::Color32::from_gray(20);
+            v.widgets.inactive.fg_stroke.color = egui::Color32::from_gray(20);
+        });
         // Without a project argument, reopen the last project (if it still exists).
         let root = root.or_else(|| history.last_project());
         let tc = Toolchain::discover(&cfg);

@@ -21,7 +21,7 @@ You need a Rust toolchain ([rustup](https://rustup.rs)) to build cthrough, and *
 | Tool | Needed for |
 |---|---|
 | `clangd` | code intelligence (required) |
-| `cmake` + `ninja` | CMake projects (to generate `compile_commands.json`) |
+| `cmake` | CMake projects (to generate `compile_commands.json`) |
 | `make` | Makefile projects |
 | `arm-none-eabi-gcc` + newlib | Pico / ARM projects, so clangd finds the target's headers |
 | [pico-sdk](https://github.com/raspberrypi/pico-sdk) | only pico-sdk projects, at the CMake configure step |
@@ -29,17 +29,19 @@ You need a Rust toolchain ([rustup](https://rustup.rs)) to build cthrough, and *
 ### Linux (Ubuntu/Debian)
 
 ```sh
-sudo apt install clangd cmake ninja-build make
+sudo apt install clangd cmake make
 sudo apt install gcc-arm-none-eabi libnewlib-arm-none-eabi   # for Pico / ARM projects
 ```
 
 ### macOS (Intel)
 
 ```sh
-xcode-select --install
-brew install llvm cmake ninja          # clangd -> /usr/local/opt/llvm/bin/clangd
+xcode-select --install                 # Command Line Tools: the macOS SDK, plus clangd
+brew install cmake
 brew install --cask gcc-arm-embedded   # for Pico / ARM projects; or the Arm GNU Toolchain .pkg
 ```
+
+The Command Line Tools (or Xcode) include clangd, which is enough; check with `xcrun clangd --version`. A newer clangd is optional. Don't use `brew install llvm` for it: on Intel Macs Homebrew may build LLVM from source, which takes hours. Download a ready-made one from [clangd releases](https://github.com/clangd/clangd/releases) and put its `bin/` on your `PATH` instead (if macOS blocks it, run `xattr -dr com.apple.quarantine` on the unzipped folder). cthrough uses the first working `clangd` on `PATH`, then Homebrew's, then Xcode's.
 
 Avoid the plain `arm-none-eabi-gcc` Homebrew formula: it ships without newlib.
 
@@ -67,7 +69,7 @@ Started without a folder, cthrough reopens the last project you had open, if it 
 
 Or use **File → Open Folder…** (⌘/Ctrl+O). **File → Open Recent** lists the last 8 projects, newest first. *Clear Recent* empties the list. Opening another project closes all tabs, so if files have unsaved changes it asks first: *Save all and open*, *Open without saving* or *Cancel*. Menu items show their shortcuts.
 
-**Settings → Theme**: *Follow system* (default), *Dark mode* or *Light mode*. The choice is saved as `theme = …` in `config.toml` (see [Configuration](#configuration-optional)).
+**Settings → Theme**: *Follow system* (default), *Dark mode* or *Light mode*. Dark mode uses VS Code-like colours, light mode Xcode-like ones. The choice is saved as `theme = …` in `config.toml` (see [Configuration](#configuration-optional)).
 
 | Shortcut | Action |
 |---|---|
@@ -171,7 +173,7 @@ clangd = "/usr/local/opt/llvm/bin/clangd"   # default: searched on PATH and comm
 cmake = "/usr/local/bin/cmake"
 query_driver = "/opt/arm/bin/arm-none-eabi-*" # default: derived from where arm-none-eabi-gcc is
 build_dir = "build"
-cmake_args = ["-G", "Ninja", "-DPICO_BOARD=pico_w"]
+cmake_args = ["-DPICO_BOARD=pico_w"]
 make = "/usr/local/bin/gmake"                # Makefile projects
 make_args = ["all", "CC=arm-none-eabi-gcc"]  # extra args for the `make -n` dry run
 font_size = 14.0

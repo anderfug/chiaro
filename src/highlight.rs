@@ -21,6 +21,10 @@ pub enum Kind {
     Property,
     String,
     Type,
+    /// `int`, `void`, `unsigned long`…: keyword-coloured in light (Xcode) mode.
+    BuiltinType,
+    /// The name in a function definition or prototype.
+    Declaration,
     Delimiter,
 }
 
@@ -37,6 +41,8 @@ const CAPTURES: &[(&str, Kind)] = &[
     ("property", Kind::Property),
     ("string", Kind::String),
     ("type", Kind::Type),
+    ("type.builtin", Kind::BuiltinType),
+    ("function.declaration", Kind::Declaration),
     ("delimiter", Kind::Delimiter),
     ("variable", Kind::Plain),
 ];
@@ -50,9 +56,10 @@ const EXTRA_QUERY: &str = r##"
   (preproc_directive)
 ] @preproc
 (system_lib_string) @string
-(primitive_type) @type
-(sized_type_specifier) @type
+(primitive_type) @type.builtin
+(sized_type_specifier) @type.builtin
 (call_expression function: (identifier) @function)
+(function_declarator declarator: (identifier) @function.declaration)
 (true) @constant
 (false) @constant
 (null) @constant
@@ -135,7 +142,7 @@ impl Theme {
             )
         } else {
             (
-                Color32::from_rgb(0x1f, 0x1f, 0x1f),
+                Color32::BLACK,
                 Color32::from_rgba_unmultiplied(0xe5, 0x14, 0x00, 0x24),
                 Color32::from_rgb(0xfd, 0xf6, 0xd3),
             )
@@ -150,6 +157,8 @@ impl Theme {
         }
     }
 
+    /// Dark: VS Code Dark+. Light: Xcode's Default (Light), with its colours
+    /// for SDK ("system") symbols, since we can't tell project symbols apart.
     pub fn color(&self, kind: Kind) -> Color32 {
         let rgb = |dark: u32, light: u32| {
             let c = if self.dark { dark } else { light };
@@ -157,16 +166,18 @@ impl Theme {
         };
         match kind {
             Kind::Plain | Kind::Delimiter | Kind::Operator => self.plain,
-            Kind::Comment => rgb(0x6a9955, 0x008000),
-            Kind::Constant => rgb(0x4fc1ff, 0x0070c1),
-            Kind::Function => rgb(0xdcdcaa, 0x795e26),
-            Kind::Keyword => rgb(0x569cd6, 0x0000ff),
-            Kind::Preproc => rgb(0xc586c0, 0xaf00db),
-            Kind::Label => rgb(0xc8c8c8, 0x3b3b3b),
-            Kind::Number => rgb(0xb5cea8, 0x098658),
-            Kind::Property => rgb(0x9cdcfe, 0x001080),
-            Kind::String => rgb(0xce9178, 0xa31515),
-            Kind::Type => rgb(0x4ec9b0, 0x267f99),
+            Kind::Label => rgb(0xc8c8c8, 0x000000),
+            Kind::Comment => rgb(0x6a9955, 0x5d6c79),
+            Kind::Constant => rgb(0x4fc1ff, 0x643820),
+            Kind::Function => rgb(0xdcdcaa, 0x6c36a9),
+            Kind::Declaration => rgb(0xdcdcaa, 0x0f68a0),
+            Kind::Keyword => rgb(0x569cd6, 0x9b2393),
+            Kind::BuiltinType => rgb(0x4ec9b0, 0x9b2393),
+            Kind::Preproc => rgb(0xc586c0, 0x643820),
+            Kind::Number => rgb(0xb5cea8, 0x1c00cf),
+            Kind::Property => rgb(0x9cdcfe, 0x6c36a9),
+            Kind::String => rgb(0xce9178, 0xc41a16),
+            Kind::Type => rgb(0x4ec9b0, 0x3900a0),
         }
     }
 }
@@ -243,14 +254,16 @@ mod tests {
 
     #[test]
     fn highlights_c_constructs() {
-        let text = "#include <stdio.h>\n#define LED 25\n/* hi */\nstatic int f(void) { return printf(\"x\", 'c', 42); }\n";
+        let text = "#include <stdio.h>\n#define LED 25\n/* hi */\nstatic int f(point_t p) { return printf(\"x\", 'c', 42); }\n";
         let spans = Highlighter::new().spans(text);
         assert_eq!(kind_at(&spans, text, "#include"), Kind::Preproc);
         assert_eq!(kind_at(&spans, text, "<stdio.h>"), Kind::String);
         assert_eq!(kind_at(&spans, text, "#define"), Kind::Preproc);
         assert_eq!(kind_at(&spans, text, "/* hi */"), Kind::Comment);
         assert_eq!(kind_at(&spans, text, "static"), Kind::Keyword);
-        assert_eq!(kind_at(&spans, text, "int"), Kind::Type);
+        assert_eq!(kind_at(&spans, text, "int"), Kind::BuiltinType);
+        assert_eq!(kind_at(&spans, text, "f("), Kind::Declaration);
+        assert_eq!(kind_at(&spans, text, "point_t"), Kind::Type);
         assert_eq!(kind_at(&spans, text, "printf"), Kind::Function);
         assert_eq!(kind_at(&spans, text, "\"x\""), Kind::String);
         assert_eq!(kind_at(&spans, text, "42"), Kind::Number);
