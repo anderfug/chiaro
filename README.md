@@ -58,6 +58,7 @@ If a project has no `compile_commands.json` yet, a banner offers to generate it,
 | ⌘/Ctrl+O | Open project folder |
 | ⌘/Ctrl+S, ⌘/Ctrl+W | Save, close tab |
 | ⌘/Ctrl+L | Reindent selection or file |
+| ⌘/Ctrl+/ | Comment / uncomment lines |
 | Ctrl+Space, Tab | Show completions, accept |
 | ⌘/Ctrl+B, ⌘/Ctrl+click | Go to definition |
 | Alt+← / Alt+→ (macOS: ⌘[ / ⌘]) | Back / Forward |

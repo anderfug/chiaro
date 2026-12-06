@@ -56,7 +56,8 @@ src/
   signature.rs     pure: parse signature help (UTF-16 label offsets → bytes, active param),
                    doxygen \brief summary + \param texts; Trigger
   symbols.rs       names declared in the project's .c/.h (tree-sitter); background scan
-  indent.rs        pure smart indent: newline, tab, shift_tab, close_brace, reindent → Edit;
+  indent.rs        pure smart indent: newline, tab, shift_tab, close_brace, reindent,
+                   toggle_comment → Edit;
                    small C lexer `scan()`
   highlight.rs     tree-sitter-c highlighting → byte spans → egui LayoutJob; Theme palette
   diagnostics.rs   Diagnostic, LineIndex (LSP UTF-16 ↔ byte), char/byte helpers
@@ -84,10 +85,11 @@ testproject/        the user's own projects for real-world checks (git-ignored; 
 | Area | Status |
 |---|---|
 | Window, file tree, tabs, open/edit/save, shortcuts, unsaved-changes prompts | ✅ |
+| Error dots in the file tree (open files only), Open Folder in New Window | ✅ |
 | tree-sitter highlighting, line-number gutter, dark/light theme | ✅ |
 | clangd: diagnostics (squiggles, gutter dots, selectable popup), include-error tint, held new diagnostics | ✅ verified with clangd 21 + pico-sdk + arm-none-eabi-gcc 14 |
 | CMake configure banner; Makefile → compile database (regenerated on Makefile save) | ✅ verified on a real Makefile project |
-| Smart indentation, `{`+Enter auto-close, reindent (⌘/Ctrl+L, ⌘/Ctrl+Shift+L) | ✅ |
+| Smart indentation, `{`+Enter auto-close, reindent (⌘/Ctrl+L, ⌘/Ctrl+Shift+L), toggle comment (⌘/Ctrl+/) | ✅ |
 | Completion: ghost text + list, Tab accepts, Ctrl+Space, `.`/`->`/`#include` paths; project symbols first | ✅ verified on `testproject/pico2-blink` |
 | Signature help: parameter hint popup with doxygen docs | ✅ verified on `testproject/pico2-blink` |
 | Go to definition (Ctrl+B / Ctrl+click), Back/Forward, read-only external files | ✅ verified on `testproject/pico2-blink` (`gpio_put` → pico-sdk `gpio.h`) |
@@ -152,7 +154,8 @@ Dev hooks for scripted checks:
   - Handlers remove their events *before* `TextEdit::show`, edit the text, and set the cursor with `TextEditState::load/store` + `set_char_range` (`cursor_of`/`set_cursor`).
   - Order: `handle_completion_keys`, then `handle_indent_keys`.
   - `REINDENT_ALT` (Shift) is consumed before `REINDENT`.
-  - Reindent sets `Document::pending_reindent`, which is applied on the next editor frame.
+  - Reindent and toggle comment set `Document::pending_reindent` / `pending_comment`, which are applied on the next editor frame. `⌘/Ctrl+/` also matches with Shift held (`/` is Shift+7 on Nordic layouts).
+- **File tree error dots:** painted circles in room reserved by an empty atom (`ErrorMarks` in `ui.rs`); a `•` glyph would clash with the tab's unsaved marker. clangd only reports diagnostics for open files.
 - **Escape:** egui's `Memory::begin_pass` unfocuses on Esc before any widget code runs. While the completion list or the parameter hint is open, the TextEdit's `EventFilter.escape` is set. Esc closes the list first, then the hint (`take_escape`).
 - **Clicking a popup** (completion list, diagnostic popup) must not unfocus the editor. While the pointer is over their layer, `surrender_focus_on = Never` is set. Both tricks come from egui's own `CompletionPopup`, which we don't use: it anchors to the whole widget and is synchronous.
 - **Line height:** every section gets `TextFormat::line_height` (`config.line_height` × `font_size`); egui centres glyphs in the taller row. Anything painted per row (gutter numbers, ghost text) must be centred on the row rect, not placed at its top.
@@ -216,6 +219,7 @@ Dev hooks for scripted checks:
   - `open_project` records the root in `history.toml`.
   - With no project argument, `App::new` opens `history.last_project()`.
   - Open Folder… and Open Recent go through `request_open_project`, which shows the unsaved-changes modal, because `open_project` clears all docs.
+  - Open Folder in New Window… just starts another `cthrough <dir>` process (`current_exe`); the processes share nothing but `history.toml` (last writer wins).
 
 ### Build system / toolchain
 - **Build system:** `App::build_system()` → `BuildSystem::{CMake, Make, None}`, and `run_configure()` dispatches on it. `compile_db_dir()` prefers `<root>/compile_commands.json` over `build/`.

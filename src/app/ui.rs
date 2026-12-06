@@ -15,6 +15,9 @@ impl App {
                 {
                     self.pick_folder();
                 }
+                if ui.button("Open Folder in New Window…").clicked() {
+                    self.open_folder_in_new_window();
+                }
                 ui.menu_button("Open Recent", |ui| self.recent_menu(ui));
                 if ui
                     .add(egui::Button::new("Save").shortcut_text(ui.ctx().format_shortcut(&SAVE)))
@@ -48,6 +51,16 @@ impl App {
                     .clicked()
                 {
                     self.request_reindent();
+                }
+                if ui
+                    .add_enabled(
+                        !self.docs.is_empty(),
+                        egui::Button::new("Toggle comment")
+                            .shortcut_text(ui.ctx().format_shortcut(&TOGGLE_COMMENT)),
+                    )
+                    .clicked()
+                {
+                    self.request_toggle_comment();
                 }
             });
             ui.menu_button("Navigate", |ui| {
@@ -228,6 +241,16 @@ impl App {
         let active_path = active_tab(&mut self.dock)
             .and_then(|id| self.docs.get(&id))
             .map(|d| d.path.clone());
+        // Open files with errors (clangd only reports on open files).
+        let errors = ErrorMarks {
+            files: self
+                .docs
+                .values()
+                .filter(|d| d.counts().0 > 0)
+                .map(|d| d.canonical.clone())
+                .collect(),
+            color: editor::severity_color(Severity::Error, self.theme.dark),
+        };
         let mut clicked: Option<PathBuf> = None;
         ui.strong(&project.tree.name);
         ui.separator();
@@ -235,7 +258,7 @@ impl App {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 for node in project.tree.children().iter_mut() {
-                    tree_node(ui, node, active_path.as_deref(), &mut clicked);
+                    tree_node(ui, node, active_path.as_deref(), &errors, &mut clicked);
                 }
             });
         if let Some(path) = clicked {
@@ -403,14 +426,52 @@ pub(super) fn folder_name(dir: &Path) -> String {
     )
 }
 
+/// Files with errors, and the colour of the dot painted after them (and
+/// after the folders containing them) in the file tree.
+struct ErrorMarks {
+    files: Vec<PathBuf>,
+    color: egui::Color32,
+}
+
+/// Room reserved after a tree label for the error dot.
+const DOT_ROOM: f32 = 10.0;
+
+impl ErrorMarks {
+    fn has(&self, path: &Path) -> bool {
+        self.files.iter().any(|f| f.starts_with(path))
+    }
+
+    /// `name`, plus room for the dot if `path` (a file or folder) has errors.
+    fn label<'a>(&self, path: &Path, name: String) -> egui::Atoms<'a> {
+        let mut atoms = egui::Atoms::new(name);
+        if self.has(path) {
+            atoms.push_right(egui::AtomExt::atom_size(
+                egui::Atom::default(),
+                egui::vec2(DOT_ROOM, 0.0),
+            ));
+        }
+        atoms
+    }
+
+    /// Paint the dot into the room `label` left at the right of `rect`.
+    fn paint(&self, ui: &egui::Ui, path: &Path, rect: egui::Rect) {
+        if self.has(path) {
+            let x = rect.right() - ui.spacing().button_padding.x - DOT_ROOM / 2.0;
+            ui.painter()
+                .circle_filled(egui::pos2(x, rect.center().y), 3.5, self.color);
+        }
+    }
+}
+
 fn tree_node(
     ui: &mut egui::Ui,
     node: &mut TreeNode,
     active: Option<&Path>,
+    errors: &ErrorMarks,
     clicked: &mut Option<PathBuf>,
 ) {
     if node.is_dir {
-        egui::CollapsingHeader::new(&node.name)
+        let header = egui::CollapsingHeader::new(errors.label(&node.path, node.name.clone()))
             .id_salt(&node.path)
             .show(ui, |ui| {
                 let children = node.children();
@@ -418,9 +479,10 @@ fn tree_node(
                     ui.weak("(empty)");
                 }
                 for child in children.iter_mut() {
-                    tree_node(ui, child, active, clicked);
+                    tree_node(ui, child, active, errors, clicked);
                 }
             });
+        errors.paint(ui, &node.path, header.header_response.rect);
     } else {
         let is_active = active == Some(node.path.as_path());
         let icon = match node.path.extension().and_then(|e| e.to_str()) {
@@ -428,10 +490,10 @@ fn tree_node(
             Some("c" | "h" | "cpp" | "hpp" | "cc") => "📝",
             _ => "📄",
         };
-        if ui
-            .selectable_label(is_active, format!("{icon} {}", node.name))
-            .clicked()
-        {
+        let label = errors.label(&node.path, format!("{icon} {}", node.name));
+        let response = ui.selectable_label(is_active, label);
+        errors.paint(ui, &node.path, response.rect);
+        if response.clicked() {
             *clicked = Some(node.path.clone());
         }
     }

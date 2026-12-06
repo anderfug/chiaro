@@ -107,8 +107,9 @@ pub fn show(ui: &mut Ui, doc: &mut Document, hl: &mut Highlighter, theme: &Theme
                 doc.signature_wanted = None;
             }
             let reindent = std::mem::take(&mut doc.pending_reindent);
+            let comment = std::mem::take(&mut doc.pending_comment);
             let indented = editable
-                && handle_indent_keys(ui, edit_id, &mut text, reindent, theme.tab_width);
+                && handle_indent_keys(ui, edit_id, &mut text, reindent, comment, theme.tab_width);
 
             // Clicking the completion list or the diagnostic popup must not
             // take focus from the editor.
@@ -445,7 +446,7 @@ enum IndentAction {
     CloseBrace,
 }
 
-/// Apply smart-indent keys (and a pending reindent) to `text` before the
+/// Apply smart-indent keys (and a pending reindent or comment toggle) to `text` before the
 /// `TextEdit` runs. Handled events are removed from the input so `TextEdit`
 /// does not also act on them. Returns true if the text changed.
 fn handle_indent_keys(
@@ -453,10 +454,11 @@ fn handle_indent_keys(
     edit_id: Id,
     text: &mut String,
     reindent: bool,
+    comment: bool,
     tab_width: usize,
 ) -> bool {
     let focused = ui.memory(|m| m.has_focus(edit_id));
-    if !focused && !reindent {
+    if !focused && !reindent && !comment {
         return false;
     }
     let mut actions = Vec::new();
@@ -495,7 +497,7 @@ fn handle_indent_keys(
             });
         });
     }
-    if actions.is_empty() && !reindent {
+    if actions.is_empty() && !reindent && !comment {
         return false;
     }
 
@@ -524,6 +526,11 @@ fn handle_indent_keys(
     if reindent {
         let edit = indent::reindent(text, sel, tab_width);
         apply(edit, text, &mut sel);
+    }
+    if comment {
+        apply(indent::toggle_comment(text, sel), text, &mut sel);
+    }
+    if reindent || comment {
         ui.memory_mut(|m| m.request_focus(edit_id));
     }
     set_cursor(ui, edit_id, sel);

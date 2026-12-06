@@ -40,6 +40,8 @@ pub struct Document {
     pub cursor_char: usize,
     /// Reindent requested (shortcut/menu); applied by the editor next frame.
     pub pending_reindent: bool,
+    /// Toggle comment requested (Ctrl+/ or menu); applied like `pending_reindent`.
+    pub pending_comment: bool,
     /// Open completion list (or one waiting for clangd's first reply).
     pub completion: Option<crate::completion::Session>,
     /// Completion request wanted by the editor; sent by `App`.
@@ -105,6 +107,7 @@ impl Document {
             cursor: None,
             cursor_char: 0,
             pending_reindent: false,
+            pending_comment: false,
             completion: None,
             completion_wanted: None,
             signature: None,

@@ -281,6 +281,20 @@ fn smart_indent_and_reindent() {
         harness.run_steps(2);
         assert_eq!(text(&harness), want, "reindent with {shortcut:?}");
     }
+    // Ctrl+/ comments the line and uncomments it again; extra Shift is
+    // allowed (`/` is Shift+7 on Nordic layouts).
+    {
+        let doc = harness.state_mut().docs.values_mut().next().unwrap();
+        doc.text = "  x();".to_string();
+        doc.mark_edited();
+    }
+    harness.run_steps(1);
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::Slash);
+    harness.run_steps(2);
+    assert_eq!(text(&harness), "  // x();");
+    harness.key_press_modifiers(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::Slash);
+    harness.run_steps(2);
+    assert_eq!(text(&harness), "  x();");
 }
 
 // ------------------------------------------- menus, config, history

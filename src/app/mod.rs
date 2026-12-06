@@ -23,7 +23,7 @@ use std::sync::mpsc::{Receiver, channel};
 
 use crate::completion;
 use crate::config::Config;
-use crate::diagnostics::{LineIndex, LspPos, byte_index, char_index};
+use crate::diagnostics::{LineIndex, LspPos, Severity, byte_index, char_index};
 use crate::document::{DocId, Document, Jump};
 use crate::editor;
 use crate::highlight::{self, Highlighter, Theme};
@@ -46,6 +46,7 @@ const OPEN: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::O)
 const REINDENT_ALT: KeyboardShortcut =
     KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::L);
 const REINDENT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::L);
+const TOGGLE_COMMENT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Slash);
 const GOTO_DEFINITION: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::B);
 /// Back/Forward, IntelliJ style: Ctrl+Alt+arrows (⌥⌘ on macOS) and ⌘[ / ⌘].
 /// GNOME takes Ctrl+Alt+arrows for workspaces, so Linux also gets Alt+arrows
@@ -284,12 +285,27 @@ impl App {
     }
 
     fn pick_folder(&mut self) {
+        if let Some(dir) = self.folder_dialog() {
+            self.request_open_project(dir);
+        }
+    }
+
+    fn folder_dialog(&self) -> Option<PathBuf> {
         let mut dialog = rfd::FileDialog::new().set_title("Open project folder");
         if let Some(root) = self.root() {
             dialog = dialog.set_directory(root.parent().unwrap_or(root));
         }
-        if let Some(dir) = dialog.pick_folder() {
-            self.request_open_project(dir);
+        dialog.pick_folder()
+    }
+
+    /// Another window is simply another cthrough process.
+    fn open_folder_in_new_window(&mut self) {
+        let Some(dir) = self.folder_dialog() else {
+            return;
+        };
+        let spawned = std::env::current_exe().and_then(|exe| Command::new(exe).arg(&dir).spawn());
+        if let Err(e) = spawned {
+            self.status = format!("cannot start a new window: {e}");
         }
     }
 
@@ -485,6 +501,9 @@ impl App {
         if ctx.input_mut(|i| i.consume_shortcut(&REINDENT_ALT) || i.consume_shortcut(&REINDENT)) {
             self.request_reindent();
         }
+        if ctx.input_mut(|i| i.consume_shortcut(&TOGGLE_COMMENT)) {
+            self.request_toggle_comment();
+        }
         if ctx.input_mut(|i| i.consume_shortcut(&GOTO_DEFINITION)) {
             self.request_goto_definition();
         }
@@ -515,6 +534,14 @@ impl App {
             && let Some(doc) = self.docs.get_mut(&id)
         {
             doc.pending_reindent = true;
+        }
+    }
+
+    fn request_toggle_comment(&mut self) {
+        if let Some(id) = self.active_doc()
+            && let Some(doc) = self.docs.get_mut(&id)
+        {
+            doc.pending_comment = true;
         }
     }
 }

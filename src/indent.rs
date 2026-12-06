@@ -165,6 +165,89 @@ pub fn shift_tab(text: &str, sel: (usize, usize), tab_width: usize) -> Edit {
     }
 }
 
+/// Ctrl+/: comment out the lines touched by the selection with `// ` at
+/// their smallest indentation, or, if every non-blank one already starts
+/// with `//`, remove it (and one space after it). Blank lines are left alone.
+pub fn toggle_comment(text: &str, sel: (usize, usize)) -> Edit {
+    let (s, e) = sel_bytes(text, sel);
+    let first = line_start(text, s);
+    // A selection ending at the start of a line doesn't include that line.
+    let end = if e > s && line_start(text, e) == e {
+        e - 1
+    } else {
+        e
+    };
+    let mut lines = Vec::new();
+    let mut ls = first;
+    loop {
+        let le = line_end(text, ls);
+        lines.push(ls..le);
+        if le >= end.max(ls) || le == text.len() {
+            break;
+        }
+        ls = le + 1;
+    }
+    let body = |r: &std::ops::Range<usize>| text[r.clone()].trim_end_matches('\r');
+    let code: Vec<_> = lines
+        .iter()
+        .filter(|r| !body(r).trim().is_empty())
+        .collect();
+    let uncomment = !code.is_empty()
+        && code
+            .iter()
+            .all(|r| body(r).trim_start_matches([' ', '\t']).starts_with("//"));
+    let indent = code
+        .iter()
+        .map(|r| leading_ws(body(r)).len())
+        .min()
+        .unwrap_or(0);
+
+    // (byte position in `text`, bytes removed there, bytes inserted there)
+    let mut edits: Vec<(usize, usize, usize)> = Vec::new();
+    for r in code {
+        let ws = leading_ws(body(r)).len();
+        if uncomment {
+            let after = &text[r.start + ws + 2..];
+            let n = if after.starts_with(' ') { 3 } else { 2 };
+            edits.push((r.start + ws, n, 0));
+        } else {
+            edits.push((r.start + indent, 0, 3));
+        }
+    }
+    let mut out = String::with_capacity(text.len() + edits.len() * 3);
+    let mut prev = 0;
+    for &(at, removed, inserted) in &edits {
+        out.push_str(&text[prev..at]);
+        if inserted > 0 {
+            out.push_str("// ");
+        }
+        prev = at + removed;
+    }
+    out.push_str(&text[prev..]);
+    // `stay`: a position right at an insertion stays before it (so a
+    // selection starting at a line start covers the new `// `).
+    let map = |b: usize, stay: bool| -> usize {
+        let mut shift = 0isize;
+        for &(at, removed, inserted) in &edits {
+            if b < at || (b == at && (inserted == 0 || stay)) {
+                break;
+            }
+            if b < at + removed {
+                return (at as isize + shift) as usize;
+            }
+            shift += inserted as isize - removed as isize;
+        }
+        (b as isize + shift) as usize
+    };
+    Edit {
+        cursor: (
+            char_index(&out, map(s, s < e)),
+            char_index(&out, map(e, false)),
+        ),
+        text: out,
+    }
+}
+
 /// Open minus close code braces (strings, comments, preprocessor ignored).
 fn brace_balance(scan: &Scan) -> isize {
     scan.braces
@@ -622,6 +705,45 @@ mod tests {
         assert_eq!(render(&shift_tab(&t, s, 4)), "fo|o");
         let (t, s) = parse("a\n  |b");
         assert_eq!(render(&shift_tab(&t, s, 4)), "a\n|b");
+    }
+
+    fn comment(m: &str) -> String {
+        let (t, s) = parse(m);
+        let e = toggle_comment(&t, s);
+        if s.0 == s.1 {
+            render(&e)
+        } else {
+            let (a, b) = (
+                byte_index(&e.text, e.cursor.0),
+                byte_index(&e.text, e.cursor.1),
+            );
+            format!("{}[{}]{}", &e.text[..a], &e.text[a..b], &e.text[b..])
+        }
+    }
+
+    #[test]
+    fn toggle_comment_lines() {
+        assert_eq!(comment("    fo|o();"), "    // fo|o();");
+        assert_eq!(comment("    // fo|o();"), "    fo|o();");
+        assert_eq!(comment("    //fo|o();"), "    fo|o();");
+        assert_eq!(comment("|"), "|");
+        // Several lines: `//` at the smallest indent; blank lines untouched.
+        assert_eq!(
+            comment("[  a();\n\n    b();\n]c();"),
+            "[  // a();\n\n  //   b();\n]c();"
+        );
+        // Mixed: comments everything; all commented: uncomments.
+        assert_eq!(comment("[// a();\nb();]"), "[// // a();\n// b();]");
+        assert_eq!(comment("[// a();\n  // b();]"), "[a();\n  b();]");
+        // Cursor inside the removed `// ` moves to where it was.
+        assert_eq!(comment("/|/ x"), "|x");
+        // CRLF lines keep their `\r`.
+        assert_eq!(comment("a|\r\nb"), "// a|\r\nb");
+        let (t, _) = parse("x|");
+        assert_eq!(
+            toggle_comment(&toggle_comment(&t, (0, 0)).text, (0, 0)).text,
+            t
+        );
     }
 
     #[test]
