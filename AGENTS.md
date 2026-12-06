@@ -64,6 +64,7 @@ src/
                    toggle_comment → Edit;
                    small C lexer `scan()`
   highlight.rs     tree-sitter-c highlighting → byte spans → egui LayoutJob; Theme palette
+  undo.rs          pure undo/redo history: text-only steps, typing grouped (1 s, same place)
   diagnostics.rs   Diagnostic, LineIndex (LSP UTF-16 ↔ byte), char/byte helpers
   document.rs      open file: text, dirty (hash), LSP version, layout cache, editor state
   project.rs       lazy file tree (ignore crate), notify watcher, HIDDEN_DIRS
@@ -169,6 +170,7 @@ Dev hooks for scripted checks:
   - It's its own `Area`, with state `DiagHover` in egui temp data. It opens after `tooltip_delay` resting on a squiggle or gutter hit box, at a fixed spot below it, showing a snapshot of the messages.
   - It stays open within `DIAG_POPUP_SLACK` of the popup or its target, or during a selection drag that started inside. It closes on typing.
   - TextEdit ignores Copy when its selection is empty, so ⌘/Ctrl+C copies the label selection.
+- **Undo/redo is ours** (`undo.rs`, `Document::undo`): egui's undoer stores the cursor with the text, so a selection after an undo dropped the redo history and a resting selection became an undo step. The editor removes ⌘/Ctrl+Z, ⌘/Ctrl+Shift+Z and ⌘/Ctrl+Y before `TextEdit` sees them, and records `(text, selection)` at the end of every frame: cursor moves never make steps; single typed/deleted characters at the same place less than 1 s apart join one step; anything else (paste, Enter, reindent, replace) is its own step.
 - **Autosave:** `App::autosave` saves dirty docs `AUTOSAVE` (1 s) after their last edit (quietly; a failure retries a second later). Closing a tab (Ctrl+W or its ✖, via `Viewer::close_requests`), switching project and quitting save first; the "Unsaved changes" modals only appear when a save fails.
 - **Find bar** (`editor/find.rs`): drawn above the editor in the tab. egui's unfocused `TextEdit` collapses its selection to the cursor (IME handling), so while the bar has focus the *current match* is the one ending at the cursor; bar moves are jumps with `anchor` and `focus: false` (they scroll just enough, not centre). Esc closes the bar and selects the current match. Match highlights are translucent rects painted over the galley (visible lines only), not layout sections, so the layout cache is untouched.
 - **Project search** (`app/search_ui.rs`, `search.rs`): no index; each query change starts a fresh walk (`project::walker`, files > 1 MB, binary or non-UTF-8 skipped) on a thread, open docs searched in their buffers, capped at `MAX_HITS`. Replace All first counts everything (uncapped, synchronously), asks, then edits open buffers (autosave writes them) and rewrites closed files directly. egui keeps last frame's modal layer for one more frame and drops focus behind it, so a focusing jump made from the modal is re-applied the next frame.

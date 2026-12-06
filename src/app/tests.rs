@@ -1039,3 +1039,59 @@ fn project_search_opens_hits_and_replaces_everywhere() {
     assert!(texts.contains(&"int pin;\n".to_owned()), "{texts:?}");
     assert!(texts.contains(&"// pin\n".to_owned()), "{texts:?}");
 }
+
+// ------------------------------------------- undo / redo
+
+/// Select chars `a..b` in the active editor.
+fn select(harness: &mut Harness<'_, App>, a: usize, b: usize) {
+    let id = harness.state_mut().active_doc().unwrap();
+    harness.state_mut().docs.get_mut(&id).unwrap().jump = Some(Jump {
+        cursor: b,
+        anchor: Some(a),
+        scroll: None,
+        focus: true,
+    });
+    harness.run_steps(2);
+}
+
+#[test]
+fn selecting_after_undo_keeps_redo() {
+    let dir = project("undo", &[("src/undo.c", "aaa\nbbb\nccc\n")]);
+    let mut harness = app_on(&dir, &["src/undo.c"]);
+    focus_editor(&mut harness);
+    let settle = |h: &mut Harness<'_, App>| h.run_steps(8); // > 1 s of frames
+
+    // Cut "bbb\n", then paste something at the end.
+    select(&mut harness, 4, 8);
+    settle(&mut harness);
+    harness.key_press(Key::Delete);
+    settle(&mut harness);
+    assert_eq!(text(&harness), "aaa\nccc\n");
+    select(&mut harness, 8, 8);
+    harness.event(egui::Event::Paste("bb".into()));
+    settle(&mut harness);
+    let pasted = text(&harness);
+    assert_eq!(pasted, "aaa\nccc\nbb");
+
+    // Undo twice, select something (to copy it): no undo step, and redo
+    // still brings both edits back.
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    settle(&mut harness);
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    settle(&mut harness);
+    assert_eq!(text(&harness), "aaa\nbbb\nccc\n");
+    select(&mut harness, 4, 7);
+    settle(&mut harness);
+    for _ in 0..2 {
+        harness.key_press_modifiers(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::Z);
+        settle(&mut harness);
+    }
+    assert_eq!(text(&harness), pasted, "redo after a selection");
+
+    // A selection alone is never an undo step: one undo removes the paste.
+    select(&mut harness, 0, 3);
+    settle(&mut harness);
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    settle(&mut harness);
+    assert_eq!(text(&harness), "aaa\nccc\n", "undo skips the selection");
+}

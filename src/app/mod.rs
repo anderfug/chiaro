@@ -702,6 +702,8 @@ impl eframe::App for App {
                     .show_close_buttons(true)
                     .show_add_buttons(false)
                     .show_leaf_collapse_buttons(false)
+                    // Only the tabs' own ✖ (the leaf's one closes all its tabs).
+                    .show_leaf_close_all_buttons(false)
                     .show_inside(ui, &mut viewer);
                 let closed = std::mem::take(&mut viewer.closed);
                 let close_requests = std::mem::take(&mut viewer.close_requests);

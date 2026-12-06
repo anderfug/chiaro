@@ -44,6 +44,8 @@ pub struct Document {
     pub pending_comment: bool,
     /// Open the find bar next frame (`true`: with the replace row).
     pub pending_find: Option<bool>,
+    /// Undo/redo steps (not egui's: see `undo.rs`).
+    pub undo: crate::undo::UndoHistory,
     /// The find bar, while open.
     pub find: Option<crate::editor::find::FindBar>,
     /// Open completion list (or one waiting for clangd's first reply).
@@ -119,6 +121,7 @@ impl Document {
             pending_comment: false,
             pending_find: None,
             find: None,
+            undo: Default::default(),
             completion: None,
             completion_wanted: None,
             signature: None,

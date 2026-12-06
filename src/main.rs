@@ -19,6 +19,7 @@ mod symbols;
 #[cfg(test)]
 mod testutil;
 mod toolchain;
+mod undo;
 
 use std::path::PathBuf;
 

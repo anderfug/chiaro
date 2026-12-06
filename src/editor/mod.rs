@@ -15,8 +15,8 @@ use egui::text::CCursor;
 use egui::text_selection::CCursorRange;
 use egui::widgets::text_edit::TextEditState;
 use egui::{
-    Align2, Color32, Event, Galley, Id, Key, Margin, Pos2, Rect, Shape, Stroke, TextBuffer, Ui,
-    Vec2,
+    Align2, Color32, Event, Galley, Id, Key, Margin, Modifiers, Pos2, Rect, Shape, Stroke,
+    TextBuffer, Ui, Vec2,
 };
 
 use crate::completion::{self, Session, Trigger};
@@ -25,6 +25,7 @@ use crate::document::Document;
 use crate::highlight::{self, Highlighter, Theme};
 use crate::indent;
 use crate::signature::{self, Signature};
+use crate::undo::Snapshot;
 
 use popups::*;
 
@@ -103,6 +104,29 @@ pub fn show(
             // Files outside the project are read-only: no edit keys, and
             // TextEdit gets a `&str` (cursor and selection still work).
             let editable = !doc.read_only;
+            // Undo/redo: ours, not TextEdit's (see `undo.rs`).
+            let mut undone = false;
+            if focused
+                && editable
+                && let Some(redo) = take_undo_key(ui)
+            {
+                let current = Snapshot {
+                    text: text.clone(),
+                    cursor: find::selection(ui.ctx(), edit_id),
+                };
+                let to = if redo {
+                    doc.undo.redo(current)
+                } else {
+                    doc.undo.undo(current)
+                };
+                if let Some(to) = to {
+                    text = to.text;
+                    set_cursor(ui, edit_id, to.cursor);
+                    doc.completion = None;
+                    doc.completion_wanted = None;
+                    undone = true;
+                }
+            }
             let accepted = if focused && editable {
                 handle_completion_keys(
                     ui,
@@ -191,7 +215,7 @@ pub fn show(
             ui.ctx()
                 .options_mut(|o| o.input_options.surrender_focus_on = surrender);
             doc.text = text;
-            changed |= completed || indented || output.response.changed();
+            changed |= undone || completed || indented || output.response.changed();
             // Names the text area for screen readers (egui_kittest requires it).
             let _ = output
                 .response
@@ -466,7 +490,41 @@ pub fn show(
             ui.data_mut(|d| d.insert_temp(diag_popup_id, state));
         });
     doc.scroll = scrolled.state.clamped_offset();
+    if !doc.read_only {
+        let now = ui.input(|i| i.time);
+        doc.undo
+            .record(&doc.text, find::selection(ui.ctx(), edit_id), now);
+    }
     changed
+}
+
+/// Remove undo/redo key presses (⌘/Ctrl+Z, ⌘/Ctrl+Shift+Z, ⌘/Ctrl+Y) from
+/// the input, so `TextEdit`'s own undoer never runs. `Some(true)`: redo.
+fn take_undo_key(ui: &mut Ui) -> Option<bool> {
+    let mut found = None;
+    ui.input_mut(|i| {
+        i.events.retain(|e| {
+            let Event::Key {
+                key,
+                pressed,
+                modifiers,
+                ..
+            } = e
+            else {
+                return true;
+            };
+            let redo = match key {
+                Key::Z if modifiers.matches_logically(Modifiers::COMMAND) => modifiers.shift,
+                Key::Y if modifiers.matches_logically(Modifiers::COMMAND) => true,
+                _ => return true,
+            };
+            if *pressed {
+                found = Some(redo);
+            }
+            false
+        });
+    });
+    found
 }
 
 enum IndentAction {
