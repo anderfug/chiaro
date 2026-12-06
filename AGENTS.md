@@ -146,6 +146,13 @@ Items:
   - Merge conflicts and push/pull errors (authentication, rejected pushes) are where the time goes.
 
 ### Performance
+- **Large files** (to decide; small to large): opening a 114 MB log hangs the app. Nothing limits file size, and every frame costs about 25–40 ms per MB (measured in release: 1 MB → 24 ms idle frame, 4 MB → 108 ms, 16 MB → 477 ms; 16 MB takes 3.8 s to open).
+  - Cause: egui's `TextEdit` lays out the whole file as one galley, with no virtualization. Our per-frame work is also O(size): the layout-cache hash and job clone, line counting for the gutter and cursor, and the undo history comparing the text.
+  - Options:
+    - a size guard (small): over a limit (e.g. 2 MB, set in `config.toml`), don't open the file and say why in the status bar
+    - a read-only big-file viewer (medium): index line starts once, draw only the visible rows (`ScrollArea::show_rows`), keep Ctrl+F
+    - our own virtualized editor widget on a rope (large)
+  - Find in Project and the symbol scan already skip files > 1 MB.
 - **Incremental tree-sitter parsing or a rope-based buffer** (`ropey`) (large, only if needed): today every edit re-highlights and copies the whole file, which is fine for Pico-sized files.
 
 ### Maybe later
