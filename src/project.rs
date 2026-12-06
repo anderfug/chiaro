@@ -1,6 +1,6 @@
 //! Project file tree: lazily listed directories, kept fresh by a file watcher.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
 
 use notify::{RecursiveMode, Watcher};
@@ -155,9 +155,107 @@ impl Project {
     }
 }
 
+// ------------------------------------------------------ file operations
+
+/// Where `input` (a name or relative path like `sub/x.c`) points from
+/// `base`, which must lie in `root`. Refuses empty input, absolute paths,
+/// paths leaving `root`, and targets that already exist.
+pub fn target(root: &Path, base: &Path, input: &str) -> Result<PathBuf, String> {
+    let input = input.trim();
+    if input.is_empty() {
+        return Err("enter a name".into());
+    }
+    let rel = Path::new(input);
+    if rel.is_absolute() {
+        return Err("use a path inside the project".into());
+    }
+    let mut path = base.to_path_buf();
+    for part in rel.components() {
+        match part {
+            Component::Normal(p) => path.push(p),
+            Component::ParentDir => {
+                path.pop();
+            }
+            Component::CurDir => {}
+            _ => return Err("use a path inside the project".into()),
+        }
+    }
+    if !path.starts_with(root) || path == root {
+        return Err("use a path inside the project".into());
+    }
+    if path.exists() {
+        return Err(format!("{} already exists", input));
+    }
+    Ok(path)
+}
+
+/// `path` after moving `from` to `to`, if `path` is `from` or inside it.
+pub fn moved(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
+    let rest = path.strip_prefix(from).ok()?;
+    Some(if rest.as_os_str().is_empty() {
+        to.to_path_buf()
+    } else {
+        to.join(rest)
+    })
+}
+
+/// Create an empty file (and missing parent folders); never overwrites.
+pub fn create_file(path: &Path) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map(drop)
+}
+
+/// Rename or move `from` to `to`, creating `to`'s missing parent folders.
+pub fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
+    if let Some(parent) = to.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::rename(from, to)
+}
+
+/// Delete a file, or a folder with everything in it. Permanently.
+pub fn delete(path: &Path) -> std::io::Result<()> {
+    if path.is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn targets_stay_new_and_inside_the_root() {
+        let dir = crate::testutil::TempDir::fixture("target", "host-c11");
+        let src = dir.join("src");
+        assert_eq!(target(&dir, &src, "led.c"), Ok(src.join("led.c")));
+        assert_eq!(target(&dir, &src, " sub/x.c "), Ok(src.join("sub/x.c")));
+        assert_eq!(target(&dir, &src, "../lib/x.c"), Ok(dir.join("lib/x.c")));
+        assert!(target(&dir, &src, "").is_err());
+        assert!(target(&dir, &src, "main.c").is_err(), "exists");
+        assert!(target(&dir, &src, "../../x.c").is_err(), "leaves the root");
+        assert!(target(&dir, &src, "..").is_err(), "the root itself");
+        assert!(target(&dir, &src, "/tmp/x.c").is_err());
+    }
+
+    #[test]
+    fn moved_maps_the_path_and_its_contents_only() {
+        let (from, to) = (Path::new("/p/src"), Path::new("/p/lib/src"));
+        assert_eq!(moved(from, from, to), Some(to.to_path_buf()));
+        assert_eq!(
+            moved(Path::new("/p/src/a/b.c"), from, to),
+            Some(PathBuf::from("/p/lib/src/a/b.c"))
+        );
+        assert_eq!(moved(Path::new("/p/src2/b.c"), from, to), None);
+    }
 
     #[test]
     fn lists_fixture_dirs_first_and_hides_build() {

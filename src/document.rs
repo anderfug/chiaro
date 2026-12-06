@@ -135,6 +135,13 @@ impl Document {
         })
     }
 
+    /// The file was renamed or moved to `path`.
+    pub fn set_path(&mut self, path: PathBuf) {
+        self.canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        self.uri = path_to_uri(&self.canonical);
+        self.path = path;
+    }
+
     pub fn file_name(&self) -> String {
         self.path
             .file_name()

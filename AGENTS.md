@@ -45,6 +45,8 @@ src/
                    completion/signature requests and replies
   app/configure.rs BuildSystem; CMake / Makefile configure job (one background thread)
   app/search_ui.rs Find in Project modal (Ctrl+Shift+F/R): background search, hits, replace
+  app/files_ui.rs  file-tree actions: New File/Folder, Rename (= move), Delete dialogs; tabs
+                   and clangd follow moves
   app/ui.rs        menus, banner, status bar, file tree, log panel, unsaved-changes dialogs,
                    egui_dock TabViewer
   app/tests.rs     egui_kittest UI tests
@@ -92,6 +94,7 @@ testproject/        the user's own projects for real-world checks (git-ignored; 
 | Window, file tree, tabs, open/edit/save, autosave (1 s), shortcuts, prompts when a save fails | ✅ |
 | Find/replace in file (⌘/Ctrl+F, ⌘/Ctrl+R) and in project (⌘/Ctrl+Shift+F/R), case-sensitive substring | ✅ |
 | Error dots in the file tree (open files only), Open Folder in New Window | ✅ |
+| File tree: New File/Folder, Rename/move (also drag and drop), Delete (permanent, asks) | ✅ |
 | tree-sitter highlighting, line-number gutter, dark/light theme | ✅ |
 | clangd: diagnostics (squiggles, gutter dots, selectable popup), include-error tint, held new diagnostics | ✅ verified with clangd 21 + pico-sdk + arm-none-eabi-gcc 14 |
 | CMake configure banner; Makefile → compile database (regenerated on Makefile save) | ✅ verified on a real Makefile project |
@@ -104,7 +107,7 @@ testproject/        the user's own projects for real-world checks (git-ignored; 
 
 ## Roadmap
 
-Grouped by theme; sizes: small = an afternoon, medium = a day or two, large = several days and needs design. Done and no longer listed: find/replace in file and project, autosave, own undo/redo, toggle comment, tree error dots, new window.
+Grouped by theme; sizes: small = an afternoon, medium = a day or two, large = several days and needs design. Done and no longer listed: find/replace in file and project, autosave, own undo/redo, toggle comment, tree error dots, new window, file create/rename/move/delete.
 
 ### Editor
 - **TODO highlight** (small): `TODO` inside comments gets a blue tint (colour or background, both themes); a `TODO` in code or strings is left alone.
@@ -124,12 +127,6 @@ Grouped by theme; sizes: small = an afternoon, medium = a day or two, large = se
   - Apply the `WorkspaceEdit` to open buffers (undoable) and to closed files on disk, like Find in Project's Replace All.
   - Ideally a preview of the affected files first.
 - **Other refactors** (large): whatever clangd offers at the cursor (extract function/variable, inline, swap if branches, …) from a small menu (e.g. Alt+Enter), on top of quick fixes.
-
-### Files
-- **Create / delete / rename / move files** (medium): file-tree context menu with New File, New Folder, Rename, Delete (asks first).
-  - Open tabs follow renames and moves; deleting closes the tab.
-  - Keep clangd (didClose/didOpen) and the symbol scan in step.
-  - Drag to move is optional.
 
 ### Git
 Shared plumbing for all git items:
@@ -210,6 +207,7 @@ Dev hooks for scripted checks:
 - **Read-only docs** (outside the project root, set in `open_file`): TextEdit gets a `&mut &str`, so cursor, selection and copy work but nothing edits. Our key handlers and completion are skipped. egui paints no cursor for an immutable buffer, so the editor draws it (Ctrl+B needs to see where it is). `Document::save` refuses them. They get `Theme::read_only_bg` (yellow tint) as the editor fill and, via `TabViewer::tab_style_override`, on their tab.
 - **Jumps:** `Document::jump` is applied by the editor on its next frame: cursor (and `anchor` selection) set before `TextEdit::show`, focus requested if `focus`. A focusing jump centres it instantly (`scroll_to_rect_animation` with `ScrollAnimation::none()`; plain `scroll_to_rect` animates); Back/Forward restore the exact `ScrollArea::scroll_offset`. kittest steps 0.25 s by default, which hides animations: the scroll test uses `with_step_dt(1/60)`. The editor records `Document::scroll` every frame for `NavPos`.
 - **Navigation keys** are consumed in `App::shortcuts` before the editor runs. `matches_logically` allows extra Alt, so Ctrl+Alt+arrow comes before Alt+arrow in `BACK`/`FORWARD`. GNOME takes Ctrl+Alt+arrows for workspaces (hence Alt+arrows), and macOS skips ⌥+arrows (word moves).
+- **File operations** (`app/files_ui.rs`, helpers in `project.rs`): the tree's context menus and drag and drop produce a `TreeAction`; dialogs are one `FileDialog` modal. Rename takes a root-relative path, so it also moves. `move_path` saves dirty docs under the path first, renames, then each doc gets `set_path` plus didClose/didOpen under its new uri. Delete is permanent (`remove_dir_all`) and closes tabs unsaved. After each change the tree is refreshed at once (the watcher comes later) and `App::reveal` opens the folders down to the new item via `CollapsingHeader::open(Some(true))`. Drag: items set a `PathBuf` payload (`dnd_set_drag_payload`; folder headers get `interact(Sense::drag())`), folder headers, the project name and the empty space below the tree are drop targets. In kittest, drag with `PointerButton` events and `hover_at` steps in between. Back/Forward entries for moved or deleted files just fail to open.
 - **Parameter hint:** a non-interactive `Area` above the cursor (below if the completion list flipped above).
 
 ### clangd / LSP

@@ -1052,3 +1052,164 @@ fn selecting_after_undo_keeps_redo() {
     settle(&mut harness);
     assert_eq!(text(&harness), "aaa\nccc\n", "undo skips the selection");
 }
+
+// ------------------------------------------------- file operations
+
+/// Right-click the tree item labelled `item` and choose `entry`.
+fn tree_menu(harness: &mut Harness<'_, App>, item: &str, entry: &str) {
+    harness.get_by_label(item).click_secondary();
+    harness.run_steps(2);
+    harness.get_by_label(entry).click();
+    harness.run_steps(2);
+}
+
+/// Type into the file dialog's name field and press Enter.
+fn type_name(harness: &mut Harness<'_, App>, text: &str) {
+    harness.get_by_role(Role::TextInput).type_text(text);
+    harness.run_steps(1);
+    harness.key_press(Key::Enter);
+    harness.run_steps(3);
+}
+
+#[test]
+fn new_file_and_folder_from_the_tree() {
+    let dir = project("newfile", &[]);
+    let mut harness = app_on(&dir, &[]);
+    tree_menu(&mut harness, "src", "New File…");
+    type_name(&mut harness, "led.c");
+    assert!(dir.join("src/led.c").is_file());
+    assert_eq!(active(&mut harness).0, "led.c", "the new file is open");
+    assert!(harness.state().file_dialog.is_none());
+
+    // An existing name keeps the dialog open with the problem shown.
+    tree_menu(&mut harness, "src", "New File…");
+    type_name(&mut harness, "main.c");
+    assert!(harness.state().file_dialog.is_some());
+    assert!(harness.query_by_label("main.c already exists").is_some());
+    harness.key_press(Key::Escape);
+    harness.run_steps(2);
+    assert!(harness.state().file_dialog.is_none());
+
+    tree_menu(&mut harness, "src", "New Folder…");
+    type_name(&mut harness, "drivers");
+    assert!(dir.join("src/drivers").is_dir());
+    assert!(
+        harness.query_by_label("drivers").is_some(),
+        "shown in the tree"
+    );
+}
+
+#[test]
+fn rename_moves_the_open_file_with_its_edits() {
+    let dir = project("rename", &[]);
+    let mut harness = app_on(&dir, &["src/main.c"]);
+    harness.get_by_label("src").click();
+    harness.run_steps(2);
+    focus_editor(&mut harness);
+    type_text(&mut harness, "/* moved */");
+    // The stem `main` is selected: typing replaces it.
+    tree_menu(&mut harness, "📝 main.c", "Rename…");
+    type_name(&mut harness, "app/blink");
+    let new = dir.join("src/app/blink.c");
+    assert!(!dir.join("src/main.c").exists());
+    assert!(
+        std::fs::read_to_string(&new)
+            .unwrap()
+            .contains("/* moved */")
+    );
+    let doc = the_doc(harness.state());
+    assert_eq!(doc.canonical, canonical(&new));
+    assert_eq!(doc.file_name(), "blink.c");
+    assert!(
+        harness.query_by_label("📝 blink.c").is_some(),
+        "revealed in the tree"
+    );
+
+    // Later edits are autosaved to the new place.
+    focus_editor(&mut harness);
+    type_text(&mut harness, "/* again */");
+    assert!(step_until(&mut harness, 5, |_| {
+        std::fs::read_to_string(&new).is_ok_and(|t| t.contains("/* again */"))
+    }));
+    assert!(!dir.join("src/main.c").exists());
+}
+
+#[test]
+fn delete_asks_then_removes_and_closes_the_tab() {
+    let dir = project("delete", &[]);
+    let mut harness = app_on(&dir, &["src/util.c"]);
+    harness.get_by_label("src").click();
+    harness.run_steps(2);
+    tree_menu(&mut harness, "📝 util.c", "Delete…");
+    harness
+        .get_by_role_and_label(Role::Button, "Cancel")
+        .click();
+    harness.run_steps(2);
+    assert!(dir.join("src/util.c").exists(), "cancelled");
+
+    tree_menu(&mut harness, "📝 util.c", "Delete…");
+    harness
+        .get_by_role_and_label(Role::Button, "Delete")
+        .click();
+    harness.run_steps(2);
+    assert!(!dir.join("src/util.c").exists());
+    assert!(harness.state().docs.is_empty(), "its tab closed");
+
+    // Folders go with everything in them.
+    tree_menu(&mut harness, "src", "Delete…");
+    harness
+        .get_by_role_and_label(Role::Button, "Delete")
+        .click();
+    harness.run_steps(2);
+    assert!(!dir.join("src").exists());
+}
+
+#[test]
+fn dragging_a_file_onto_a_folder_moves_it() {
+    let dir = project("drag", &[("lib/x.h", "")]);
+    let mut harness = app_on(&dir, &["src/util.c"]);
+    harness.get_by_label("src").click();
+    harness.run_steps(2);
+    let from = harness.get_by_label("📝 util.c").rect().center();
+    let to = harness.get_by_label("lib").rect().center();
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    harness.hover_at(from);
+    harness.run_steps(1);
+    harness.event(button(from, true));
+    harness.run_steps(1);
+    for t in [0.25, 0.5, 0.75, 1.0] {
+        harness.hover_at(from + (to - from) * t);
+        harness.run_steps(1);
+    }
+    harness.event(button(to, false));
+    harness.run_steps(3);
+    assert!(dir.join("lib/util.c").is_file());
+    assert!(!dir.join("src/util.c").exists());
+    assert_eq!(
+        the_doc(harness.state()).canonical,
+        canonical(&dir.join("lib/util.c")),
+        "the tab follows"
+    );
+}
+
+#[test]
+fn clangd_follows_a_renamed_file() {
+    let demo = "int main(void) { return undefined_name; }\n";
+    let Some((dir, mut harness)) = clangd_app("rename-clangd", &[("src/demo.c", demo)]) else {
+        return;
+    };
+    let has_error = |h: &Harness<'_, App>| the_doc(h.state()).counts().0 > 0;
+    assert!(step_until(&mut harness, 20, has_error), "diagnosed");
+    let (from, to) = (dir.join("src/demo.c"), dir.join("src/renamed.c"));
+    harness.state_mut().move_path(&from, &to).unwrap();
+    assert!(!has_error(&harness), "the old diagnostics are cleared");
+    assert!(
+        step_until(&mut harness, 20, has_error),
+        "clangd diagnoses the file under its new name"
+    );
+}

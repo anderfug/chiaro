@@ -1,5 +1,6 @@
 //! Menus, banner, status bar, file tree, log panel, dialogs and tabs.
 
+use super::files_ui::TreeAction;
 use super::*;
 
 impl App {
@@ -19,6 +20,21 @@ impl App {
                     self.open_folder_in_new_window();
                 }
                 ui.menu_button("Open Recent", |ui| self.recent_menu(ui));
+                ui.separator();
+                let has_project = self.project.is_some();
+                if ui
+                    .add_enabled(has_project, egui::Button::new("New File…"))
+                    .clicked()
+                {
+                    self.new_in_active_folder(false);
+                }
+                if ui
+                    .add_enabled(has_project, egui::Button::new("New Folder…"))
+                    .clicked()
+                {
+                    self.new_in_active_folder(true);
+                }
+                ui.separator();
                 if ui
                     .add(egui::Button::new("Save").shortcut_text(ui.ctx().format_shortcut(&SAVE)))
                     .clicked()
@@ -282,18 +298,32 @@ impl App {
                 .collect(),
             color: editor::severity_color(Severity::Error, self.theme.dark),
         };
-        let mut clicked: Option<PathBuf> = None;
-        ui.strong(&project.tree.name);
+        let mut action: Option<TreeAction> = None;
+        let reveal = self.reveal.take();
+        let tree = Tree {
+            active: active_path.as_deref(),
+            errors: &errors,
+            reveal: reveal.as_deref(),
+        };
+        let root = project.tree.path.clone();
+        let title = ui.add(
+            egui::Label::new(RichText::new(&project.tree.name).strong())
+                .sense(egui::Sense::click()),
+        );
+        root_target(ui, &title, &root, &mut action);
         ui.separator();
         egui::ScrollArea::both()
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 for node in project.tree.children().iter_mut() {
-                    tree_node(ui, node, active_path.as_deref(), &errors, &mut clicked);
+                    tree.node(ui, node, &mut action);
                 }
+                // The empty space below the tree stands for the root too.
+                let rest = ui.allocate_response(ui.available_size(), egui::Sense::click());
+                root_target(ui, &rest, &root, &mut action);
             });
-        if let Some(path) = clicked {
-            self.open_file(&path);
+        if let Some(action) = action {
+            self.tree_action(action);
         }
     }
 
@@ -495,38 +525,139 @@ impl ErrorMarks {
     }
 }
 
-fn tree_node(
-    ui: &mut egui::Ui,
-    node: &mut TreeNode,
-    active: Option<&Path>,
-    errors: &ErrorMarks,
-    clicked: &mut Option<PathBuf>,
+/// The project root's own context menu and drop target (its name above the
+/// tree, and the empty space below it).
+fn root_target(
+    ui: &egui::Ui,
+    response: &egui::Response,
+    root: &Path,
+    action: &mut Option<TreeAction>,
 ) {
-    if node.is_dir {
-        let header = egui::CollapsingHeader::new(errors.label(&node.path, node.name.clone()))
-            .id_salt(&node.path)
-            .show(ui, |ui| {
+    response.context_menu(|ui| new_items(ui, root, action));
+    drop_target(ui, response, root, action);
+}
+
+/// "New File…" and "New Folder…" in `dir`.
+fn new_items(ui: &mut egui::Ui, dir: &Path, action: &mut Option<TreeAction>) {
+    if ui.button("New File…").clicked() {
+        *action = Some(TreeAction::NewFile(dir.to_path_buf()));
+    }
+    if ui.button("New Folder…").clicked() {
+        *action = Some(TreeAction::NewFolder(dir.to_path_buf()));
+    }
+}
+
+/// A tree item's context menu; `dir` is where new items go.
+fn item_menu(response: &egui::Response, path: &Path, dir: &Path, action: &mut Option<TreeAction>) {
+    response.context_menu(|ui| {
+        new_items(ui, dir, action);
+        ui.separator();
+        if ui.button("Rename…").clicked() {
+            *action = Some(TreeAction::Rename(path.to_path_buf()));
+        }
+        if ui.button("Delete…").clicked() {
+            *action = Some(TreeAction::Delete(path.to_path_buf()));
+        }
+    });
+}
+
+/// Let `response` (a tree item) be dragged, showing its name at the pointer.
+fn drag_source(ui: &egui::Ui, response: &egui::Response, path: &Path, name: &str) {
+    response.dnd_set_drag_payload(path.to_path_buf());
+    if response.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        if let Some(pos) = ui.ctx().pointer_interact_pos() {
+            let layer = egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("tree-drag"));
+            ui.ctx().layer_painter(layer).text(
+                pos + egui::vec2(12.0, 0.0),
+                egui::Align2::LEFT_CENTER,
+                name,
+                egui::TextStyle::Body.resolve(ui.style()),
+                ui.visuals().strong_text_color(),
+            );
+        }
+    }
+}
+
+/// Dropping a dragged tree item on `response` moves it into `dir`.
+fn drop_target(
+    ui: &egui::Ui,
+    response: &egui::Response,
+    dir: &Path,
+    action: &mut Option<TreeAction>,
+) {
+    if response.dnd_hover_payload::<PathBuf>().is_some() {
+        ui.painter().rect_stroke(
+            response.rect,
+            2.0,
+            ui.visuals().selection.stroke,
+            egui::StrokeKind::Inside,
+        );
+    }
+    if let Some(from) = response.dnd_release_payload::<PathBuf>() {
+        *action = Some(TreeAction::Move {
+            from: from.as_ref().clone(),
+            to_dir: dir.to_path_buf(),
+        });
+    }
+}
+
+/// What the file tree needs to draw its items for one frame.
+struct Tree<'a> {
+    /// The active tab's file.
+    active: Option<&'a Path>,
+    errors: &'a ErrorMarks,
+    /// Open the folders down to this path, and scroll to it.
+    reveal: Option<&'a Path>,
+}
+
+impl Tree<'_> {
+    fn node(&self, ui: &mut egui::Ui, node: &mut TreeNode, action: &mut Option<TreeAction>) {
+        let revealed = self.reveal == Some(node.path.as_path());
+        let response = if node.is_dir {
+            let mut header =
+                egui::CollapsingHeader::new(self.errors.label(&node.path, node.name.clone()))
+                    .id_salt(&node.path);
+            if self.reveal.is_some_and(|r| r.starts_with(&node.path)) && !revealed {
+                header = header.open(Some(true));
+            }
+            let header = header.show(ui, |ui| {
                 let children = node.children();
                 if children.is_empty() {
                     ui.weak("(empty)");
                 }
                 for child in children.iter_mut() {
-                    tree_node(ui, child, active, errors, clicked);
+                    self.node(ui, child, action);
                 }
             });
-        errors.paint(ui, &node.path, header.header_response.rect);
-    } else {
-        let is_active = active == Some(node.path.as_path());
-        let icon = match node.path.extension().and_then(|e| e.to_str()) {
-            _ if node.name == "CMakeLists.txt" => "⚙",
-            Some("c" | "h" | "cpp" | "hpp" | "cc") => "📝",
-            _ => "📄",
+            let response = header.header_response.interact(egui::Sense::drag());
+            item_menu(&response, &node.path, &node.path, action);
+            drop_target(ui, &response, &node.path, action);
+            response
+        } else {
+            let is_active = self.active == Some(node.path.as_path());
+            let icon = match node.path.extension().and_then(|e| e.to_str()) {
+                _ if node.name == "CMakeLists.txt" => "⚙",
+                Some("c" | "h" | "cpp" | "hpp" | "cc") => "📝",
+                _ => "📄",
+            };
+            let label = self
+                .errors
+                .label(&node.path, format!("{icon} {}", node.name));
+            let response = ui.add(
+                egui::Button::selectable(is_active, label).sense(egui::Sense::click_and_drag()),
+            );
+            if response.clicked() {
+                *action = Some(TreeAction::Open(node.path.clone()));
+            }
+            let dir = node.path.parent().unwrap_or(&node.path);
+            item_menu(&response, &node.path, dir, action);
+            response
         };
-        let label = errors.label(&node.path, format!("{icon} {}", node.name));
-        let response = ui.selectable_label(is_active, label);
-        errors.paint(ui, &node.path, response.rect);
-        if response.clicked() {
-            *clicked = Some(node.path.clone());
+        self.errors.paint(ui, &node.path, response.rect);
+        drag_source(ui, &response, &node.path, &node.name);
+        if revealed {
+            response.scroll_to_me(None);
         }
     }
 }

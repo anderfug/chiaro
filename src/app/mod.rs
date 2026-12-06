@@ -3,6 +3,7 @@
 
 mod clangd;
 mod configure;
+mod files_ui;
 mod search_ui;
 #[cfg(test)]
 mod tests;
@@ -110,6 +111,10 @@ pub struct App {
     project_search: Option<search_ui::ProjectSearch>,
     /// Project to open once the user decided about unsaved changes.
     confirm_switch: Option<PathBuf>,
+    /// The New File / New Folder / Rename / Delete dialog, while open.
+    file_dialog: Option<files_ui::FileDialog>,
+    /// Expand the file tree down to this path next frame (a new or moved item).
+    reveal: Option<PathBuf>,
     allow_quit: bool,
     /// Recently opened projects (`history.toml`).
     history: History,
@@ -196,6 +201,8 @@ impl App {
             last_query: String::new(),
             project_search: None,
             confirm_switch: None,
+            file_dialog: None,
+            reveal: None,
             allow_quit: false,
             history,
             status: String::new(),
@@ -261,6 +268,7 @@ impl App {
         self.dock = DockState::new(Vec::new());
         self.nav = navigation::History::default();
         self.definition_req = None;
+        self.file_dialog = None;
         self.log_line(format!("opened project {}", root.display()));
         self.history.add_recent(&root);
         self.history.save();
@@ -719,6 +727,7 @@ impl eframe::App for App {
         self.request_definition();
         self.request_signature();
         self.project_search_modal(&ctx);
+        self.file_dialog_modal(&ctx);
         self.dialogs(&ctx);
         self.maybe_screenshot(&ctx);
     }
