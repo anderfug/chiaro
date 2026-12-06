@@ -104,29 +104,47 @@ testproject/        the user's own projects for real-world checks (git-ignored; 
 
 ## Roadmap
 
-Ordered by size. Done and no longer listed: find/replace in file and project, autosave, own undo/redo, toggle comment, tree error dots, new window.
+Grouped by theme; sizes: small = an afternoon, medium = a day or two, large = several days and needs design. Done and no longer listed: find/replace in file and project, autosave, own undo/redo, toggle comment, tree error dots, new window.
 
-### Small (an afternoon or less)
-- **TODO highlight:** `TODO` inside comments as a special keyword with a blue tint (background or colour, both themes).
-  - Post-process `Highlighter::spans`: split `Kind::Comment` spans around each `TODO` into a new `Kind::Todo`, and give it a colour and a background in `layout_job`.
-  - Maybe also `FIXME`; maybe list TODOs later via project search.
-- **Git status in the file tree + branch in the status bar:** modified/added/untracked/ignored colours.
-  - `git status --porcelain=v1 -b`, run on startup, on save and on `.git` changes (see the git notes below).
-- **Hover docs:** `textDocument/hover` on mouse rest, in a popup like the diagnostic one. Reuse `signature::parse_doc` for the doxygen clean-up.
+### Editor
+- **TODO highlight** (small): `TODO` inside comments gets a blue tint (colour or background, both themes); a `TODO` in code or strings is left alone.
+  - Post-process `Highlighter::spans`: split `Kind::Comment` spans around each `TODO` into a new `Kind::Todo`, styled in `layout_job`.
+  - Maybe also `FIXME`; later, list all TODOs via project search.
+- **Hover docs** (small): resting on a function, macro or type shows its signature and docs from `textDocument/hover`.
+  - A popup like the diagnostic one (selectable, stays open under the pointer).
+  - Reuse `signature::parse_doc` for pico-sdk's raw doxygen.
 
-### Medium (a day or two)
-- **Quick fixes** for clangd's "(fix available)": declare `publishDiagnostics.codeActionsInline: true` and show a "Fix: insert ';'" button in the diagnostic popup that applies the edit (undoable). This is the base for the refactors below.
-- **Create / delete / rename / move files** from a file-tree context menu. Keep open tabs, clangd (didClose/didOpen) and the symbol scan in step. Drag to move is optional.
-- **Gutter change markers** against HEAD (added / modified / deleted lines), live as you type.
+### clangd fixes and refactoring
+- **Quick fixes** (medium): for clangd's "(fix available)", a "Fix: insert ';'" / "Fix: remove #include" button in the diagnostic popup that applies the edit as one undoable step.
+  - Declare `publishDiagnostics.codeActionsInline: true` (checked with clangd 21) or ask with `textDocument/codeAction`.
+  - The code-action plumbing is the base for the refactors below.
+- **Rename refactoring** (large): rename a variable, function, type or macro everywhere it's used, only real uses (not comments, strings or unrelated names), via `textDocument/rename`.
+  - Apply the `WorkspaceEdit` to open buffers (undoable) and to closed files on disk, like Find in Project's Replace All.
+  - Ideally a preview of the affected files first.
+- **Other refactors** (large): whatever clangd offers at the cursor (extract function/variable, inline, swap if branches, …) from a small menu (e.g. Alt+Enter), on top of quick fixes.
+
+### Files
+- **Create / delete / rename / move files** (medium): file-tree context menu with New File, New Folder, Rename, Delete (asks first).
+  - Open tabs follow renames and moves; deleting closes the tab.
+  - Keep clangd (didClose/didOpen) and the symbol scan in step.
+  - Drag to move is optional.
+
+### Git
+Shared plumbing for all git items:
+- **Choice to make:** `gix` (pure Rust, fits "no system libs") or shelling out to the `git` CLI (simplest, and the user has git anyway). Avoid `git2`, since libgit2 complicates the macOS build.
+- **Watcher:** `project.rs` ignores dot dirs, so it needs to watch `.git/HEAD` and `.git/index` (or poll) to refresh status after commits, checkouts and pulls made in the terminal.
+
+Items:
+- **Status in the file tree + branch in the status bar** (small): modified blue, new/untracked green, ignored grey, deleted shown somehow; folders tinted when something inside changed; the current branch in the status bar.
+  - `git status --porcelain=v1 -b` on startup, on save and on `.git` changes.
+- **Modified-line marks in the gutter** (medium): added green, modified blue, a small marker where lines were deleted; against HEAD and live as you type, next to the diagnostic dots.
   - Diff the buffer in-process against the HEAD blob (e.g. the `similar` crate) rather than running `git diff` per keystroke.
-  - Combine with the diagnostic dots.
+- **Deleted lines and hunks** (large): clicking a gutter mark shows the old lines in a popup (inline phantom lines are hard in egui's `TextEdit`); from there revert the hunk (undoable). Maybe blame on hover and a side-by-side diff of the current file.
+- **Git operations panel** (large): changed files with stage/unstage and add to `.gitignore`; a commit message box with the staged list; push and pull; show, create, switch and merge branches.
+  - Merge conflicts and push/pull errors (authentication, rejected pushes) are where the time goes.
 
-### Large (several days, needs design)
-- **Rename refactoring** (`textDocument/rename`): apply a `WorkspaceEdit` to open buffers (undoable) and to closed files on disk. Find in Project's Replace All already does both halves.
-- **Other refactors** (extract function/variable, …) via clangd code actions, on top of quick fixes.
-- **Deleted lines and hunks:** show deleted lines (a popup per hunk is moderate; inline phantom lines are hard in egui's `TextEdit`), revert hunk, blame on hover, a diff view of the current file.
-- **Git operations panel:** stage/unstage, `.gitignore`, a commit dialog with the changed-file list, push/pull, view/create/merge branches. The time goes into merge conflicts and push/pull errors.
-- **Incremental tree-sitter parsing or a rope-based buffer** (`ropey`): only if large files become slow.
+### Performance
+- **Incremental tree-sitter parsing or a rope-based buffer** (`ropey`) (large, only if needed): today every edit re-highlights and copies the whole file, which is fine for Pico-sized files.
 
 ### Maybe later
 - **Tab / Shift+Tab on a multi-line selection:** indent or unindent every touched line (`indent.rs`, like `toggle_comment`). Today Tab replaces the selection.
@@ -138,10 +156,6 @@ Ordered by size. Done and no longer listed: find/replace in file and project, au
 - **More history points:** Back/Forward also records tab switches and big cursor moves (today only jumps).
 - **Snippet placeholders** for function parameters (`snippetSupport: true` + tab-stop state).
 - **Open a single file / "Open With":** `cthrough some/file.c` opens the nearest project above it (`CMakeLists.txt`, `Makefile` or `.git`; else the file's folder) with the file in a tab; a `cthrough.desktop` (`%F`) for Linux. macOS Finder sends files as Apple Events, which winit doesn't pass on, so "Open With" there needs native code; dropping a file on the window (egui `dropped_files`) is a cheap substitute.
-
-### Git notes (for all git items)
-- **Choice to make:** `gix` (pure Rust, fits "no system libs") or shelling out to the `git` CLI (simplest, and the user has git anyway). Avoid `git2`, since libgit2 complicates the macOS build.
-- **Watcher:** `project.rs` ignores dot dirs, so it needs to watch `.git/HEAD` and `.git/index` (or poll) to refresh status after commits and checkouts made in the terminal.
 
 ## Commands
 
