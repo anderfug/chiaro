@@ -120,7 +120,6 @@ Ordered by size. Done and no longer listed: find/replace in file and project, au
 - **Gutter change markers** against HEAD (added / modified / deleted lines), live as you type.
   - Diff the buffer in-process against the HEAD blob (e.g. the `similar` crate) rather than running `git diff` per keystroke.
   - Combine with the diagnostic dots.
-- **Open a single file / "Open With":** a file without a project (no root, no compile database), plus a `.desktop` file on Linux and document types in the macOS bundle.
 
 ### Large (several days, needs design)
 - **Rename refactoring** (`textDocument/rename`): apply a `WorkspaceEdit` to open buffers (undoable) and to closed files on disk. Find in Project's Replace All already does both halves.
@@ -138,6 +137,7 @@ Ordered by size. Done and no longer listed: find/replace in file and project, au
 - **Find usages:** Ctrl+B on a definition itself lists usages (`textDocument/references`), like IntelliJ; today clangd jumps to the declaration. The Find in Project hit list can be reused.
 - **More history points:** Back/Forward also records tab switches and big cursor moves (today only jumps).
 - **Snippet placeholders** for function parameters (`snippetSupport: true` + tab-stop state).
+- **Open a single file / "Open With":** `cthrough some/file.c` opens the nearest project above it (`CMakeLists.txt`, `Makefile` or `.git`; else the file's folder) with the file in a tab; a `cthrough.desktop` (`%F`) for Linux. macOS Finder sends files as Apple Events, which winit doesn't pass on, so "Open With" there needs native code; dropping a file on the window (egui `dropped_files`) is a cheap substitute.
 
 ### Git notes (for all git items)
 - **Choice to make:** `gix` (pure Rust, fits "no system libs") or shelling out to the `git` CLI (simplest, and the user has git anyway). Avoid `git2`, since libgit2 complicates the macOS build.
