@@ -38,4 +38,8 @@ name = "cthrough"
 identifier = "no.cthrough.cthrough"
 category = "public.app-category.developer-tools"
 short_description = "C editor for Raspberry Pi Pico projects"
-osx_minimum_system_version = "10.15"
+
+# cargo-bundle 0.12+ wants macOS settings in this table (it rejects the old
+# top-level `osx_minimum_system_version`). Becomes LSMinimumSystemVersion.
+[package.metadata.bundle.osx]
+minimum_system_version = "10.15"
