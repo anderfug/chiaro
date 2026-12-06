@@ -51,6 +51,8 @@ Build on a Mac: cross-compiling from Linux needs Apple's SDK.
 
 ## Usage
 
+Files are saved automatically a second after you stop typing.
+
 If a project has no `compile_commands.json` yet, a banner offers to generate it, by running CMake or a `make` dry run.
 
 | Shortcut | Action |
@@ -59,6 +61,8 @@ If a project has no `compile_commands.json` yet, a banner offers to generate it,
 | ⌘/Ctrl+S, ⌘/Ctrl+W | Save, close tab |
 | ⌘/Ctrl+L | Reindent selection or file |
 | ⌘/Ctrl+/ | Comment / uncomment lines |
+| ⌘/Ctrl+F, ⌘/Ctrl+R | Find, replace in file |
+| ⌘/Ctrl+Shift+F, ⌘/Ctrl+Shift+R | Find, replace in project |
 | Ctrl+Space, Tab | Show completions, accept |
 | ⌘/Ctrl+B, ⌘/Ctrl+click | Go to definition |
 | Alt+← / Alt+→ (macOS: ⌘[ / ⌘]) | Back / Forward |

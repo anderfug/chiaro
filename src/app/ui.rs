@@ -62,6 +62,37 @@ impl App {
                 {
                     self.request_toggle_comment();
                 }
+                ui.separator();
+                let has_doc = !self.docs.is_empty();
+                let has_project = self.project.is_some();
+                for (label, shortcut, enabled, replace, project) in [
+                    ("Find…", &FIND, has_doc, false, false),
+                    ("Replace…", &REPLACE, has_doc, true, false),
+                    (
+                        "Find in Project…",
+                        &FIND_IN_PROJECT,
+                        has_project,
+                        false,
+                        true,
+                    ),
+                    (
+                        "Replace in Project…",
+                        &REPLACE_IN_PROJECT,
+                        has_project,
+                        true,
+                        true,
+                    ),
+                ] {
+                    let button =
+                        egui::Button::new(label).shortcut_text(ui.ctx().format_shortcut(shortcut));
+                    if ui.add_enabled(enabled, button).clicked() {
+                        if project {
+                            self.open_project_search(replace);
+                        } else {
+                            self.request_find(replace);
+                        }
+                    }
+                }
             });
             ui.menu_button("Navigate", |ui| {
                 if ui
@@ -353,7 +384,8 @@ impl App {
             .filter(|d| d.dirty)
             .map(|d| d.id)
             .collect();
-        dirty.into_iter().all(|id| self.save_doc(id))
+        let saved: Vec<bool> = dirty.into_iter().map(|id| self.save_doc(id)).collect();
+        saved.into_iter().all(|ok| ok)
     }
 
     pub(super) fn maybe_screenshot(&mut self, ctx: &egui::Context) {
@@ -505,7 +537,9 @@ pub(super) struct Viewer<'a> {
     pub(super) hl: &'a mut Highlighter,
     pub(super) theme: &'a Theme,
     pub(super) closed: Vec<DocId>,
-    pub(super) confirm_close: &'a mut Option<DocId>,
+    /// Dirty tabs whose close button was clicked: `App` saves, then closes.
+    pub(super) close_requests: Vec<DocId>,
+    pub(super) last_query: &'a mut String,
 }
 
 impl TabViewer for Viewer<'_> {
@@ -542,7 +576,7 @@ impl TabViewer for Viewer<'_> {
         let Some(doc) = self.docs.get_mut(tab) else {
             return;
         };
-        if editor::show(ui, doc, self.hl, self.theme) {
+        if editor::show(ui, doc, self.hl, self.theme, self.last_query) {
             doc.mark_edited();
         }
     }
@@ -557,7 +591,7 @@ impl TabViewer for Viewer<'_> {
 
     fn on_close(&mut self, tab: &mut DocId) -> OnCloseResponse {
         if self.docs.get(tab).is_some_and(|d| d.dirty) {
-            *self.confirm_close = Some(*tab);
+            self.close_requests.push(*tab);
             OnCloseResponse::Ignore
         } else {
             self.closed.push(*tab);

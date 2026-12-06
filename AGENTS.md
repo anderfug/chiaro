@@ -13,7 +13,7 @@ A lightweight desktop editor for **C11 microcontroller projects**, mainly the
   - code intelligence from clangd: diagnostics, completion, parameter hints, and next navigation
   - later, git awareness
 - **Out of scope:** build and flash buttons. The user builds and flashes from a separate terminal. CMake/Makefile files are read only to produce `compile_commands.json` for clangd.
-- **It's a private hobby project:** prefer short, readable code over production-grade robustness. Don't add atomic writes, defensive handling of states that can't really happen, guards against races nobody would notice, or polish logic. Fix a race only if it causes a visible bug (like the stale signature reply or the fallback completion). Keep data safety (the unsaved-changes prompts).
+- **It's a private hobby project:** prefer short, readable code over production-grade robustness. Don't add atomic writes, defensive handling of states that can't really happen, guards against races nobody would notice, or polish logic. Fix a race only if it causes a visible bug (like the stale signature reply or the fallback completion). Keep data safety: files autosave, and the unsaved-changes prompts remain for when a save fails.
 
 ## Platforms
 
@@ -44,17 +44,21 @@ src/
   app/clangd.rs    clangd lifecycle, debounced didChange (300 ms), DIAGNOSTICS_HOLD (2000 ms),
                    completion/signature requests and replies
   app/configure.rs BuildSystem; CMake / Makefile configure job (one background thread)
+  app/search_ui.rs Find in Project modal (Ctrl+Shift+F/R): background search, hits, replace
   app/ui.rs        menus, banner, status bar, file tree, log panel, unsaved-changes dialogs,
                    egui_dock TabViewer
   app/tests.rs     egui_kittest UI tests
   editor/mod.rs    TextEdit + highlight layouter; gutter in the left margin; squiggles;
                    diagnostic hover logic; completion keys/ghost text; indent key interception
+  editor/find.rs   find/replace bar (Ctrl+F/R): open/show, match highlights
   editor/popups.rs diagnostic popup, completion list, parameter hint
   completion.rs    pure: parse clangd completion replies, project-first ranking, fuzzy
                    refilter, accept (`()` for functions), ghost suffix; Session/Trigger
   navigation.rs    pure: NavPos, Back/Forward History, parse_location (definition reply)
   signature.rs     pure: parse signature help (UTF-16 label offsets → bytes, active param),
                    doxygen \brief summary + \param texts; Trigger
+  search.rs        pure text search: find_all, next_match, replace_all; search_project (no index),
+                   replace in files on disk
   symbols.rs       names declared in the project's .c/.h (tree-sitter); background scan
   indent.rs        pure smart indent: newline, tab, shift_tab, close_brace, reindent,
                    toggle_comment → Edit;
@@ -84,7 +88,8 @@ testproject/        the user's own projects for real-world checks (git-ignored; 
 
 | Area | Status |
 |---|---|
-| Window, file tree, tabs, open/edit/save, shortcuts, unsaved-changes prompts | ✅ |
+| Window, file tree, tabs, open/edit/save, autosave (1 s), shortcuts, prompts when a save fails | ✅ |
+| Find/replace in file (⌘/Ctrl+F, ⌘/Ctrl+R) and in project (⌘/Ctrl+Shift+F/R), case-sensitive substring | ✅ |
 | Error dots in the file tree (open files only), Open Folder in New Window | ✅ |
 | tree-sitter highlighting, line-number gutter, dark/light theme | ✅ |
 | clangd: diagnostics (squiggles, gutter dots, selectable popup), include-error tint, held new diagnostics | ✅ verified with clangd 21 + pico-sdk + arm-none-eabi-gcc 14 |
@@ -164,8 +169,11 @@ Dev hooks for scripted checks:
   - It's its own `Area`, with state `DiagHover` in egui temp data. It opens after `tooltip_delay` resting on a squiggle or gutter hit box, at a fixed spot below it, showing a snapshot of the messages.
   - It stays open within `DIAG_POPUP_SLACK` of the popup or its target, or during a selection drag that started inside. It closes on typing.
   - TextEdit ignores Copy when its selection is empty, so ⌘/Ctrl+C copies the label selection.
+- **Autosave:** `App::autosave` saves dirty docs `AUTOSAVE` (1 s) after their last edit (quietly; a failure retries a second later). Closing a tab (Ctrl+W or its ✖, via `Viewer::close_requests`), switching project and quitting save first; the "Unsaved changes" modals only appear when a save fails.
+- **Find bar** (`editor/find.rs`): drawn above the editor in the tab. egui's unfocused `TextEdit` collapses its selection to the cursor (IME handling), so while the bar has focus the *current match* is the one ending at the cursor; bar moves are jumps with `anchor` and `focus: false` (they scroll just enough, not centre). Esc closes the bar and selects the current match. Match highlights are translucent rects painted over the galley (visible lines only), not layout sections, so the layout cache is untouched.
+- **Project search** (`app/search_ui.rs`, `search.rs`): no index; each query change starts a fresh walk (`project::walker`, files > 1 MB, binary or non-UTF-8 skipped) on a thread, open docs searched in their buffers, capped at `MAX_HITS`. Replace All first counts everything (uncapped, synchronously), asks, then edits open buffers (autosave writes them) and rewrites closed files directly. egui keeps last frame's modal layer for one more frame and drops focus behind it, so a focusing jump made from the modal is re-applied the next frame.
 - **Read-only docs** (outside the project root, set in `open_file`): TextEdit gets a `&mut &str`, so cursor, selection and copy work but nothing edits. Our key handlers and completion are skipped. egui paints no cursor for an immutable buffer, so the editor draws it (Ctrl+B needs to see where it is). `Document::save` refuses them. They get `Theme::read_only_bg` (yellow tint) as the editor fill and, via `TabViewer::tab_style_override`, on their tab.
-- **Jumps:** `Document::jump` is applied by the editor on its next frame: cursor set and focus requested before `TextEdit::show`. A definition jump centres it instantly (`scroll_to_rect_animation` with `ScrollAnimation::none()`; plain `scroll_to_rect` animates); Back/Forward restore the exact `ScrollArea::scroll_offset`. kittest steps 0.25 s by default, which hides animations: the scroll test uses `with_step_dt(1/60)`. The editor records `Document::scroll` every frame for `NavPos`.
+- **Jumps:** `Document::jump` is applied by the editor on its next frame: cursor (and `anchor` selection) set before `TextEdit::show`, focus requested if `focus`. A focusing jump centres it instantly (`scroll_to_rect_animation` with `ScrollAnimation::none()`; plain `scroll_to_rect` animates); Back/Forward restore the exact `ScrollArea::scroll_offset`. kittest steps 0.25 s by default, which hides animations: the scroll test uses `with_step_dt(1/60)`. The editor records `Document::scroll` every frame for `NavPos`.
 - **Navigation keys** are consumed in `App::shortcuts` before the editor runs. `matches_logically` allows extra Alt, so Ctrl+Alt+arrow comes before Alt+arrow in `BACK`/`FORWARD`. GNOME takes Ctrl+Alt+arrows for workspaces (hence Alt+arrows), and macOS skips ⌥+arrows (word moves). Ctrl+click is `response.clicked()` with `modifiers.command`. In kittest, hold the modifier with `Event::ModifiersChanged` across the press/release frames.
 - **Parameter hint:** a non-interactive `Area` above the cursor (below if the completion list flipped above).
 
@@ -218,7 +226,7 @@ Dev hooks for scripted checks:
 - **History:**
   - `open_project` records the root in `history.toml`.
   - With no project argument, `App::new` opens `history.last_project()`.
-  - Open Folder… and Open Recent go through `request_open_project`, which shows the unsaved-changes modal, because `open_project` clears all docs.
+  - Open Folder… and Open Recent go through `request_open_project`, which saves everything first (`open_project` clears all docs) and shows the unsaved-changes modal only if a save fails.
   - Open Folder in New Window… just starts another `cthrough <dir>` process (`current_exe`); the processes share nothing but `history.toml` (last writer wins).
 
 ### Build system / toolchain

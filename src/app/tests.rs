@@ -81,6 +81,14 @@ fn focus_editor(harness: &mut Harness<'_, App>) {
     harness.run_steps(2);
 }
 
+/// Activate the tab of `name` and focus its editor.
+fn focus_editor_of(harness: &mut Harness<'_, App>, name: &str) {
+    harness.get_by_label(name).click();
+    harness.run_steps(2);
+    harness.get_by_label(&format!("Editor: {name}")).focus();
+    harness.run_steps(2);
+}
+
 fn type_text(harness: &mut Harness<'_, App>, text: &str) {
     harness
         .get_by_role(Role::MultilineTextInput)
@@ -162,27 +170,50 @@ fn open_edit_save_and_diagnose() {
 }
 
 #[test]
-fn closing_dirty_tab_asks_first() {
-    let dir = project("close", &[]);
+fn edits_are_autosaved() {
+    let dir = project("autosave", &[]);
     let mut harness = app_on(&dir, &["src/util.c"]);
     focus_editor(&mut harness);
-    type_text(&mut harness, "x");
+    type_text(&mut harness, "/* auto */");
+    assert!(the_doc(harness.state()).dirty, "not saved at once");
+    assert!(
+        step_until(&mut harness, 5, |h| !the_doc(h.state()).dirty),
+        "saved after AUTOSAVE"
+    );
+    let on_disk = std::fs::read_to_string(dir.join("src/util.c")).unwrap();
+    assert!(on_disk.contains("/* auto */"));
+}
 
-    // Cmd/Ctrl+W on a dirty tab asks instead of closing.
+#[test]
+fn closing_dirty_tab_saves_or_asks_if_that_fails() {
+    let dir = project("close", &[]);
+    let mut harness = app_on(&dir, &["src/util.c", "CMakeLists.txt"]);
+
+    // Cmd/Ctrl+W on a dirty tab saves it and closes.
+    focus_editor_of(&mut harness, "util.c");
+    type_text(&mut harness, "/* closed */");
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::W);
+    harness.run_steps(3);
+    assert_eq!(harness.state().docs.len(), 1);
+    let on_disk = std::fs::read_to_string(dir.join("src/util.c")).unwrap();
+    assert!(on_disk.contains("/* closed */"), "saved on close");
+
+    // If the save fails (the file can't be written) it asks.
+    std::fs::rename(dir.join("CMakeLists.txt"), dir.join("moved.txt")).unwrap();
+    std::fs::create_dir(dir.join("CMakeLists.txt")).unwrap();
+    focus_editor(&mut harness);
+    type_text(&mut harness, "y");
     harness.key_press_modifiers(Modifiers::COMMAND, Key::W);
     harness.run_steps(3);
     assert_eq!(harness.state().docs.len(), 1);
     assert!(
         harness
-            .query_by_label_contains("Save changes to util.c")
+            .query_by_label_contains("Save changes to CMakeLists.txt")
             .is_some()
     );
-
     harness.get_by_label("Don't save").click();
     harness.run_steps(3);
     assert!(harness.state().docs.is_empty(), "closed after Don't save");
-    let on_disk = std::fs::read_to_string(dir.join("src/util.c")).unwrap();
-    assert!(!on_disk.starts_with('x'), "discarded edit not written");
 }
 
 #[test]
@@ -362,7 +393,7 @@ fn theme_and_recent_projects_persist() {
 }
 
 #[test]
-fn switching_project_with_unsaved_changes_asks_first() {
+fn switching_project_saves_first() {
     let files = TempDir::new("switch-files");
     let hist = files.join("history.toml");
     let (a, b) = (project("switch-a", &[]), project("switch-b", &[]));
@@ -376,31 +407,17 @@ fn switching_project_with_unsaved_changes_asks_first() {
         &["src/util.c"],
     );
     focus_editor(&mut harness);
-    type_text(&mut harness, "x");
-    assert!(harness.state().any_dirty());
-    let name_b = folder_name(&b);
+    type_text(&mut harness, "/* switched */");
+    assert!(the_doc(harness.state()).dirty);
 
-    // Cancel keeps the project and the edit.
+    // No question: the edit is saved and the other project opens.
     open_recent_menu(&mut harness);
-    harness.get_by_label_contains(&name_b).click();
+    harness.get_by_label_contains(&folder_name(&b)).click();
     harness.run_steps(2);
-    harness.get_by_label("Unsaved changes");
-    harness.get_by_label("Cancel").click();
-    harness.run_steps(2);
-    assert_eq!(harness.state().root(), Some(canonical(&a).as_path()));
-    assert!(harness.state().any_dirty());
     assert!(harness.query_by_label("Unsaved changes").is_none());
-
-    // "Open without saving" switches and drops the edit.
-    open_recent_menu(&mut harness);
-    harness.get_by_label_contains(&name_b).click();
-    harness.run_steps(2);
-    harness.get_by_label("Open without saving").click();
-    harness.run_steps(2);
     assert_eq!(harness.state().root(), Some(canonical(&b).as_path()));
-    assert!(harness.state().docs.is_empty());
     let util = std::fs::read_to_string(a.join("src/util.c")).unwrap();
-    assert!(!util.starts_with('x'), "nothing was saved");
+    assert!(util.contains("/* switched */"), "saved before switching");
 }
 
 // ------------------------------------------- clangd: code intelligence
@@ -677,7 +694,9 @@ fn place_cursor(harness: &mut Harness<'_, App>, at: usize) {
     let id = harness.state_mut().active_doc().unwrap();
     harness.state_mut().docs.get_mut(&id).unwrap().jump = Some(Jump {
         cursor: at,
+        anchor: None,
         scroll: None,
+        focus: true,
     });
     harness.run_steps(2);
 }
@@ -890,4 +909,133 @@ fn hide_unused_includes_drops_clangds_warning() {
             "hide_unused_includes = {hide}"
         );
     }
+}
+
+// ------------------------------------------- find / replace
+
+/// The active editor's selection (sorted char indices).
+fn selection(harness: &mut Harness<'_, App>) -> (usize, usize) {
+    let id = harness.state_mut().active_doc().unwrap();
+    editor::find::selection(&harness.ctx, egui::Id::unique(("editor", id)))
+}
+
+/// The `n`th single-line text field (find query, replacement…).
+fn type_in_field(harness: &mut Harness<'_, App>, n: usize, text: &str) {
+    harness
+        .get_all_by_role(Role::TextInput)
+        .nth(n)
+        .expect("text field")
+        .focus();
+    harness.run_steps(1);
+    harness
+        .get_all_by_role(Role::TextInput)
+        .nth(n)
+        .unwrap()
+        .type_text(text);
+    harness.run_steps(2);
+}
+
+#[test]
+fn find_bar_steps_through_matches_and_replaces() {
+    let source = "int a = 1;\nint b = a + a;\n";
+    let dir = project("find", &[("src/find.c", source)]);
+    let mut harness = app_on(&dir, &["src/find.c"]);
+    focus_editor(&mut harness);
+    place_cursor(&mut harness, 0);
+
+    // Ctrl+F, then typing selects the first match after the cursor.
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::F);
+    harness.run_steps(2);
+    assert!(the_doc(harness.state()).find.is_some(), "bar open");
+    // (The editor's cursor ends up at the end of the current match.)
+    type_in_field(&mut harness, 0, "a");
+    assert_eq!(the_doc(harness.state()).cursor_char, 5);
+    harness.get_by_label("1 / 3");
+
+    // Enter: next; Shift+Enter: previous; wraps around.
+    for want in [20, 24, 5] {
+        harness.key_press(Key::Enter);
+        harness.run_steps(2);
+        assert_eq!(the_doc(harness.state()).cursor_char, want);
+    }
+    harness.key_press_modifiers(Modifiers::SHIFT, Key::Enter);
+    harness.run_steps(2);
+    assert_eq!(
+        the_doc(harness.state()).cursor_char,
+        24,
+        "previous wraps to the end"
+    );
+    harness.get_by_label("3 / 3");
+
+    // Esc closes the bar and selects the current match in the editor;
+    // Ctrl+F then takes the selection as the query.
+    harness.key_press(Key::Escape);
+    harness.run_steps(2);
+    assert!(the_doc(harness.state()).find.is_none(), "bar closed");
+    assert_eq!(selection(&mut harness), (23, 24));
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::F);
+    harness.run_steps(2);
+    let query = &the_doc(harness.state()).find.as_ref().unwrap().query;
+    assert_eq!(query, "a");
+
+    // Ctrl+R shows the replace row; Replace All changes every match.
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::R);
+    harness.run_steps(2);
+    type_in_field(&mut harness, 1, "x");
+    harness.get_by_label("Replace All").click();
+    harness.run_steps(2);
+    assert_eq!(text(&harness), "int x = 1;\nint b = x + x;\n");
+    assert!(the_doc(harness.state()).dirty);
+}
+
+#[test]
+fn project_search_opens_hits_and_replaces_everywhere() {
+    let dir = project(
+        "find-project",
+        &[
+            ("src/one.c", "int needle;\n"),
+            ("src/two.c", "// needle\n"),
+            ("src/three.c", "needle needle\n"),
+        ],
+    );
+    let mut harness = app_on(&dir, &["src/two.c"]);
+    focus_editor(&mut harness);
+
+    harness.key_press_modifiers(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::F);
+    harness.run_steps(2);
+    type_in_field(&mut harness, 0, "needle");
+    let found = |h: &Harness<'_, App>| {
+        h.state()
+            .project_search
+            .as_ref()
+            .is_some_and(|s| s.hits.len() == 4)
+    };
+    assert!(step_until(&mut harness, 5, found), "4 hits in 3 files");
+
+    // Clicking a hit opens its file with the match selected.
+    harness.get_by_label_contains("int needle;").click();
+    harness.run_steps(3);
+    assert!(harness.state().project_search.is_none(), "modal closed");
+    assert_eq!(active(&mut harness).0, "one.c");
+    assert_eq!(selection(&mut harness), (4, 10));
+
+    // Replace All: open files in their buffer, closed ones on disk.
+    harness.key_press_modifiers(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::R);
+    harness.run_steps(2);
+    assert!(step_until(&mut harness, 5, found));
+    type_in_field(&mut harness, 1, "pin");
+    harness.get_by_label("Replace All…").click();
+    harness.run_steps(2);
+    harness.get_by_label("Replace 4").click();
+    harness.run_steps(2);
+    let three = std::fs::read_to_string(dir.join("src/three.c")).unwrap();
+    assert_eq!(three, "pin pin\n");
+    let texts: Vec<String> = harness
+        .state()
+        .docs
+        .values()
+        .map(|d| d.text.clone())
+        .collect();
+    assert!(texts.contains(&"int pin;\n".to_owned()), "{texts:?}");
+    assert!(texts.contains(&"// pin\n".to_owned()), "{texts:?}");
 }

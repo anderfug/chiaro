@@ -42,6 +42,10 @@ pub struct Document {
     pub pending_reindent: bool,
     /// Toggle comment requested (Ctrl+/ or menu); applied like `pending_reindent`.
     pub pending_comment: bool,
+    /// Open the find bar next frame (`true`: with the replace row).
+    pub pending_find: Option<bool>,
+    /// The find bar, while open.
+    pub find: Option<crate::editor::find::FindBar>,
     /// Open completion list (or one waiting for clangd's first reply).
     pub completion: Option<crate::completion::Session>,
     /// Completion request wanted by the editor; sent by `App`.
@@ -70,8 +74,13 @@ pub struct Document {
 pub struct Jump {
     /// Char index.
     pub cursor: usize,
-    /// Scroll offset to restore (Back/Forward); `None` centres the cursor.
+    /// Selection start (char index), if the jump selects `anchor..cursor`.
+    pub anchor: Option<usize>,
+    /// Scroll offset to restore (Back/Forward); `None` centres the cursor,
+    /// or, without `focus`, scrolls just enough to show it.
     pub scroll: Option<egui::Vec2>,
+    /// Focus the editor (not for find bar moves: the bar keeps focus).
+    pub focus: bool,
 }
 
 /// Identity of a diagnostic across edits (its position shifts as you type).
@@ -108,6 +117,8 @@ impl Document {
             cursor_char: 0,
             pending_reindent: false,
             pending_comment: false,
+            pending_find: None,
+            find: None,
             completion: None,
             completion_wanted: None,
             signature: None,

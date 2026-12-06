@@ -13,6 +13,7 @@ mod lsp;
 mod makedb;
 mod navigation;
 mod project;
+mod search;
 mod signature;
 mod symbols;
 #[cfg(test)]

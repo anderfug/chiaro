@@ -6,6 +6,7 @@
 //! see `completion.rs`) also lives here; `App` sends the clangd requests.
 //! The popups (diagnostics, completion list, parameter hint) are in `popups`.
 
+pub mod find;
 mod popups;
 
 use std::sync::Arc;
@@ -39,14 +40,25 @@ pub fn severity_color(s: Severity, dark: bool) -> Color32 {
     }
 }
 
-/// Show the editor for `doc`. Returns true if the text changed.
-pub fn show(ui: &mut Ui, doc: &mut Document, hl: &mut Highlighter, theme: &Theme) -> bool {
+/// Show the editor for `doc` (with its find bar on top, if open). Returns
+/// true if the text changed. `last_query` is shared by all find bars.
+pub fn show(
+    ui: &mut Ui,
+    doc: &mut Document,
+    hl: &mut Highlighter,
+    theme: &Theme,
+    last_query: &mut String,
+) -> bool {
     let line_count = doc.text.matches('\n').count() + 1;
     let digits = line_count.to_string().len().max(3);
     let char_w = ui.ctx().fonts_mut(|f| f.glyph_width(&theme.font, '0'));
     let gutter_w = digits as f32 * char_w + 22.0;
 
-    let mut changed = false;
+    let edit_id = Id::unique(("editor", doc.id));
+    if let Some(replace) = doc.pending_find.take() {
+        find::open(ui, doc, edit_id, replace, last_query);
+    }
+    let mut changed = find::show(ui, doc, edit_id, last_query);
     let mut scroll_area = egui::ScrollArea::both()
         .id_salt(("editor-scroll", doc.id))
         .auto_shrink([false, false]);
@@ -59,12 +71,15 @@ pub fn show(ui: &mut Ui, doc: &mut Document, hl: &mut Highlighter, theme: &Theme
             // Take the text out so the layouter can borrow the document
             // (for its highlight cache) while TextEdit edits the string.
             let mut text = std::mem::take(&mut doc.text);
-            let edit_id = Id::unique(("editor", doc.id));
             // A navigation target: move the cursor there before TextEdit runs.
             let jump = doc.jump.take();
             if let Some(jump) = jump {
-                set_cursor(ui, edit_id, (jump.cursor, jump.cursor));
-                ui.memory_mut(|m| m.request_focus(edit_id));
+                set_cursor(ui, edit_id, (jump.anchor.unwrap_or(jump.cursor), jump.cursor));
+                // Also while unfocused (the find bar), when TextEdit reports no cursor.
+                doc.cursor_char = jump.cursor;
+                if jump.focus {
+                    ui.memory_mut(|m| m.request_focus(edit_id));
+                }
             }
             let popup_id = Id::unique(("completion", doc.id));
             let diag_popup_id = Id::unique(("diagnostic-popup", doc.id));
@@ -106,6 +121,11 @@ pub fn show(ui: &mut Ui, doc: &mut Document, hl: &mut Highlighter, theme: &Theme
                 doc.signature = None;
                 doc.signature_wanted = None;
             }
+            // Then the find bar.
+            let bar_open = focused && doc.find.is_some();
+            if bar_open && !popup_open && !signature_open && take_escape(ui) {
+                doc.find = None;
+            }
             let reindent = std::mem::take(&mut doc.pending_reindent);
             let comment = std::mem::take(&mut doc.pending_comment);
             let indented = editable
@@ -145,7 +165,7 @@ pub fn show(ui: &mut Ui, doc: &mut Document, hl: &mut Highlighter, theme: &Theme
                 // While the list or the parameter hint is open, Escape
                 // closes it instead of unfocusing the editor.
                 let filter = egui::EventFilter {
-                    escape: popup_open || signature_open,
+                    escape: popup_open || signature_open || bar_open,
                     ..edit.get_event_filter()
                 };
                 edit.event_filter(filter)
@@ -171,7 +191,7 @@ pub fn show(ui: &mut Ui, doc: &mut Document, hl: &mut Highlighter, theme: &Theme
             ui.ctx()
                 .options_mut(|o| o.input_options.surrender_focus_on = surrender);
             doc.text = text;
-            changed = completed || indented || output.response.changed();
+            changed |= completed || indented || output.response.changed();
             // Names the text area for screen readers (egui_kittest requires it).
             let _ = output
                 .response
@@ -219,13 +239,22 @@ pub fn show(ui: &mut Ui, doc: &mut Document, hl: &mut Highlighter, theme: &Theme
                 );
             }
             // A jump to a new place (not Back/Forward) centres the cursor,
-            // instantly (egui animates `scroll_to_rect` by default).
-            if jump.is_some_and(|j| j.scroll.is_none()) {
+            // instantly (egui animates `scroll_to_rect` by default). Find
+            // bar moves (no focus) scroll just enough to show it.
+            if let Some(j) = jump.filter(|j| j.scroll.is_none()) {
                 ui.scroll_to_rect_animation(
                     cursor_rect,
-                    Some(egui::Align::Center),
+                    j.focus.then_some(egui::Align::Center),
                     egui::style::ScrollAnimation::none(),
                 );
+            }
+            // egui keeps the modal layer of the last frame for this one, and
+            // drops focus behind it: a jump from a just-closed modal (project
+            // search) is applied again next frame.
+            if let Some(j) = jump.filter(|j| j.focus)
+                && ui.ctx().memory(|m| m.top_modal_layer().is_some())
+            {
+                doc.jump = Some(j);
             }
             // Ctrl+click goes to the definition of what was clicked.
             if output.response.response.clicked() && ui.input(|i| i.modifiers.command) {
@@ -344,6 +373,7 @@ pub fn show(ui: &mut Ui, doc: &mut Document, hl: &mut Highlighter, theme: &Theme
 
             // --- squiggles under diagnostic ranges ---------------------------
             let text_painter = ui.painter_at(output.text_clip_rect.intersect(ui.clip_rect()));
+            find::paint_matches(&text_painter, doc, &index, galley, origin, char_w, theme.dark);
             let mut hit_boxes: Vec<(Rect, usize)> = Vec::new();
             for (di, d) in doc.diagnostics.iter().enumerate() {
                 for rect in diagnostic_rects(&doc.text, &index, galley, d, char_w) {
@@ -799,6 +829,18 @@ fn diagnostic_rects(
             start = text[..start].char_indices().last().map_or(0, |(i, _)| i);
         }
     }
+    range_rects(text, index, galley, start, end, char_w)
+}
+
+/// Galley-relative rectangles (one per line) covering bytes `start..end`.
+fn range_rects(
+    text: &str,
+    index: &LineIndex,
+    galley: &Galley,
+    start: usize,
+    end: usize,
+    char_w: f32,
+) -> Vec<Rect> {
     let first = index.line_of(start);
     let last = index.line_of(end.saturating_sub(1).max(start));
     let mut rects = Vec::new();

@@ -3,6 +3,7 @@
 
 mod clangd;
 mod configure;
+mod search_ui;
 #[cfg(test)]
 mod tests;
 mod ui;
@@ -37,6 +38,8 @@ use crate::symbols::{self, ProjectSymbols};
 use crate::toolchain::Toolchain;
 
 const LOG_LIMIT: usize = 2000;
+/// Files are saved this long after the last edit.
+const AUTOSAVE: Duration = Duration::from_millis(1000);
 
 const SAVE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::S);
 const CLOSE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::W);
@@ -47,6 +50,12 @@ const REINDENT_ALT: KeyboardShortcut =
     KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::L);
 const REINDENT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::L);
 const TOGGLE_COMMENT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Slash);
+const FIND: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::F);
+const REPLACE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::R);
+const FIND_IN_PROJECT: KeyboardShortcut =
+    KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::F);
+const REPLACE_IN_PROJECT: KeyboardShortcut =
+    KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::R);
 const GOTO_DEFINITION: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::B);
 /// Back/Forward, IntelliJ style: Ctrl+Alt+arrows (⌥⌘ on macOS) and ⌘[ / ⌘].
 /// GNOME takes Ctrl+Alt+arrows for workspaces, so Linux also gets Alt+arrows
@@ -95,6 +104,10 @@ pub struct App {
     show_log: bool,
     confirm_close: Option<DocId>,
     confirm_quit: bool,
+    /// The last text searched for (find bars and project search).
+    last_query: String,
+    /// The Find in Project modal, while open.
+    project_search: Option<search_ui::ProjectSearch>,
     /// Project to open once the user decided about unsaved changes.
     confirm_switch: Option<PathBuf>,
     allow_quit: bool,
@@ -180,6 +193,8 @@ impl App {
             show_log: false,
             confirm_close: None,
             confirm_quit: false,
+            last_query: String::new(),
+            project_search: None,
             confirm_switch: None,
             allow_quit: false,
             history,
@@ -309,10 +324,10 @@ impl App {
         }
     }
 
-    /// Open another project, asking first if files have unsaved changes
-    /// (opening a project closes all tabs).
+    /// Open another project, saving first (opening a project closes all
+    /// tabs); asks only if a save fails.
     fn request_open_project(&mut self, dir: PathBuf) {
-        if self.any_dirty() {
+        if !self.save_all() {
             self.confirm_switch = Some(dir);
         } else {
             self.open_project(dir);
@@ -389,7 +404,9 @@ impl App {
     fn go_to_definition(&mut self, from: NavPos, path: &Path, pos: LspPos) {
         let target = |text: &str| Jump {
             cursor: char_index(text, LineIndex::new(text).byte_of(text, pos)),
+            anchor: None,
             scroll: None,
+            focus: true,
         };
         if self.go_to(path, target) {
             self.nav.jumped(from);
@@ -409,7 +426,9 @@ impl App {
         if let Some(to) = to {
             self.go_to(&to.path, |text| Jump {
                 cursor: to.cursor.min(text.chars().count()),
+                anchor: None,
                 scroll: Some(to.scroll),
+                focus: true,
             });
         }
     }
@@ -419,13 +438,20 @@ impl App {
     }
 
     fn save_doc(&mut self, id: DocId) -> bool {
+        self.write_doc(id, true)
+    }
+
+    /// Save `id`; `announce` puts "saved …" in the status bar (not for autosave).
+    fn write_doc(&mut self, id: DocId, announce: bool) -> bool {
         let root = self.root().map(Path::to_path_buf);
         let Some(doc) = self.docs.get_mut(&id) else {
             return false;
         };
         match doc.save() {
             Ok(()) => {
-                self.status = format!("saved {}", doc.path.display());
+                if announce {
+                    self.status = format!("saved {}", doc.path.display());
+                }
                 if doc.is_c_like()
                     && let Some(lsp) = self.lsp.as_mut()
                 {
@@ -470,16 +496,37 @@ impl App {
         self.forget_doc(id);
     }
 
+    /// Save files `AUTOSAVE` after their last edit. A failed save retries
+    /// after another `AUTOSAVE`.
+    fn autosave(&mut self) {
+        let mut due = Vec::new();
+        let mut wait: Option<Duration> = None;
+        for doc in self.docs.values().filter(|d| d.dirty && !d.read_only) {
+            match AUTOSAVE.checked_sub(doc.last_edit.elapsed()) {
+                Some(left) if !left.is_zero() => wait = Some(wait.map_or(left, |w| w.min(left))),
+                _ => due.push(doc.id),
+            }
+        }
+        for id in due {
+            if !self.write_doc(id, false)
+                && let Some(doc) = self.docs.get_mut(&id)
+            {
+                doc.last_edit = std::time::Instant::now();
+                wait = Some(AUTOSAVE);
+            }
+        }
+        if let Some(wait) = wait {
+            self.ctx.request_repaint_after(wait);
+        }
+    }
+
+    /// Close a tab, saving it first; asks only if the save fails.
     fn request_close(&mut self, id: DocId) {
-        if self.docs.get(&id).is_some_and(|d| d.dirty) {
+        if self.docs.get(&id).is_some_and(|d| d.dirty) && !self.save_doc(id) {
             self.confirm_close = Some(id);
         } else {
             self.close_doc(id);
         }
-    }
-
-    fn any_dirty(&self) -> bool {
-        self.docs.values().any(|d| d.dirty)
     }
 
     // -------------------------------------------------------------------- ui
@@ -503,6 +550,19 @@ impl App {
         }
         if ctx.input_mut(|i| i.consume_shortcut(&TOGGLE_COMMENT)) {
             self.request_toggle_comment();
+        }
+        // The Shift variants first: `consume_shortcut` allows extra Shift.
+        if ctx.input_mut(|i| i.consume_shortcut(&FIND_IN_PROJECT)) {
+            self.open_project_search(false);
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&REPLACE_IN_PROJECT)) {
+            self.open_project_search(true);
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&FIND)) {
+            self.request_find(false);
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&REPLACE)) {
+            self.request_find(true);
         }
         if ctx.input_mut(|i| i.consume_shortcut(&GOTO_DEFINITION)) {
             self.request_goto_definition();
@@ -534,6 +594,15 @@ impl App {
             && let Some(doc) = self.docs.get_mut(&id)
         {
             doc.pending_reindent = true;
+        }
+    }
+
+    /// Open the active editor's find bar (`replace`: with the replace row).
+    fn request_find(&mut self, replace: bool) {
+        if let Some(id) = self.active_doc()
+            && let Some(doc) = self.docs.get_mut(&id)
+        {
+            doc.pending_find = Some(replace);
         }
     }
 
@@ -574,14 +643,17 @@ impl eframe::App for App {
         self.poll_lsp();
         self.poll_job();
         self.poll_symbols();
+        self.poll_project_search();
         if self.project.as_mut().is_some_and(Project::poll_changes) {
             self.scan_symbols();
         }
         self.flush_changes();
         self.release_held_diagnostics();
         self.shortcuts(&ctx);
+        self.autosave();
 
-        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_quit && self.any_dirty() {
+        // Quitting saves everything; asks only if a save fails.
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_quit && !self.save_all() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.confirm_quit = true;
         }
@@ -623,7 +695,8 @@ impl eframe::App for App {
                     hl: &mut self.hl,
                     theme: &self.theme,
                     closed: Vec::new(),
-                    confirm_close: &mut self.confirm_close,
+                    close_requests: Vec::new(),
+                    last_query: &mut self.last_query,
                 };
                 DockArea::new(&mut self.dock)
                     .show_close_buttons(true)
@@ -631,14 +704,19 @@ impl eframe::App for App {
                     .show_leaf_collapse_buttons(false)
                     .show_inside(ui, &mut viewer);
                 let closed = std::mem::take(&mut viewer.closed);
+                let close_requests = std::mem::take(&mut viewer.close_requests);
                 for id in closed {
                     self.forget_doc(id);
+                }
+                for id in close_requests {
+                    self.request_close(id);
                 }
             });
 
         self.request_completion();
         self.request_definition();
         self.request_signature();
+        self.project_search_modal(&ctx);
         self.dialogs(&ctx);
         self.maybe_screenshot(&ctx);
     }
