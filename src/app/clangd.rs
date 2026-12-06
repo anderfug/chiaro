@@ -199,8 +199,8 @@ impl App {
         self.completion_req = Some((id, doc.id));
     }
 
-    /// Send the go-to-definition request an editor asked for (Ctrl+B or
-    /// Ctrl+click). One at a time; asking again meanwhile does nothing.
+    /// Send the go-to-definition request an editor asked for (Ctrl+B). One at
+    /// a time; asking again meanwhile does nothing.
     pub(super) fn request_definition(&mut self) {
         let Some(id) = self
             .docs

@@ -98,7 +98,7 @@ testproject/        the user's own projects for real-world checks (git-ignored; 
 | Smart indentation, `{`+Enter auto-close, reindent (⌘/Ctrl+L, ⌘/Ctrl+Shift+L), toggle comment (⌘/Ctrl+/) | ✅ |
 | Completion: ghost text + list, Tab accepts, Ctrl+Space, `.`/`->`/`#include` paths; project symbols first | ✅ verified on `testproject/pico2-blink` |
 | Signature help: parameter hint popup with doxygen docs | ✅ verified on `testproject/pico2-blink` |
-| Go to definition (Ctrl+B / Ctrl+click), Back/Forward, read-only external files | ✅ verified on `testproject/pico2-blink` (`gpio_put` → pico-sdk `gpio.h`) |
+| Go to definition (Ctrl+B), Back/Forward, read-only external files | ✅ verified on `testproject/pico2-blink` (`gpio_put` → pico-sdk `gpio.h`) |
 | Theme in `config.toml`, Open Recent, last project reopens | ✅ |
 | Intel macOS build | ⏳ cfg-gated; not yet built on a real Mac |
 
@@ -209,7 +209,7 @@ Dev hooks for scripted checks:
 - **Project search** (`app/search_ui.rs`, `search.rs`): no index; each query change starts a fresh walk (`project::walker`, files > 1 MB, binary or non-UTF-8 skipped) on a thread, open docs searched in their buffers, capped at `MAX_HITS`. Replace All first counts everything (uncapped, synchronously), asks, then edits open buffers (autosave writes them) and rewrites closed files directly. egui keeps last frame's modal layer for one more frame and drops focus behind it, so a focusing jump made from the modal is re-applied the next frame.
 - **Read-only docs** (outside the project root, set in `open_file`): TextEdit gets a `&mut &str`, so cursor, selection and copy work but nothing edits. Our key handlers and completion are skipped. egui paints no cursor for an immutable buffer, so the editor draws it (Ctrl+B needs to see where it is). `Document::save` refuses them. They get `Theme::read_only_bg` (yellow tint) as the editor fill and, via `TabViewer::tab_style_override`, on their tab.
 - **Jumps:** `Document::jump` is applied by the editor on its next frame: cursor (and `anchor` selection) set before `TextEdit::show`, focus requested if `focus`. A focusing jump centres it instantly (`scroll_to_rect_animation` with `ScrollAnimation::none()`; plain `scroll_to_rect` animates); Back/Forward restore the exact `ScrollArea::scroll_offset`. kittest steps 0.25 s by default, which hides animations: the scroll test uses `with_step_dt(1/60)`. The editor records `Document::scroll` every frame for `NavPos`.
-- **Navigation keys** are consumed in `App::shortcuts` before the editor runs. `matches_logically` allows extra Alt, so Ctrl+Alt+arrow comes before Alt+arrow in `BACK`/`FORWARD`. GNOME takes Ctrl+Alt+arrows for workspaces (hence Alt+arrows), and macOS skips ⌥+arrows (word moves). Ctrl+click is `response.clicked()` with `modifiers.command`. In kittest, hold the modifier with `Event::ModifiersChanged` across the press/release frames.
+- **Navigation keys** are consumed in `App::shortcuts` before the editor runs. `matches_logically` allows extra Alt, so Ctrl+Alt+arrow comes before Alt+arrow in `BACK`/`FORWARD`. GNOME takes Ctrl+Alt+arrows for workspaces (hence Alt+arrows), and macOS skips ⌥+arrows (word moves).
 - **Parameter hint:** a non-interactive `Area` above the cursor (below if the completion list flipped above).
 
 ### clangd / LSP

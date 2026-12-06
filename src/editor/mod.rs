@@ -280,10 +280,6 @@ pub fn show(
             {
                 doc.jump = Some(j);
             }
-            // Ctrl+click goes to the definition of what was clicked.
-            if output.response.response.clicked() && ui.input(|i| i.modifiers.command) {
-                doc.definition_wanted = true;
-            }
             let cursor_in_view = output
                 .text_clip_rect
                 .intersect(ui.clip_rect())

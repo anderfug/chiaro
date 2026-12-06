@@ -63,7 +63,7 @@ pub struct Document {
     names_cache: Option<(u64, Arc<HashSet<String>>)>,
     /// Outside the project (SDK/libc headers reached by Ctrl+B): not editable.
     pub read_only: bool,
-    /// Go to definition at the cursor wanted (Ctrl+B / Ctrl+click); sent by `App`.
+    /// Go to definition at the cursor wanted (Ctrl+B); sent by `App`.
     pub definition_wanted: bool,
     /// A cursor move for the editor to apply on its next frame.
     pub jump: Option<Jump>,

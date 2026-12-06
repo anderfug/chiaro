@@ -64,7 +64,7 @@ If a project has no `compile_commands.json` yet, a banner offers to generate it,
 | ⌘/Ctrl+F, ⌘/Ctrl+R | Find, replace in file |
 | ⌘/Ctrl+Shift+F, ⌘/Ctrl+Shift+R | Find, replace in project |
 | Ctrl+Space, Tab | Show completions, accept |
-| ⌘/Ctrl+B, ⌘/Ctrl+click | Go to definition |
+| ⌘/Ctrl+B | Go to definition |
 | Alt+← / Alt+→ (macOS: ⌘[ / ⌘]) | Back / Forward |
 
 ## Configuration

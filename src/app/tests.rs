@@ -806,49 +806,6 @@ fn same_file_jump_scrolls_and_back_restores_the_view() {
 }
 
 #[test]
-fn ctrl_click_goes_to_the_definition() {
-    let pt = "#pragma once\ntypedef struct { int x; } point_t;\n";
-    let demo = "#include \"pt.h\"\npoint_t origin;\n";
-    let Some((_dir, mut harness)) =
-        clangd_app("goto-click", &[("src/pt.h", pt), ("src/demo.c", demo)])
-    else {
-        return;
-    };
-    wait_ready(&mut harness);
-    // Line 2, column 3: inside `point_t`.
-    let editor = harness.get_by_role(Role::MultilineTextInput).rect();
-    let font = egui::FontId::monospace(Config::default().font_size);
-    let (row_h, char_w) = harness
-        .ctx
-        .fonts_mut(|f| (f.row_height(&font), f.glyph_width(&font, '0')));
-    let gutter_w = 3.0 * char_w + 22.0;
-    let pos = egui::pos2(
-        editor.left() + gutter_w + 2.5 * char_w,
-        editor.top() + 4.0 + 1.5 * row_h,
-    );
-    harness.hover_at(pos);
-    harness.run_steps(1);
-    // Hold Ctrl over the press and release frames.
-    harness.event(egui::Event::ModifiersChanged(Modifiers::COMMAND));
-    for pressed in [true, false] {
-        harness.event(egui::Event::PointerButton {
-            pos,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: Modifiers::COMMAND,
-        });
-        harness.run_steps(1);
-    }
-    harness.event(egui::Event::ModifiersChanged(Modifiers::NONE));
-    assert!(
-        step_until(&mut harness, 20, |h| h.state().docs.len() == 2),
-        "pt.h opens"
-    );
-    harness.run_steps(2);
-    assert_eq!(active(&mut harness).0, "pt.h");
-}
-
-#[test]
 fn definitions_outside_the_project_open_read_only() {
     let demo = "#include <stdio.h>\nint main(void) {\n  printf(\"hi\");\n}\n";
     let Some((_dir, mut harness)) = clangd_app("goto-external", &[("src/demo.c", demo)]) else {
