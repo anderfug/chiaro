@@ -23,22 +23,37 @@ pub(super) enum TreeAction {
 /// What New File creates.
 #[derive(Clone, Copy, PartialEq)]
 enum FileType {
-    /// `led.h` with an include guard, and `led.c` including it.
-    Pair,
-    Header,
-    Source,
+    /// `led.h` with an include guard, and `led.c` including it (C++:
+    /// `led.hpp` and `led.cpp`).
+    Pair(Lang),
+    Header(Lang),
+    Source(Lang),
     /// Exactly the name typed, empty.
     Other,
 }
 
+/// Extensions a typed name may carry; the C types drop them.
+const C_EXTS: &[&str] = &["c", "h", "cpp", "hpp", "cc", "cxx", "hh", "hxx"];
+
 impl FileType {
-    const ALL: [Self; 4] = [Self::Pair, Self::Header, Self::Source, Self::Other];
+    const ALL: [Self; 7] = [
+        Self::Pair(Lang::C),
+        Self::Pair(Lang::Cpp),
+        Self::Header(Lang::C),
+        Self::Header(Lang::Cpp),
+        Self::Source(Lang::C),
+        Self::Source(Lang::Cpp),
+        Self::Other,
+    ];
 
     fn label(self) -> &'static str {
         match self {
-            Self::Pair => "C file + header",
-            Self::Header => "Header file",
-            Self::Source => "C file",
+            Self::Pair(Lang::C) => "C file + header",
+            Self::Pair(Lang::Cpp) => "C++ file + header",
+            Self::Header(Lang::C) => "C header",
+            Self::Header(Lang::Cpp) => "C++ header",
+            Self::Source(Lang::C) => "C file",
+            Self::Source(Lang::Cpp) => "C++ file",
             Self::Other => "Other file",
         }
     }
@@ -51,26 +66,31 @@ impl FileType {
     }
 
     /// The files to create for `input` (relative names and contents),
-    /// header first. Empty if there's no name. A typed `.c`/`.h` is dropped
-    /// for the C types.
+    /// header first. Empty if there's no name. A typed `.c`/`.h`/`.cpp`/…
+    /// is dropped for the C types.
     fn files(self, input: &str) -> Vec<(String, String)> {
         let input = input.trim();
-        if self == Self::Other {
-            return vec![(input.to_owned(), String::new())];
-        }
-        let base = input
-            .strip_suffix(".c")
-            .or_else(|| input.strip_suffix(".h"))
-            .unwrap_or(input);
+        let lang = match self {
+            Self::Other => return vec![(input.to_owned(), String::new())],
+            Self::Pair(l) | Self::Header(l) | Self::Source(l) => l,
+        };
+        let base = match input.rsplit_once('.') {
+            Some((base, ext)) if C_EXTS.contains(&ext) => base,
+            _ => input,
+        };
         if base.is_empty() || base.ends_with('/') {
             return Vec::new();
         }
-        let (h, c) = (format!("{base}.h"), format!("{base}.c"));
+        let (src_ext, hdr_ext) = match lang {
+            Lang::C => ("c", "h"),
+            Lang::Cpp => ("cpp", "hpp"),
+        };
+        let (h, c) = (format!("{base}.{hdr_ext}"), format!("{base}.{src_ext}"));
         let h_name = h.rsplit('/').next().unwrap_or(&h).to_owned();
         let header = project::header_text(&h_name);
         match self {
-            Self::Pair => vec![(h, header), (c, project::source_text(Some(&h_name)))],
-            Self::Header => vec![(h, header)],
+            Self::Pair(_) => vec![(h, header), (c, project::source_text(Some(&h_name)))],
+            Self::Header(_) => vec![(h, header)],
             _ => vec![(c, project::source_text(None))],
         }
     }
@@ -144,7 +164,8 @@ impl App {
                 self.file_dialog = Some(FileDialog::new(
                     Kind::NewFile {
                         dir,
-                        ty: FileType::Pair,
+                        // The project's own language first.
+                        ty: FileType::Pair(if self.cpp_project { Lang::Cpp } else { Lang::C }),
                     },
                     String::new(),
                     (0, 0),
@@ -286,15 +307,15 @@ impl App {
             {
                 lsp.did_close(&doc.uri);
             }
-            doc.set_path(new);
+            doc.set_path(new, self.cpp_project);
             doc.set_diagnostics(Vec::new(), Duration::ZERO);
             doc.built = false;
-            if doc.is_c_like()
+            if let Some(lang) = doc.lang
                 && let Some(lsp) = self.lsp.as_mut()
             {
                 doc.version += 1;
                 doc.lsp_pending = false;
-                lsp.did_open(&doc.uri, doc.version, &doc.text);
+                lsp.did_open(&doc.uri, lang, doc.version, &doc.text);
             }
         }
         self.files_changed(Some(to));
@@ -459,17 +480,35 @@ mod tests {
         let names = |ty: FileType, input| -> Vec<String> {
             ty.files(input).into_iter().map(|(n, _)| n).collect()
         };
-        assert_eq!(names(FileType::Pair, "led"), ["led.h", "led.c"]);
-        assert_eq!(names(FileType::Pair, " led.c "), ["led.h", "led.c"]);
-        assert_eq!(names(FileType::Header, "drivers/led.h"), ["drivers/led.h"]);
-        assert_eq!(names(FileType::Source, "led"), ["led.c"]);
+        let (c, cpp) = (Lang::C, Lang::Cpp);
+        assert_eq!(names(FileType::Pair(c), "led"), ["led.h", "led.c"]);
+        assert_eq!(names(FileType::Pair(c), " led.c "), ["led.h", "led.c"]);
+        assert_eq!(
+            names(FileType::Header(c), "drivers/led.h"),
+            ["drivers/led.h"]
+        );
+        assert_eq!(names(FileType::Source(c), "led"), ["led.c"]);
+        assert_eq!(
+            names(FileType::Pair(cpp), "led.cpp"),
+            ["led.hpp", "led.cpp"]
+        );
+        assert_eq!(names(FileType::Header(cpp), "led"), ["led.hpp"]);
+        assert_eq!(names(FileType::Source(cpp), "led.h"), ["led.cpp"]);
         assert_eq!(names(FileType::Other, "notes.txt"), ["notes.txt"]);
-        assert!(names(FileType::Pair, ".c").is_empty());
-        assert!(names(FileType::Pair, "drivers/").is_empty());
+        assert_eq!(
+            names(FileType::Source(c), "v1.2"),
+            ["v1.2.c"],
+            "not a C extension"
+        );
+        assert!(names(FileType::Pair(c), ".c").is_empty());
+        assert!(names(FileType::Pair(c), "drivers/").is_empty());
         // The include uses the header's own name, not its folder.
-        let pair = FileType::Pair.files("drivers/led");
+        let pair = FileType::Pair(c).files("drivers/led");
         assert!(pair[0].1.starts_with("#ifndef LED_H"));
         assert_eq!(pair[1].1, "#include \"led.h\"\n\n");
+        let pair = FileType::Pair(cpp).files("led");
+        assert!(pair[0].1.starts_with("#ifndef LED_HPP\n#define LED_HPP\n"));
+        assert_eq!(pair[1].1, "#include \"led.hpp\"\n\n");
     }
 
     #[test]

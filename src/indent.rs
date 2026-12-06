@@ -565,7 +565,11 @@ pub fn reindent(text: &str, sel: (usize, usize), tab_width: usize) -> Edit {
                     let starts_close = body.starts_with('}');
                     let is_label = matches!(first_word(body), "case" | "default");
                     let mut level = info.brace_depth;
-                    if starts_close {
+                    // C++ `public:` sits at the level of its `class`.
+                    let word = first_word(body);
+                    let is_access = matches!(word, "public" | "private" | "protected")
+                        && body[word.len()..].trim_start().starts_with(':');
+                    if starts_close || is_access {
                         level = level.saturating_sub(1);
                     }
                     if info.in_case && !starts_close && !is_label {
@@ -775,6 +779,14 @@ mod tests {
 
     fn reindent_all(src: &str) -> String {
         reindent(src, (0, 0), 4).text
+    }
+
+    #[test]
+    fn reindent_cpp_class() {
+        let messy = "namespace hw {\nclass Led : public Pin {\n  public:\nexplicit Led(int pin) : pin_(pin) {}\nvoid toggle() {\nif (on)\noff();\n}\nprivate:\nint pin_;\n};\n}\n";
+        let want = "namespace hw {\n    class Led : public Pin {\n    public:\n        explicit Led(int pin) : pin_(pin) {}\n        void toggle() {\n            if (on)\n                off();\n        }\n    private:\n        int pin_;\n    };\n}\n";
+        assert_eq!(reindent_all(messy), want);
+        assert_eq!(reindent_all(want), want);
     }
 
     #[test]

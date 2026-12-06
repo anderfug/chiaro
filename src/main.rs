@@ -9,6 +9,7 @@ mod editor;
 mod highlight;
 mod history;
 mod indent;
+mod lang;
 mod lsp;
 mod makedb;
 mod navigation;

@@ -10,6 +10,7 @@ use egui::text::LayoutJob;
 
 use crate::diagnostics::{Diagnostic, LineIndex, Severity};
 use crate::highlight::{self, Highlighter, Theme};
+use crate::lang::Lang;
 use crate::lsp::path_to_uri;
 
 pub type DocId = u64;
@@ -20,6 +21,8 @@ pub struct Document {
     /// Canonical path, used to match server URIs back to this document.
     pub canonical: PathBuf,
     pub uri: String,
+    /// C or C++ (highlighting, clangd); `None` for other files.
+    pub lang: Option<Lang>,
     pub text: String,
     saved_hash: u64,
     pub dirty: bool,
@@ -97,13 +100,15 @@ fn hash_str(s: &str) -> u64 {
 }
 
 impl Document {
-    pub fn open(id: DocId, path: &Path) -> std::io::Result<Self> {
+    /// Open `path`; `cpp_project` decides the language of `.h` files.
+    pub fn open(id: DocId, path: &Path, cpp_project: bool) -> std::io::Result<Self> {
         let text = String::from_utf8_lossy(&std::fs::read(path)?).into_owned();
         let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         Ok(Self {
             id,
             path: path.to_path_buf(),
             uri: path_to_uri(&canonical),
+            lang: Lang::of(path, cpp_project),
             canonical,
             saved_hash: hash_str(&text),
             text,
@@ -136,9 +141,10 @@ impl Document {
     }
 
     /// The file was renamed or moved to `path`.
-    pub fn set_path(&mut self, path: PathBuf) {
+    pub fn set_path(&mut self, path: PathBuf, cpp_project: bool) {
         self.canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
         self.uri = path_to_uri(&self.canonical);
+        self.lang = Lang::of(&path, cpp_project);
         self.path = path;
     }
 
@@ -151,14 +157,7 @@ impl Document {
 
     /// Is this a file clangd should see?
     pub fn is_c_like(&self) -> bool {
-        matches!(
-            self.path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(str::to_ascii_lowercase)
-                .as_deref(),
-            Some("c" | "h" | "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "inc")
-        )
+        self.lang.is_some()
     }
 
     /// Names declared in the current (possibly unsaved) text.
@@ -167,7 +166,8 @@ impl Document {
         match &self.names_cache {
             Some((h, names)) if *h == hash => names.clone(),
             _ => {
-                let names = Arc::new(crate::symbols::declared_names(&self.text));
+                let lang = self.lang.unwrap_or(Lang::C);
+                let names = Arc::new(crate::symbols::declared_names(&self.text, lang));
                 self.names_cache = Some((hash, names.clone()));
                 names
             }
@@ -257,18 +257,16 @@ impl Document {
         theme: &Theme,
     ) -> Arc<LayoutJob> {
         // The palette is part of the key so a dark/light switch re-highlights.
-        let key = hash_str(text) ^ u64::from(theme.dark);
+        // So is the language (`.h` files switch when the build changes).
+        let key =
+            hash_str(text) ^ u64::from(theme.dark) ^ (u64::from(self.lang == Some(Lang::Cpp)) << 1);
         if let Some((k, g, job)) = &self.layout_cache
             && *k == key
             && *g == self.diag_gen
         {
             return job.clone();
         }
-        let spans = if self.is_c_like() {
-            hl.spans(text)
-        } else {
-            Vec::new()
-        };
+        let spans = self.lang.map_or_else(Vec::new, |lang| hl.spans(text, lang));
         let index = LineIndex::new(text);
         let mut tinted: Vec<std::ops::Range<usize>> = self
             .diagnostics
@@ -315,7 +313,7 @@ mod tests {
     fn new_diagnostics_wait_fixed_ones_go_at_once() {
         let dir = crate::testutil::TempDir::new("doc");
         let path = dir.write("a.c", "int x;\n");
-        let mut doc = Document::open(1, &path).unwrap();
+        let mut doc = Document::open(1, &path, false).unwrap();
         let hold = Duration::from_secs(60);
 
         // Freshly opened (not dirty): shown immediately.

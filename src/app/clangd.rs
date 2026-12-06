@@ -67,10 +67,11 @@ impl App {
         self.log_line(format!("starting {} {}", clangd.display(), args.join(" ")));
         match LspClient::start(&clangd, &args, &root, self.wake()) {
             Ok(mut client) => {
-                for doc in self.docs.values_mut().filter(|d| d.is_c_like()) {
+                for doc in self.docs.values_mut() {
+                    let Some(lang) = doc.lang else { continue };
                     doc.version += 1;
                     doc.lsp_pending = false;
-                    client.did_open(&doc.uri, doc.version, &doc.text);
+                    client.did_open(&doc.uri, lang, doc.version, &doc.text);
                     doc.built = false;
                 }
                 self.lsp = Some(client);

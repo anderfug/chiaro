@@ -9,17 +9,20 @@ use std::path::{Path, PathBuf};
 
 use tree_sitter::{Node, Parser};
 
+use crate::lang::Lang;
+
 /// Files bigger than this are skipped by [`scan`] (generated tables etc.).
 const MAX_FILE_SIZE: u64 = 1 << 20;
 
-/// Every name declared in `text` (C source or header).
-pub fn declared_names(text: &str) -> HashSet<String> {
+/// Every name declared in `text` (C or C++ source or header).
+pub fn declared_names(text: &str, lang: Lang) -> HashSet<String> {
     let mut names = HashSet::new();
     let mut parser = Parser::new();
-    if parser
-        .set_language(&tree_sitter_c::LANGUAGE.into())
-        .is_err()
-    {
+    let language = match lang {
+        Lang::C => tree_sitter_c::LANGUAGE,
+        Lang::Cpp => tree_sitter_cpp::LANGUAGE,
+    };
+    if parser.set_language(&language.into()).is_err() {
         return names;
     }
     let Some(tree) = parser.parse(text, None) else {
@@ -53,7 +56,10 @@ pub fn declared_names(text: &str) -> HashSet<String> {
             | "enum_specifier"
             | "enumerator"
             | "preproc_def"
-            | "preproc_function_def" => {
+            | "preproc_function_def"
+            | "class_specifier"
+            | "namespace_definition"
+            | "alias_declaration" => {
                 if let Some(name) = node.child_by_field_name("name") {
                     add(name);
                 }
@@ -71,29 +77,30 @@ pub fn declared_names(text: &str) -> HashSet<String> {
     }
 }
 
-/// The identifier a declarator declares: `*f(int)` → `f`, `a[3] = {..}` → `a`.
+/// The identifier a declarator declares: `*f(int)` → `f`, `a[3] = {..}` → `a`,
+/// `&r` → `r`, `Led::on()` → `on`.
 fn innermost(mut node: Node) -> Option<Node> {
     loop {
         match node.kind() {
             "identifier" | "field_identifier" | "type_identifier" => return Some(node),
-            "parenthesized_declarator" => node = node.named_child(0)?,
+            "parenthesized_declarator" | "reference_declarator" => node = node.named_child(0)?,
+            "qualified_identifier" => node = node.child_by_field_name("name")?,
             _ => node = node.child_by_field_name("declarator")?,
         }
     }
 }
 
-/// Declared names of every `.c`/`.h` file under `root`, keyed by canonical
+/// Declared names of every C/C++ file under `root`, keyed by canonical
 /// path. Skips what the file tree hides (`.gitignore`, dotfiles, build
-/// output).
-pub fn scan(root: &Path) -> HashMap<PathBuf, HashSet<String>> {
+/// output). `cpp_project` decides how `.h` files are parsed.
+pub fn scan(root: &Path, cpp_project: bool) -> HashMap<PathBuf, HashSet<String>> {
     let mut files = HashMap::new();
     for entry in crate::project::walker(root).build().flatten() {
         let path = entry.path();
-        let is_c = matches!(
-            path.extension().and_then(|e| e.to_str()),
-            Some("c" | "h" | "C" | "H")
-        );
-        if !is_c || entry.metadata().map_or(true, |m| m.len() > MAX_FILE_SIZE) {
+        let Some(lang) = Lang::of(path, cpp_project) else {
+            continue;
+        };
+        if entry.metadata().map_or(true, |m| m.len() > MAX_FILE_SIZE) {
             continue;
         }
         let Ok(bytes) = std::fs::read(path) else {
@@ -101,7 +108,7 @@ pub fn scan(root: &Path) -> HashMap<PathBuf, HashSet<String>> {
         };
         let text = String::from_utf8_lossy(&bytes);
         let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        files.insert(canonical, declared_names(&text));
+        files.insert(canonical, declared_names(&text, lang));
     }
     files
 }
@@ -149,7 +156,7 @@ static int add(int a, int b) {
     return sum;
 }
 "#;
-        let names = declared_names(src);
+        let names = declared_names(src, Lang::C);
         for want in [
             "LED_PIN",
             "MAX",
@@ -183,12 +190,40 @@ static int add(int a, int b) {
     }
 
     #[test]
+    fn finds_cpp_declarations() {
+        let src = r#"
+namespace hw {
+class Led : public Pin {
+public:
+    explicit Led(int pin);
+    void toggle();
+    int &level(int &out);
+private:
+    int pin_;
+};
+using LedPtr = Led *;
+}
+void hw::Led::toggle() { int local = 0; }
+template <typename T> T clamp_to(T v) { return v; }
+"#;
+        let names = declared_names(src, Lang::Cpp);
+        for want in [
+            "hw", "Led", "toggle", "level", "out", "pin_", "LedPtr", "local", "clamp_to", "v",
+        ] {
+            assert!(names.contains(want), "missing {want}: {names:?}");
+        }
+        assert!(!names.contains("Pin"), "a base class is a use");
+    }
+
+    #[test]
     fn scans_project_files_but_not_build_output() {
         let root = crate::testutil::TempDir::new("symbols");
         root.write("src/util.h", "int project_fn(void);\n");
         root.write("build/gen.c", "int generated_fn(void);\n");
         root.write("notes.txt", "int not_c(void);\n");
-        let symbols = ProjectSymbols::new(scan(&root));
+        root.write("src/led.cpp", "int cpp_fn();\n");
+        let symbols = ProjectSymbols::new(scan(&root, false));
+        assert!(symbols.contains("cpp_fn"));
         assert!(symbols.contains("project_fn"));
         assert!(!symbols.contains("generated_fn"));
         assert!(!symbols.contains("not_c"));

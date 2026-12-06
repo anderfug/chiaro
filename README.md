@@ -6,6 +6,7 @@ A small desktop editor for C11 microcontroller projects, mainly the Raspberry Pi
 - Code intelligence from clangd: diagnostics, completion, parameter hints and go to definition.
 - Reads CMake (pico-sdk) and simple Makefile projects to give clangd the right compiler flags.
 - File tree, tabs, syntax highlighting, smart indentation, dark and light themes.
+- C++ files work too: C++ highlighting, and clangd handles them like C. `.h` files count as C++ when the project builds its own C++ sources.
 - No build or flash buttons: you build and flash from your own terminal.
 
 ## Prerequisites
@@ -53,7 +54,7 @@ Build on a Mac: cross-compiling from Linux needs Apple's SDK.
 
 Files are saved automatically a second after you stop typing.
 
-Right-click the file tree to create, rename or delete files and folders (File > New File… works too). Drag an item onto a folder, or onto the project name, to move it; renaming to another path (`src/app/led.c`) moves it as well. Open tabs follow, and deleting is permanent (it asks first). New File creates a C file plus header by default (`led` → `led.h` with an `LED_H` include guard, and `led.c` including it); the dropdown also offers a lone header, a lone C file, or any other file.
+Right-click the file tree to create, rename or delete files and folders (File > New File… works too). Drag an item onto a folder, or onto the project name, to move it; renaming to another path (`src/app/led.c`) moves it as well. Open tabs follow, and deleting is permanent (it asks first). New File creates a C file plus header by default (`led` → `led.h` with an `LED_H` include guard, and `led.c` including it); the dropdown also offers the C++ pair (`led.hpp` + `led.cpp`), lone headers and source files, or any other file.
 
 If a project has no `compile_commands.json` yet, a banner offers to generate it, by running CMake or a `make` dry run.
 

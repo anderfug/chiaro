@@ -636,10 +636,10 @@ impl Tree<'_> {
             response
         } else {
             let is_active = self.active == Some(node.path.as_path());
-            let icon = match node.path.extension().and_then(|e| e.to_str()) {
+            let icon = match Lang::of(&node.path, false) {
                 _ if node.name == "CMakeLists.txt" => "⚙",
-                Some("c" | "h" | "cpp" | "hpp" | "cc") => "📝",
-                _ => "📄",
+                Some(_) => "📝",
+                None => "📄",
             };
             let label = self
                 .errors

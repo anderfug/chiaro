@@ -154,6 +154,7 @@ impl App {
         }
         if ok {
             self.log_line("configure finished; restarting clangd");
+            self.update_cpp_project();
             self.restart_lsp();
         } else {
             self.log_line("configure FAILED (see output above)");

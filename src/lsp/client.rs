@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 
 use super::transport::{Incoming, Transport};
 use crate::diagnostics::Diagnostic;
+use crate::lang::Lang;
 
 pub type RequestId = i64;
 
@@ -128,10 +129,10 @@ impl LspClient {
         let _ = self.transport.outgoing.send(msg);
     }
 
-    pub fn did_open(&mut self, uri: &str, version: i32, text: &str) {
+    pub fn did_open(&mut self, uri: &str, lang: Lang, version: i32, text: &str) {
         self.notify(
             "textDocument/didOpen",
-            json!({"textDocument": {"uri": uri, "languageId": "c", "version": version, "text": text}}),
+            json!({"textDocument": {"uri": uri, "languageId": lang.lsp_id(), "version": version, "text": text}}),
         );
     }
 
@@ -279,7 +280,7 @@ mod tests {
         let uri = path_to_uri(&std::fs::canonicalize(&file).unwrap());
 
         let mut client = LspClient::start(&clangd, &["--log=error".into()], &dir, || {}).unwrap();
-        client.did_open(&uri, 1, bad);
+        client.did_open(&uri, Lang::C, 1, bad);
 
         let wait_for = |client: &mut LspClient, pred: &dyn Fn(&[Diagnostic]) -> bool| -> bool {
             let deadline = Instant::now() + Duration::from_secs(20);

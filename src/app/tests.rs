@@ -1257,3 +1257,40 @@ fn clangd_follows_a_renamed_file() {
         "clangd diagnoses the file under its new name"
     );
 }
+
+// ------------------------------------------------------------- C++
+
+#[test]
+fn cpp_files_are_diagnosed_and_completed() {
+    let demo = "class Led {\npublic:\n  void toggle() { level = !level; }\n  bool level = false;\n};\nint main() {\n  undefined_call();\n  Led led;\n  led";
+    let dir = project("cpp", &[("src/demo.cpp", demo)]);
+    let mut harness = app_on(&dir, &["src/demo.cpp"]);
+    if harness.state().tc.clangd.is_none() {
+        eprintln!("clangd not found; skipping");
+        return;
+    }
+    assert_eq!(the_doc(harness.state()).lang, Some(Lang::Cpp));
+    focus_editor(&mut harness);
+    let diagnosed = |h: &Harness<'_, App>| {
+        the_doc(h.state())
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("undefined_call"))
+    };
+    assert!(step_until(&mut harness, 20, diagnosed), "diagnosed");
+    // The class itself (lines 0-4) parses as C++.
+    let in_class: Vec<_> = the_doc(harness.state())
+        .diagnostics
+        .iter()
+        .filter(|d| d.start.line < 5)
+        .map(|d| d.message.clone())
+        .collect();
+    assert!(in_class.is_empty(), "{in_class:?}");
+
+    type_text(&mut harness, ".");
+    assert!(
+        step_until(&mut harness, 20, |h| suggests(h.state(), "toggle")
+            && suggests(h.state(), "level")),
+        "members after `.`"
+    );
+}

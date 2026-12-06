@@ -7,6 +7,7 @@ User-facing docs live in `README.md`.
 
 A lightweight desktop editor for **C11 microcontroller projects**, mainly the
 **Raspberry Pi Pico** with pico-sdk and CMake (`CMAKE_C_STANDARD 11`), plus simple Makefile projects.
+C++ files are supported too (C++ grammar highlighting, clangd).
 
 - **In scope:**
   - file tree, tabs, highlighting, smart indentation
@@ -61,11 +62,12 @@ src/
                    doxygen \brief summary + \param texts; Trigger
   search.rs        pure text search: find_all, next_match, replace_all; search_project (no index),
                    replace in files on disk
-  symbols.rs       names declared in the project's .c/.h (tree-sitter); background scan
+  symbols.rs       names declared in the project's C/C++ files (tree-sitter); background scan
+  lang.rs          Lang::{C, Cpp} of a path (`.h` follows the project), LSP languageId
   indent.rs        pure smart indent: newline, tab, shift_tab, close_brace, reindent,
                    toggle_comment → Edit;
                    small C lexer `scan()`
-  highlight.rs     tree-sitter-c highlighting → byte spans → egui LayoutJob; Theme palette
+  highlight.rs     tree-sitter-c/-cpp highlighting → byte spans → egui LayoutJob; Theme palette
   undo.rs          pure undo/redo history: text-only steps, typing grouped (1 s, same place)
   diagnostics.rs   Diagnostic, LineIndex (LSP UTF-16 ↔ byte), char/byte helpers
   document.rs      open file: text, dirty (hash), LSP version, layout cache, editor state
@@ -100,6 +102,7 @@ testproject/        the user's own projects for real-world checks (git-ignored; 
 | CMake configure banner; Makefile → compile database (regenerated on Makefile save) | ✅ verified on a real Makefile project |
 | Smart indentation, `{`+Enter auto-close, reindent (⌘/Ctrl+L, ⌘/Ctrl+Shift+L), toggle comment (⌘/Ctrl+/) | ✅ |
 | Completion: ghost text + list, Tab accepts, Ctrl+Space, `.`/`->`/`#include` paths; project symbols first | ✅ verified on `testproject/pico2-blink` |
+| C++: highlighting, symbol scan, clangd, New File types, `public:` reindent | ✅ |
 | Signature help: parameter hint popup with doxygen docs | ✅ verified on `testproject/pico2-blink` |
 | Go to definition (Ctrl+B), Back/Forward, read-only external files | ✅ verified on `testproject/pico2-blink` (`gpio_put` → pico-sdk `gpio.h`) |
 | Theme in `config.toml`, Open Recent, last project reopens | ✅ |
@@ -183,7 +186,8 @@ Dev hooks for scripted checks:
   - `LayoutSection` requires `wrap_indent`.
 - **egui_dock 0.23:** `OnCloseResponse` is at `egui_dock::tab_viewer::OnCloseResponse`. The tab context menu can't show shortcuts; keep the standard one.
 - **Fonts:** egui is built with `monochrome_emoji_fonts`. egui_kittest panics on missing glyphs: `●`, `Ⓒ` and `→` are missing, so use `•`, `📝`, `⚙`, `📄`, `📁`, `⚠`, `✖` and `>`.
-- **tree-sitter-highlight:** for the same node the *later* capture wins, so `EXTRA_QUERY` is appended after the stock C query.
+- **tree-sitter-highlight:** for the same node the *later* capture wins, so `EXTRA_QUERY` is appended after the stock C query. The C++ grammar extends C's and its stock query only adds to the C one (as in its `tree-sitter.json`): the C++ query is C + C++ + `EXTRA_QUERY` + `EXTRA_CPP_QUERY`.
+- **C or C++** (`lang.rs`): by extension; `.h`/`.inc` are C++ only when `App::cpp_project` is set. That comes from the compile database, not CMakeLists (Pico templates say `project(x C CXX ASM)` even for pure C): `makedb::cpp_in_db` looks for C++ sources inside the root, outside the build dir and outside nested git repos, because pico-sdk compiles its own `new_delete.cpp` into every program. It's recomputed on project open and after each configure; open docs' `lang` follows. clangd itself ignores our `languageId` (checked: forcing `"c"` for `.cpp` changes nothing); it goes by file name and compile command.
 
 ### Editor: keys, focus, popups
 - **Key interception:** `TextEdit` reads `ui.input().events`.

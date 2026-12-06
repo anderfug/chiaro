@@ -1,8 +1,9 @@
-//! Syntax highlighting with tree-sitter (C grammar) producing byte spans,
+//! Syntax highlighting with tree-sitter (C or C++ grammar) producing byte spans,
 //! and conversion of spans + diagnostics into an egui `LayoutJob`.
 
 use std::ops::Range;
 
+use crate::lang::Lang;
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Color32, FontFamily, FontId};
 use tree_sitter_highlight::{HighlightConfiguration, HighlightEvent, Highlighter as TsHighlighter};
@@ -48,6 +49,8 @@ const CAPTURES: &[(&str, Kind)] = &[
     ("function.declaration", Kind::Declaration),
     ("delimiter", Kind::Delimiter),
     ("variable", Kind::Plain),
+    // C++ `this`.
+    ("variable.builtin", Kind::Keyword),
 ];
 
 /// Extra patterns appended after the grammar's own query. When several
@@ -69,36 +72,71 @@ const EXTRA_QUERY: &str = r##"
 (null) @constant
 "##;
 
+/// More for C++, appended after the C++ grammar's query (which only adds
+/// to the C one).
+const EXTRA_CPP_QUERY: &str = r##"
+(namespace_identifier) @type
+(auto) @type.builtin
+(call_expression function: (field_expression field: (field_identifier) @function))
+(function_declarator declarator: (qualified_identifier name: (identifier) @function.declaration))
+(function_declarator declarator: (qualified_identifier name: (qualified_identifier name: (identifier) @function.declaration)))
+(call_expression function: (qualified_identifier name: (qualified_identifier name: (identifier) @function)))
+(function_declarator declarator: (field_identifier) @function.declaration)
+(function_declarator declarator: (destructor_name) @function.declaration)
+(function_declarator declarator: (destructor_name (identifier) @function.declaration))
+"##;
+
 pub type Span = (Range<usize>, Kind);
 
 /// Font family of the bundled Hack Bold (registered in `App::new`).
 pub const BOLD_FAMILY: &str = "mono-bold";
 
 pub struct Highlighter {
-    config: HighlightConfiguration,
+    c: HighlightConfiguration,
+    cpp: HighlightConfiguration,
     ts: TsHighlighter,
+}
+
+fn config(language: tree_sitter::Language, name: &str, query: &str) -> HighlightConfiguration {
+    let mut config = HighlightConfiguration::new(language, name, query, "", "")
+        .unwrap_or_else(|e| panic!("invalid {name} highlight query: {e}"));
+    let names: Vec<&str> = CAPTURES.iter().map(|(name, _)| *name).collect();
+    config.configure(&names);
+    config
 }
 
 impl Highlighter {
     pub fn new() -> Self {
-        let query = format!("{}\n{EXTRA_QUERY}", tree_sitter_c::HIGHLIGHT_QUERY);
-        let mut config =
-            HighlightConfiguration::new(tree_sitter_c::LANGUAGE.into(), "c", &query, "", "")
-                .expect("valid C highlight query");
-        let names: Vec<&str> = CAPTURES.iter().map(|(name, _)| *name).collect();
-        config.configure(&names);
+        let c_query = tree_sitter_c::HIGHLIGHT_QUERY;
         Self {
-            config,
+            c: config(
+                tree_sitter_c::LANGUAGE.into(),
+                "c",
+                &format!("{c_query}\n{EXTRA_QUERY}"),
+            ),
+            // The C++ grammar extends C's; its query only adds to the C one.
+            cpp: config(
+                tree_sitter_cpp::LANGUAGE.into(),
+                "cpp",
+                &format!(
+                    "{c_query}\n{}\n{EXTRA_QUERY}\n{EXTRA_CPP_QUERY}",
+                    tree_sitter_cpp::HIGHLIGHT_QUERY
+                ),
+            ),
             ts: TsHighlighter::new(),
         }
     }
 
     /// Non-overlapping, sorted spans covering the highlighted parts of `text`.
-    pub fn spans(&mut self, text: &str) -> Vec<Span> {
+    pub fn spans(&mut self, text: &str, lang: Lang) -> Vec<Span> {
         let mut spans = Vec::new();
+        let config = match lang {
+            Lang::C => &self.c,
+            Lang::Cpp => &self.cpp,
+        };
         let Ok(events) = self
             .ts
-            .highlight(&self.config, text.as_bytes(), None, None, |_| None)
+            .highlight(config, text.as_bytes(), None, None, |_| None)
         else {
             return spans;
         };
@@ -277,7 +315,7 @@ mod tests {
     #[test]
     fn highlights_c_constructs() {
         let text = "#include <stdio.h>\n#define LED 25\n/* hi */\nstatic int f(point_t p) { return printf(\"x\", 'c', 42); }\n";
-        let spans = Highlighter::new().spans(text);
+        let spans = Highlighter::new().spans(text, Lang::C);
         assert_eq!(kind_at(&spans, text, "#include"), Kind::Preproc);
         assert_eq!(kind_at(&spans, text, "<stdio.h>"), Kind::String);
         assert_eq!(kind_at(&spans, text, "#define"), Kind::Preproc);
@@ -295,9 +333,42 @@ mod tests {
     }
 
     #[test]
+    fn highlights_cpp_constructs() {
+        let text = "namespace hw {\nclass Led : public Pin {\npublic:\n  auto on() -> void;\n  ~Led();\n};\n}\nvoid hw::Led::blink(int n) { this->on(); std::printf(\"%d\", n); auto p = nullptr; }\n";
+        let spans = Highlighter::new().spans(text, Lang::Cpp);
+        assert_eq!(kind_at(&spans, text, "namespace"), Kind::Keyword);
+        assert_eq!(kind_at(&spans, text, "class"), Kind::Keyword);
+        assert_eq!(kind_at(&spans, text, "public"), Kind::Keyword);
+        assert_eq!(kind_at(&spans, text, "Led :"), Kind::Type);
+        assert_eq!(kind_at(&spans, text, "on()"), Kind::Declaration);
+        assert_eq!(kind_at(&spans, text, "blink"), Kind::Declaration);
+        assert_eq!(kind_at(&spans, text, "~Led"), Kind::Declaration);
+        assert_eq!(kind_at(&spans, text, "Led();"), Kind::Declaration);
+        assert_eq!(kind_at(&spans, text, "hw::Led::"), Kind::Type);
+        assert_eq!(kind_at(&spans, text, "this"), Kind::Keyword);
+        assert_eq!(kind_at(&spans, text, "on();"), Kind::Function);
+        assert_eq!(kind_at(&spans, text, "printf"), Kind::Function);
+        assert_eq!(kind_at(&spans, text, "nullptr"), Kind::Constant);
+        assert_eq!(kind_at(&spans, text, "auto p"), Kind::BuiltinType);
+        assert_eq!(kind_at(&spans, text, "int n"), Kind::BuiltinType);
+        assert!(spans.windows(2).all(|w| w[0].0.end <= w[1].0.start));
+    }
+
+    #[test]
+    fn c_files_keep_the_c_grammar() {
+        // C++ keywords are plain names in C.
+        let text = "int new = 1;\nint class(int this) { return this; }\nint *p = new int;\n";
+        let spans = Highlighter::new().spans(text, Lang::C);
+        assert_eq!(kind_at(&spans, text, "new"), Kind::Plain);
+        assert_eq!(kind_at(&spans, text, "class"), Kind::Declaration);
+        let cpp = Highlighter::new().spans(text, Lang::Cpp);
+        assert_eq!(kind_at(&cpp, text, "new int"), Kind::Keyword);
+    }
+
+    #[test]
     fn layout_covers_whole_text() {
         let text = "int x; // ø\nfoo();";
-        let spans = Highlighter::new().spans(text);
+        let spans = Highlighter::new().spans(text, Lang::C);
         let theme = Theme {
             font: FontId::monospace(13.0),
             line_height: 18.0,

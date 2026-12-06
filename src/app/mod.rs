@@ -30,6 +30,7 @@ use crate::document::{DocId, Document, Jump};
 use crate::editor;
 use crate::highlight::{self, Highlighter, Theme};
 use crate::history::History;
+use crate::lang::Lang;
 use crate::lsp::client::RequestId;
 use crate::lsp::{LspClient, LspEvent, uri_to_path};
 use crate::navigation::{self, NavPos};
@@ -116,6 +117,8 @@ pub struct App {
     /// Expand the file tree down to this path next frame (a new or moved item).
     reveal: Option<PathBuf>,
     allow_quit: bool,
+    /// The build compiles the project's own C++ sources: `.h` files are C++.
+    cpp_project: bool,
     /// Recently opened projects (`history.toml`).
     history: History,
     status: String,
@@ -203,6 +206,7 @@ impl App {
             confirm_switch: None,
             file_dialog: None,
             reveal: None,
+            cpp_project: false,
             allow_quit: false,
             history,
             status: String::new(),
@@ -273,9 +277,29 @@ impl App {
         self.history.add_recent(&root);
         self.history.save();
         self.project = Some(Project::open(root, self.wake()));
+        self.update_cpp_project();
         self.symbols = ProjectSymbols::default();
         self.scan_symbols();
         self.start_lsp();
+    }
+
+    /// Does the compile database build the project's own C++ sources? Then
+    /// `.h` files are C++. Open documents follow a change (clangd hears of
+    /// it when it restarts, which follows every configure).
+    fn update_cpp_project(&mut self) {
+        let cpp = match (self.root(), self.compile_db_dir(), self.build_dir()) {
+            (Some(root), Some(db), Some(build)) => {
+                crate::makedb::cpp_in_db(&db.join("compile_commands.json"), root, &build)
+            }
+            _ => false,
+        };
+        if cpp != self.cpp_project {
+            self.cpp_project = cpp;
+            for doc in self.docs.values_mut() {
+                doc.lang = Lang::of(&doc.path, cpp);
+            }
+            self.scan_symbols();
+        }
     }
 
     /// (Re)scan the project's declared names on a background thread.
@@ -285,8 +309,9 @@ impl App {
         };
         let (tx, rx) = channel();
         let wake = self.wake();
+        let cpp = self.cpp_project;
         std::thread::spawn(move || {
-            let _ = tx.send(symbols::scan(&root));
+            let _ = tx.send(symbols::scan(&root, cpp));
             wake();
         });
         self.symbols_scan = Some(rx);
@@ -360,15 +385,15 @@ impl App {
             return Some(id);
         }
         let in_project = self.root().is_some_and(|r| canonical.starts_with(r));
-        match Document::open(self.next_id, path) {
+        match Document::open(self.next_id, path, self.cpp_project) {
             Ok(mut doc) => {
                 doc.read_only = !in_project;
                 let id = doc.id;
                 self.next_id += 1;
-                if doc.is_c_like()
+                if let Some(lang) = doc.lang
                     && let Some(lsp) = self.lsp.as_mut()
                 {
-                    lsp.did_open(&doc.uri, doc.version, &doc.text);
+                    lsp.did_open(&doc.uri, lang, doc.version, &doc.text);
                 }
                 self.docs.insert(id, doc);
                 self.dock.push_to_focused_leaf(id);

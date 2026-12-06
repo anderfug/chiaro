@@ -163,6 +163,41 @@ pub fn compilers_in_db(path: &Path) -> Vec<String> {
     compilers
 }
 
+/// Does the compile database `db` build C++ sources of the project itself?
+/// Only files in `root` count, outside `build_dir` and outside nested git
+/// repos (a vendored SDK): pico-sdk compiles its own `new_delete.cpp` into
+/// every program, C or not.
+pub fn cpp_in_db(db: &Path, root: &Path, build_dir: &Path) -> bool {
+    #[derive(Deserialize)]
+    struct Raw {
+        directory: Option<String>,
+        file: String,
+    }
+    let Ok(text) = std::fs::read_to_string(db) else {
+        return false;
+    };
+    let Ok(raw) = serde_json::from_str::<Vec<Raw>>(&text) else {
+        return false;
+    };
+    raw.iter().any(|r| {
+        let file = Path::new(r.directory.as_deref().unwrap_or("")).join(&r.file);
+        crate::lang::Lang::is_cpp_source(&file)
+            && std::fs::canonicalize(&file).is_ok_and(|f| own_file(&f, root, build_dir))
+    })
+}
+
+/// Is `file` the project's own: in `root`, not in `build_dir`, not in a
+/// nested git repo?
+fn own_file(file: &Path, root: &Path, build_dir: &Path) -> bool {
+    if !file.starts_with(root) || file.starts_with(build_dir) {
+        return false;
+    }
+    file.ancestors()
+        .skip(1)
+        .take_while(|d| *d != root)
+        .all(|d| !d.join(".git").exists())
+}
+
 /// Lines with backslash-newline continuations joined.
 fn logical_lines(output: &str) -> Vec<String> {
     let mut lines = Vec::new();
@@ -492,6 +527,33 @@ mkdir -p objects; gcc -c 'with space.c' -o x.o\n";
         for c in ["echo", "ar", "make", "gcc-ar", "ld", "mcc-tool"] {
             assert!(!is_compiler(c), "{c}");
         }
+    }
+
+    #[test]
+    fn cpp_counts_only_the_projects_own_sources() {
+        let dir = TempDir::new("cpp-in-db");
+        let root = std::fs::canonicalize(&*dir).unwrap();
+        let build = root.join("build");
+        let db = dir.join("compile_commands.json");
+        assert!(!cpp_in_db(&db, &root, &build), "no database");
+        let write_db = |files: &[&str]| {
+            let entries: Vec<_> = files
+                .iter()
+                .map(|f| {
+                    dir.write(f, "");
+                    serde_json::json!({"directory": root, "file": f, "arguments": ["c++"]})
+                })
+                .collect();
+            std::fs::write(&db, serde_json::to_string(&entries).unwrap()).unwrap();
+        };
+        write_db(&["src/main.c", "build/gen.cpp", "sdk/lib/new_delete.cpp"]);
+        dir.write("sdk/.git/HEAD", "");
+        assert!(
+            !cpp_in_db(&db, &root, &build),
+            "build output and a submodule"
+        );
+        write_db(&["src/main.c", "src/led.cpp"]);
+        assert!(cpp_in_db(&db, &root, &build));
     }
 
     #[test]
