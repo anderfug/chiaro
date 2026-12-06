@@ -53,7 +53,7 @@ Build on a Mac: cross-compiling from Linux needs Apple's SDK.
 
 Files are saved automatically a second after you stop typing.
 
-Right-click the file tree to create, rename or delete files and folders (File > New File… works too). Drag an item onto a folder, or onto the project name, to move it; renaming to another path (`src/app/led.c`) moves it as well. Open tabs follow, and deleting is permanent (it asks first).
+Right-click the file tree to create, rename or delete files and folders (File > New File… works too). Drag an item onto a folder, or onto the project name, to move it; renaming to another path (`src/app/led.c`) moves it as well. Open tabs follow, and deleting is permanent (it asks first). New File creates a C file plus header by default (`led` → `led.h` with an `LED_H` include guard, and `led.c` including it); the dropdown also offers a lone header, a lone C file, or any other file.
 
 If a project has no `compile_commands.json` yet, a banner offers to generate it, by running CMake or a `make` dry run.
 

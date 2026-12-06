@@ -20,8 +20,64 @@ pub(super) enum TreeAction {
     },
 }
 
+/// What New File creates.
+#[derive(Clone, Copy, PartialEq)]
+enum FileType {
+    /// `led.h` with an include guard, and `led.c` including it.
+    Pair,
+    Header,
+    Source,
+    /// Exactly the name typed, empty.
+    Other,
+}
+
+impl FileType {
+    const ALL: [Self; 4] = [Self::Pair, Self::Header, Self::Source, Self::Other];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Pair => "C file + header",
+            Self::Header => "Header file",
+            Self::Source => "C file",
+            Self::Other => "Other file",
+        }
+    }
+
+    fn hint(self) -> &'static str {
+        match self {
+            Self::Other => "notes.txt",
+            _ => "led, or drivers/led",
+        }
+    }
+
+    /// The files to create for `input` (relative names and contents),
+    /// header first. Empty if there's no name. A typed `.c`/`.h` is dropped
+    /// for the C types.
+    fn files(self, input: &str) -> Vec<(String, String)> {
+        let input = input.trim();
+        if self == Self::Other {
+            return vec![(input.to_owned(), String::new())];
+        }
+        let base = input
+            .strip_suffix(".c")
+            .or_else(|| input.strip_suffix(".h"))
+            .unwrap_or(input);
+        if base.is_empty() || base.ends_with('/') {
+            return Vec::new();
+        }
+        let (h, c) = (format!("{base}.h"), format!("{base}.c"));
+        let h_name = h.rsplit('/').next().unwrap_or(&h).to_owned();
+        let header = project::header_text(&h_name);
+        match self {
+            Self::Pair => vec![(h, header), (c, project::source_text(Some(&h_name)))],
+            Self::Header => vec![(h, header)],
+            _ => vec![(c, project::source_text(None))],
+        }
+    }
+}
+
 enum Kind {
-    NewFile { dir: PathBuf },
+    NewFile { dir: PathBuf, ty: FileType },
     NewFolder { dir: PathBuf },
     Rename { path: PathBuf },
     Delete { path: PathBuf },
@@ -86,7 +142,10 @@ impl App {
             }
             TreeAction::NewFile(dir) => {
                 self.file_dialog = Some(FileDialog::new(
-                    Kind::NewFile { dir },
+                    Kind::NewFile {
+                        dir,
+                        ty: FileType::Pair,
+                    },
                     String::new(),
                     (0, 0),
                 ));
@@ -156,15 +215,46 @@ impl App {
         self.scan_symbols();
     }
 
-    fn create(&mut self, path: &Path, folder: bool) -> std::io::Result<()> {
-        if folder {
-            std::fs::create_dir_all(path)?;
-        } else {
-            project::create_file(path)?;
-        }
+    fn create_folder(&mut self, path: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(path)?;
         self.files_changed(Some(path));
-        if !folder {
-            self.open_file(path);
+        Ok(())
+    }
+
+    /// Create `files` (from [`FileType::files`]) in `dir` and open them;
+    /// the first one ends up active. Nothing is created if any exists.
+    fn create_files(
+        &mut self,
+        root: &Path,
+        dir: &Path,
+        files: Vec<(String, String)>,
+    ) -> Result<(), String> {
+        if files.is_empty() {
+            return Err("enter a name".into());
+        }
+        let paths = files
+            .iter()
+            .map(|(name, _)| project::target(root, dir, name))
+            .collect::<Result<Vec<_>, _>>()?;
+        for (path, (_, text)) in paths.iter().zip(&files) {
+            project::create_file(path, text).map_err(|e| e.to_string())?;
+        }
+        self.files_changed(paths.first().map(PathBuf::as_path));
+        let mut first = None;
+        for path in paths.iter().rev() {
+            first = self.open_file(path);
+        }
+        // A new header: the cursor goes between its include guard lines.
+        if let Some(doc) = first.and_then(|id| self.docs.get_mut(&id))
+            && doc.text.starts_with("#ifndef")
+            && let Some((at, _)) = doc.text.match_indices('\n').nth(2)
+        {
+            doc.jump = Some(Jump {
+                cursor: char_index(&doc.text, at + 1),
+                anchor: None,
+                scroll: None,
+                focus: true,
+            });
         }
         Ok(())
     }
@@ -241,7 +331,7 @@ impl App {
         let modal = egui::Modal::new(egui::Id::unique("file-dialog")).show(ctx, |ui| {
             ui.set_width(420.0);
             let (heading, prompt, ok) = match &dialog.kind {
-                Kind::NewFile { dir } => ("New File", in_dir(&root, dir), "Create"),
+                Kind::NewFile { dir, .. } => ("New File", in_dir(&root, dir), "Create"),
                 Kind::NewFolder { dir } => ("New Folder", in_dir(&root, dir), "Create"),
                 Kind::Rename { .. } => (
                     "Rename",
@@ -261,14 +351,34 @@ impl App {
                 }
             };
             ui.heading(heading);
+            if let Kind::NewFile { ty, .. } = &mut dialog.kind {
+                let before = *ty;
+                egui::ComboBox::from_id_salt("file-type")
+                    .selected_text(ty.label())
+                    .show_ui(ui, |ui| {
+                        for t in FileType::ALL {
+                            ui.selectable_value(ty, t, t.label());
+                        }
+                    });
+                if *ty != before {
+                    // Back to the name field, cursor at the end.
+                    let end = dialog.input.chars().count();
+                    dialog.select = Some((end, end));
+                }
+            }
             ui.label(prompt);
             if matches!(dialog.kind, Kind::Delete { .. }) {
                 ui.weak("This can't be undone.");
             } else {
                 let id = egui::Id::unique("file-dialog-name");
+                let hint = match dialog.kind {
+                    Kind::NewFile { ty, .. } => ty.hint(),
+                    _ => "",
+                };
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut dialog.input)
                         .id(id)
+                        .hint_text(hint)
                         .desired_width(f32::INFINITY),
                 );
                 if let Some((a, b)) = dialog.select.take() {
@@ -290,6 +400,18 @@ impl App {
                     confirm = true;
                     resp.request_focus();
                 }
+                if let Kind::NewFile { dir, ty } = &dialog.kind
+                    && !dialog.input.trim().is_empty()
+                {
+                    let names: Vec<String> = ty
+                        .files(&dialog.input)
+                        .iter()
+                        .map(|(name, _)| rel(&root, &dir.join(name)))
+                        .collect();
+                    if !names.is_empty() {
+                        ui.weak(format!("Creates {}", names.join(" and ")));
+                    }
+                }
                 if !dialog.error.is_empty() {
                     ui.colored_label(error_color, &dialog.error);
                 }
@@ -308,10 +430,9 @@ impl App {
         }
         let input = dialog.input.clone();
         let result = match &dialog.kind {
-            Kind::NewFile { dir } => project::target(&root, dir, &input)
-                .and_then(|p| self.create(&p, false).map_err(|e| e.to_string())),
+            Kind::NewFile { dir, ty } => self.create_files(&root, dir, ty.files(&input)),
             Kind::NewFolder { dir } => project::target(&root, dir, &input)
-                .and_then(|p| self.create(&p, true).map_err(|e| e.to_string())),
+                .and_then(|p| self.create_folder(&p).map_err(|e| e.to_string())),
             Kind::Rename { path } if input.trim() == rel(&root, path) => Ok(()),
             Kind::Rename { path } => {
                 project::target(&root, &root, &input).and_then(|to| self.move_path(path, &to))
@@ -332,6 +453,24 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_types_name_their_files() {
+        let names = |ty: FileType, input| -> Vec<String> {
+            ty.files(input).into_iter().map(|(n, _)| n).collect()
+        };
+        assert_eq!(names(FileType::Pair, "led"), ["led.h", "led.c"]);
+        assert_eq!(names(FileType::Pair, " led.c "), ["led.h", "led.c"]);
+        assert_eq!(names(FileType::Header, "drivers/led.h"), ["drivers/led.h"]);
+        assert_eq!(names(FileType::Source, "led"), ["led.c"]);
+        assert_eq!(names(FileType::Other, "notes.txt"), ["notes.txt"]);
+        assert!(names(FileType::Pair, ".c").is_empty());
+        assert!(names(FileType::Pair, "drivers/").is_empty());
+        // The include uses the header's own name, not its folder.
+        let pair = FileType::Pair.files("drivers/led");
+        assert!(pair[0].1.starts_with("#ifndef LED_H"));
+        assert_eq!(pair[1].1, "#include \"led.h\"\n\n");
+    }
 
     #[test]
     fn stem_range_selects_the_name_without_extension() {

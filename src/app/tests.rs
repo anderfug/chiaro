@@ -1063,6 +1063,14 @@ fn tree_menu(harness: &mut Harness<'_, App>, item: &str, entry: &str) {
     harness.run_steps(2);
 }
 
+/// Pick `label` in the New File dialog's type dropdown.
+fn choose_type(harness: &mut Harness<'_, App>, label: &str) {
+    harness.get_by_role(Role::ComboBox).click();
+    harness.run_steps(2);
+    harness.get_by_label(label).click();
+    harness.run_steps(2);
+}
+
 /// Type into the file dialog's name field and press Enter.
 fn type_name(harness: &mut Harness<'_, App>, text: &str) {
     harness.get_by_role(Role::TextInput).type_text(text);
@@ -1075,20 +1083,56 @@ fn type_name(harness: &mut Harness<'_, App>, text: &str) {
 fn new_file_and_folder_from_the_tree() {
     let dir = project("newfile", &[]);
     let mut harness = app_on(&dir, &[]);
+
+    // The default type: a header with its guard plus a C file including it.
     tree_menu(&mut harness, "src", "New File…");
-    type_name(&mut harness, "led.c");
-    assert!(dir.join("src/led.c").is_file());
-    assert_eq!(active(&mut harness).0, "led.c", "the new file is open");
+    assert!(
+        harness
+            .query_by_label("Creates src/led.h and src/led.c")
+            .is_none()
+    );
+    harness.get_by_role(Role::TextInput).type_text("led");
+    harness.run_steps(1);
+    assert!(
+        harness
+            .query_by_label("Creates src/led.h and src/led.c")
+            .is_some()
+    );
+    harness.key_press(Key::Enter);
+    harness.run_steps(3);
+    let header = std::fs::read_to_string(dir.join("src/led.h")).unwrap();
+    assert_eq!(
+        header,
+        "#ifndef LED_H\n#define LED_H\n\n\n\n#endif /* LED_H */\n"
+    );
+    let source = std::fs::read_to_string(dir.join("src/led.c")).unwrap();
+    assert_eq!(source, "#include \"led.h\"\n\n");
+    assert_eq!(harness.state().docs.len(), 2, "both open");
+    let middle = header.find("\n\n\n").unwrap() + 2;
+    assert_eq!(active(&mut harness), ("led.h".to_owned(), middle));
     assert!(harness.state().file_dialog.is_none());
 
-    // An existing name keeps the dialog open with the problem shown.
+    // An existing half of a pair keeps the dialog open and creates nothing.
     tree_menu(&mut harness, "src", "New File…");
-    type_name(&mut harness, "main.c");
+    type_name(&mut harness, "util");
     assert!(harness.state().file_dialog.is_some());
-    assert!(harness.query_by_label("main.c already exists").is_some());
+    assert!(harness.query_by_label("util.h already exists").is_some());
     harness.key_press(Key::Escape);
     harness.run_steps(2);
     assert!(harness.state().file_dialog.is_none());
+
+    // Other types from the dropdown.
+    tree_menu(&mut harness, "src", "New File…");
+    choose_type(&mut harness, "C file");
+    type_name(&mut harness, "pins.c");
+    assert_eq!(std::fs::read_to_string(dir.join("src/pins.c")).unwrap(), "");
+    assert!(!dir.join("src/pins.h").exists());
+
+    tree_menu(&mut harness, "src", "New File…");
+    choose_type(&mut harness, "Other file");
+    type_name(&mut harness, "notes.txt");
+    assert!(dir.join("src/notes.txt").is_file());
+    assert_eq!(active(&mut harness).0, "notes.txt");
 
     tree_menu(&mut harness, "src", "New Folder…");
     type_name(&mut harness, "drivers");

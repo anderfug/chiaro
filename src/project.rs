@@ -199,16 +199,41 @@ pub fn moved(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
     })
 }
 
-/// Create an empty file (and missing parent folders); never overwrites.
-pub fn create_file(path: &Path) -> std::io::Result<()> {
+/// Create a file holding `text` (and missing parent folders); never overwrites.
+pub fn create_file(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(path)
-        .map(drop)
+        .open(path)?
+        .write_all(text.as_bytes())
+}
+
+/// The include guard for the header `name`: `my-led.h` → `MY_LED_H`.
+pub fn header_guard(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// A new header `name`: its include guard around three empty lines.
+pub fn header_text(name: &str) -> String {
+    let g = header_guard(name);
+    format!("#ifndef {g}\n#define {g}\n\n\n\n#endif /* {g} */\n")
+}
+
+/// A new C file: empty, or including its `header`.
+pub fn source_text(header: Option<&str>) -> String {
+    header.map_or_else(String::new, |h| format!("#include \"{h}\"\n\n"))
 }
 
 /// Rename or move `from` to `to`, creating `to`'s missing parent folders.
@@ -244,6 +269,18 @@ mod tests {
         assert!(target(&dir, &src, "../../x.c").is_err(), "leaves the root");
         assert!(target(&dir, &src, "..").is_err(), "the root itself");
         assert!(target(&dir, &src, "/tmp/x.c").is_err());
+    }
+
+    #[test]
+    fn new_headers_get_guards_and_sources_include_them() {
+        assert_eq!(header_guard("led.h"), "LED_H");
+        assert_eq!(header_guard("my-led2.h"), "MY_LED2_H");
+        assert_eq!(
+            header_text("led.h"),
+            "#ifndef LED_H\n#define LED_H\n\n\n\n#endif /* LED_H */\n"
+        );
+        assert_eq!(source_text(Some("led.h")), "#include \"led.h\"\n\n");
+        assert_eq!(source_text(None), "");
     }
 
     #[test]
