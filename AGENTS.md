@@ -113,6 +113,8 @@ Grouped by theme; sizes: small = an afternoon, medium = a day or two, large = se
 - **Hover docs** (small): resting on a function, macro or type shows its signature and docs from `textDocument/hover`.
   - A popup like the diagnostic one (selectable, stays open under the pointer).
   - Reuse `signature::parse_doc` for pico-sdk's raw doxygen.
+- **Close other tabs** (small): right-clicking a tab offers "Close Other Tabs" (keep this one, close the rest).
+  - Add it in `TabViewer::context_menu` (next to egui_dock's standard Close); push the other ids to `Viewer::close_requests`, so each is saved first like any close.
 
 ### clangd fixes and refactoring
 - **Quick fixes** (medium): for clangd's "(fix available)", a "Fix: insert ';'" / "Fix: remove #include" button in the diagnostic popup that applies the edit as one undoable step.
