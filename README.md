@@ -71,6 +71,7 @@ clangd = "/path/to/clangd"                  # default: searched on PATH
 cmake_args = ["-DPICO_BOARD=pico_w"]
 make_args = ["all"]                         # extra args for the `make -n` dry run
 font_size = 14.0
+line_height = 1.4                           # row height as a multiple of font_size
 tab_width = 2
 theme = "system"                            # system | dark | light
 hide_unused_includes = true                 # hide clangd's "not used directly" warnings
@@ -78,4 +79,5 @@ hide_unused_includes = true                 # hide clangd's "not used directly" 
 
 ## License
 
-MIT, see [LICENSE](LICENSE).
+MIT, see [LICENSE](LICENSE). The bundled Hack Bold font (`fonts/`) is under its own
+MIT/Bitstream Vera license, see [fonts/Hack-LICENSE.md](fonts/Hack-LICENSE.md).

@@ -71,6 +71,8 @@ pub struct Config {
     /// Extra arguments for the CMake configure step.
     pub cmake_args: Vec<String>,
     pub font_size: f32,
+    /// Editor row height as a multiple of `font_size` (like CSS `line-height`).
+    pub line_height: f32,
     /// Spaces inserted per indentation level (Tab, Enter after `{`, reindent).
     pub tab_width: usize,
     /// Dark/light; the Settings menu writes it back to the file.
@@ -95,6 +97,7 @@ impl Default for Config {
             build_dir: "build".into(),
             cmake_args: Vec::new(),
             font_size: 14.0,
+            line_height: 1.4,
             tab_width: DEFAULT_TAB_WIDTH,
             theme: Theme::System,
             hide_unused_includes: false,

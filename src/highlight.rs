@@ -4,7 +4,7 @@
 use std::ops::Range;
 
 use egui::text::{LayoutJob, TextFormat};
-use egui::{Color32, FontId};
+use egui::{Color32, FontFamily, FontId};
 use tree_sitter_highlight::{HighlightConfiguration, HighlightEvent, Highlighter as TsHighlighter};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,6 +17,8 @@ pub enum Kind {
     Preproc,
     Label,
     Number,
+    /// `'c'`: number-coloured in light (Xcode) mode.
+    Char,
     Operator,
     Property,
     String,
@@ -40,6 +42,7 @@ const CAPTURES: &[(&str, Kind)] = &[
     ("operator", Kind::Operator),
     ("property", Kind::Property),
     ("string", Kind::String),
+    ("string.char", Kind::Char),
     ("type", Kind::Type),
     ("type.builtin", Kind::BuiltinType),
     ("function.declaration", Kind::Declaration),
@@ -56,6 +59,7 @@ const EXTRA_QUERY: &str = r##"
   (preproc_directive)
 ] @preproc
 (system_lib_string) @string
+(char_literal) @string.char
 (primitive_type) @type.builtin
 (sized_type_specifier) @type.builtin
 (call_expression function: (identifier) @function)
@@ -66,6 +70,9 @@ const EXTRA_QUERY: &str = r##"
 "##;
 
 pub type Span = (Range<usize>, Kind);
+
+/// Font family of the bundled Hack Bold (registered in `App::new`).
+pub const BOLD_FAMILY: &str = "mono-bold";
 
 pub struct Highlighter {
     config: HighlightConfiguration,
@@ -122,6 +129,8 @@ impl Highlighter {
 
 pub struct Theme {
     pub font: FontId,
+    /// Height of an editor row in points (more than the font's own height).
+    pub line_height: f32,
     /// Spaces per indentation level (editor setting, lives here for convenience).
     pub tab_width: usize,
     /// Dark or light palette; follows egui's current visuals.
@@ -133,7 +142,7 @@ pub struct Theme {
 }
 
 impl Theme {
-    pub fn new(font: FontId, tab_width: usize, dark: bool) -> Self {
+    pub fn new(font: FontId, line_height: f32, tab_width: usize, dark: bool) -> Self {
         let (plain, include_error_bg, read_only_bg) = if dark {
             (
                 Color32::from_rgb(0xd4, 0xd4, 0xd4),
@@ -149,6 +158,7 @@ impl Theme {
         };
         Self {
             font,
+            line_height,
             tab_width,
             dark,
             plain,
@@ -177,7 +187,18 @@ impl Theme {
             Kind::Number => rgb(0xb5cea8, 0x1c00cf),
             Kind::Property => rgb(0x9cdcfe, 0x6c36a9),
             Kind::String => rgb(0xce9178, 0xc41a16),
+            Kind::Char => rgb(0xce9178, 0x1c00cf),
             Kind::Type => rgb(0x4ec9b0, 0x3900a0),
+        }
+    }
+
+    /// Light (Xcode) mode draws keywords and builtin types in bold.
+    pub fn font_for(&self, kind: Kind) -> FontId {
+        match kind {
+            Kind::Keyword | Kind::BuiltinType if !self.dark => {
+                FontId::new(self.font.size, FontFamily::Name(BOLD_FAMILY.into()))
+            }
+            _ => self.font.clone(),
         }
     }
 }
@@ -230,7 +251,8 @@ pub fn layout_job(text: &str, spans: &[Span], tinted: &[Range<usize>], theme: &T
             wrap_indent: 0.0,
             byte_range: egui::text::ByteIndex(a)..egui::text::ByteIndex(b),
             format: TextFormat {
-                font_id: theme.font.clone(),
+                font_id: theme.font_for(kind),
+                line_height: Some(theme.line_height),
                 color: theme.color(kind),
                 background,
                 ..Default::default()
@@ -267,6 +289,7 @@ mod tests {
         assert_eq!(kind_at(&spans, text, "printf"), Kind::Function);
         assert_eq!(kind_at(&spans, text, "\"x\""), Kind::String);
         assert_eq!(kind_at(&spans, text, "42"), Kind::Number);
+        assert_eq!(kind_at(&spans, text, "'c'"), Kind::Char);
         // Spans are sorted and non-overlapping.
         assert!(spans.windows(2).all(|w| w[0].0.end <= w[1].0.start));
     }
@@ -277,6 +300,7 @@ mod tests {
         let spans = Highlighter::new().spans(text);
         let theme = Theme {
             font: FontId::monospace(13.0),
+            line_height: 18.0,
             tab_width: 4,
             dark: true,
             plain: Color32::WHITE,

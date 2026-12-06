@@ -26,7 +26,7 @@ use crate::config::Config;
 use crate::diagnostics::{LineIndex, LspPos, byte_index, char_index};
 use crate::document::{DocId, Document, Jump};
 use crate::editor;
-use crate::highlight::{Highlighter, Theme};
+use crate::highlight::{self, Highlighter, Theme};
 use crate::history::History;
 use crate::lsp::client::RequestId;
 use crate::lsp::{LspClient, LspEvent, uri_to_path};
@@ -129,11 +129,30 @@ impl App {
             v.panel_fill = egui::Color32::from_gray(252);
             v.window_fill = egui::Color32::from_gray(252);
         });
+        // Hack Bold for keywords in light mode (egui ships only Hack Regular).
+        let mut fonts = egui::FontDefinitions::default();
+        fonts.font_data.insert(
+            "Hack-Bold".into(),
+            std::sync::Arc::new(egui::FontData::from_static(include_bytes!(
+                "../../fonts/Hack-Bold.ttf"
+            ))),
+        );
+        let mut bold = vec!["Hack-Bold".to_owned()];
+        bold.extend(
+            fonts.families[&egui::FontFamily::Monospace][1..]
+                .iter()
+                .cloned(),
+        );
+        fonts
+            .families
+            .insert(egui::FontFamily::Name(highlight::BOLD_FAMILY.into()), bold);
+        ctx.set_fonts(fonts);
         // Without a project argument, reopen the last project (if it still exists).
         let root = root.or_else(|| history.last_project());
         let tc = Toolchain::discover(&cfg);
         let theme = Theme::new(
             FontId::monospace(cfg.font_size),
+            cfg.font_size * cfg.line_height,
             cfg.tab_width.clamp(1, 16),
             ctx.theme() == egui::Theme::Dark,
         );
@@ -516,7 +535,12 @@ impl eframe::App for App {
         // Follow the active dark/light visuals (OS theme or Settings menu).
         let dark = ui.visuals().dark_mode;
         if dark != self.theme.dark {
-            self.theme = Theme::new(self.theme.font.clone(), self.theme.tab_width, dark);
+            self.theme = Theme::new(
+                self.theme.font.clone(),
+                self.theme.line_height,
+                self.theme.tab_width,
+                dark,
+            );
         }
 
         // Background work first, so this frame shows the latest state.

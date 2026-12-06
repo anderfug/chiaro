@@ -249,8 +249,8 @@ pub fn show(ui: &mut Ui, doc: &mut Document, hl: &mut Highlighter, theme: &Theme
                 if at_eol && let Some(ghost) = completion::ghost(&doc.text, cursor, &prefix, item) {
                     ui.painter_at(output.text_clip_rect.intersect(ui.clip_rect()))
                         .text(
-                            cursor_rect.left_top(),
-                            Align2::LEFT_TOP,
+                            cursor_rect.left_center(),
+                            Align2::LEFT_CENTER,
                             ghost,
                             theme.font.clone(),
                             ui.visuals().weak_text_color(),
@@ -326,8 +326,8 @@ pub fn show(ui: &mut Ui, doc: &mut Document, hl: &mut Highlighter, theme: &Theme
                     ui.visuals().weak_text_color()
                 };
                 painter.text(
-                    Pos2::new(gutter_rect.right() - 6.0, row_rect.top()),
-                    Align2::RIGHT_TOP,
+                    Pos2::new(gutter_rect.right() - 6.0, row_rect.center().y),
+                    Align2::RIGHT_CENTER,
                     (i + 1).to_string(),
                     theme.font.clone(),
                     color,

@@ -71,6 +71,7 @@ src/
   lsp/client.rs    generic client: request ids, notifications, null replies to server
                    requests; initialize declares completion, signatureHelp, hover, definition
   testutil.rs      (tests only) self-deleting TempDir, fixture copies
+fonts/              Hack-Bold.ttf (light-mode keywords) + its license
 fixtures/host-c11   plain C11 CMake project (no ARM toolchain needed)
 fixtures/pico-blink pico-sdk blink with a deliberately missing header
 fixtures/make-c99   plain Makefile project, deliberately missing header
@@ -154,6 +155,7 @@ Dev hooks for scripted checks:
   - Reindent sets `Document::pending_reindent`, which is applied on the next editor frame.
 - **Escape:** egui's `Memory::begin_pass` unfocuses on Esc before any widget code runs. While the completion list or the parameter hint is open, the TextEdit's `EventFilter.escape` is set. Esc closes the list first, then the hint (`take_escape`).
 - **Clicking a popup** (completion list, diagnostic popup) must not unfocus the editor. While the pointer is over their layer, `surrender_focus_on = Never` is set. Both tricks come from egui's own `CompletionPopup`, which we don't use: it anchors to the whole widget and is synchronous.
+- **Line height:** every section gets `TextFormat::line_height` (`config.line_height` × `font_size`); egui centres glyphs in the taller row. Anything painted per row (gutter numbers, ghost text) must be centred on the row rect, not placed at its top.
 - **Ghost text** is painted over the galley, so it only shows when the cursor is at the end of a line.
 - **Diagnostic popup:** this is not an egui tooltip, because tooltips follow the pointer and turn `selectable_labels` off.
   - It's its own `Area`, with state `DiagHover` in egui temp data. It opens after `tooltip_delay` resting on a squiggle or gutter hit box, at a fixed spot below it, showing a snapshot of the messages.
@@ -208,7 +210,7 @@ Dev hooks for scripted checks:
   - `App::new` applies `cfg.theme`. The Settings menu calls `Config::save_theme`, which replaces the top-level `theme = …` line of `config.toml` (or adds it at the top, before any `[table]`); everything else stays as written.
   - `App::ui` rebuilds `highlight::Theme` when `dark_mode` changes, and the layout cache key includes `theme.dark`.
   - egui_kittest forces its own theme after `App::new`, so tests can't check the theme applied at startup.
-  - **Palettes** (`Theme::color`): dark is VS Code Dark+, light is Xcode's Default (Light) with its "system" colours (we can't tell project symbols from SDK ones). Builtin types (`@type.builtin`) are keyword-coloured in light, and function declaration names (`@function.declaration`) get their own colour. No bold keywords: the bundled Hack font has no bold face.
+  - **Palettes** (`Theme::color`): dark is VS Code Dark+, light is Xcode's Default (Light) with its "system" colours (we can't tell project symbols from SDK ones). Builtin types (`@type.builtin`) are keyword-coloured in light, character literals (`@string.char`) number-coloured, and function declaration names (`@function.declaration`) get their own colour. Light mode draws keywords and builtin types in bold (`Theme::font_for`): `fonts/Hack-Bold.ttf` is bundled and registered in `App::new` as family `highlight::BOLD_FAMILY`, since egui ships only Hack Regular. Hack Bold has the same advance width, so the grid stays aligned.
   - **Light-mode text:** `App::new` tweaks only the light style: `FontColorTransferFunction::Gamma(0.6)` (egui's light default `Off` draws thin, grayish glyphs) near-black `noninteractive`/`inactive` widget text (egui's are gray 80/60), and panels at gray 252 (egui: 248) next to the white editor.
 - **History:**
   - `open_project` records the root in `history.toml`.
