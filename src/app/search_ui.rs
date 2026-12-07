@@ -2,6 +2,7 @@
 //! modal in the middle of the window listing every hit. Searches run on a
 //! background thread (see `search.rs`: no index, a fresh walk each time).
 
+use super::icons::Icon;
 use super::*;
 use crate::search::{self, Hit};
 
@@ -239,7 +240,10 @@ impl App {
                         if prev != Some(hit.path.as_path()) {
                             let rel = hit.path.strip_prefix(&root).unwrap_or(&hit.path);
                             ui.add_space(4.0);
-                            ui.strong(format!("📄 {}", rel.display()));
+                            ui.horizontal(|ui| {
+                                Icon::of(&hit.path, false).show(ui, dark);
+                                ui.strong(rel.display().to_string());
+                            });
                             prev = Some(&hit.path);
                         }
                         ui.horizontal(|ui| {

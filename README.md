@@ -9,6 +9,10 @@ A small desktop editor for C11 microcontroller projects, mainly the Raspberry Pi
 - C++ files work too: C++ highlighting, and clangd handles them like C. `.h` files count as C++ when the project builds its own C++ sources.
 - No build or flash buttons: you build and flash from your own terminal.
 
+![The editor in dark mode: a C file with a missing semicolon, and clangd's error in a popup over the squiggle](docs/screenshots/editor.png)
+
+![Find in Project in light mode: matches grouped by file, with the file tree behind](docs/screenshots/search.png)
+
 ## Prerequisites
 
 - [Rust](https://rustup.rs), to build cthrough.

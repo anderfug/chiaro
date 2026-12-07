@@ -765,7 +765,7 @@ const TREE_PAD: f32 = 4.0;
 const TREE_INDENT: f32 = 14.0;
 const ARROW_W: f32 = 12.0;
 const ARROW_GAP: f32 = 6.0;
-const ICON_W: f32 = 16.0;
+const ICON_W: f32 = icons::ICON_SIZE;
 const NAME_GAP: f32 = 5.0;
 
 impl Tree<'_> {

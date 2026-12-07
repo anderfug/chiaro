@@ -4,6 +4,9 @@
 use egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, pos2, vec2};
 use std::path::Path;
 
+/// Width and height of an icon.
+pub const ICON_SIZE: f32 = 16.0;
+
 /// What a tree item's icon shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Icon {
@@ -61,6 +64,15 @@ impl Icon {
             Self::Header => rgb([0xB1, 0x80, 0xD7], [0x6C, 0x36, 0xA9]),
             Self::Other => rgb([0x9D, 0x9D, 0x9D], [0x8A, 0x8A, 0x8E]),
         }
+    }
+
+    /// Lay the icon out as an `ICON_SIZE` square in `ui`, as tall as a
+    /// widget row (for icons next to labels, outside the file tree).
+    pub fn show(self, ui: &mut egui::Ui, dark: bool) {
+        let height = ui.spacing().interact_size.y;
+        let (rect, _) = ui.allocate_exact_size(vec2(ICON_SIZE, height), egui::Sense::hover());
+        let square = Rect::from_center_size(rect.center(), vec2(ICON_SIZE, ICON_SIZE));
+        self.paint(ui.painter(), square, dark);
     }
 
     /// Paint the icon centred in `rect` (about one text line square).
