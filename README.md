@@ -11,28 +11,23 @@ A small desktop editor for C11 microcontroller projects, mainly the Raspberry Pi
 
 ![The editor in dark mode: a C file with a missing semicolon, and clangd's error in a popup over the squiggle](docs/screenshots/editor.png)
 
-![Find in Project in light mode: matches grouped by file, with the file tree behind](docs/screenshots/search.png)
+![Find in Project: matches grouped by file, with the file tree behind](docs/screenshots/search.png)
 
 ## Prerequisites
 
 - [Rust](https://rustup.rs), to build cthrough.
 - **clangd**, for code intelligence.
-- **cmake** for CMake projects, **make** for Makefile projects.
-- **arm-none-eabi-gcc** with newlib, for Pico/ARM projects.
-- [pico-sdk](https://github.com/raspberrypi/pico-sdk) (optional), only for pico-sdk projects, with `PICO_SDK_PATH` set.
 
 Linux (Ubuntu/Debian):
 
 ```sh
-sudo apt install clangd cmake make gcc-arm-none-eabi libnewlib-arm-none-eabi
+sudo apt install clangd
 ```
 
 macOS (Intel):
 
 ```sh
-xcode-select --install                 # macOS SDK and clangd
-brew install cmake
-brew install --cask gcc-arm-embedded   # not the arm-none-eabi-gcc formula: it lacks newlib
+xcode-select --install   # macOS SDK and clangd
 ```
 
 On macOS, Xcode's clangd is enough. Avoid `brew install llvm`, which may build LLVM from source on Intel Macs. For a newer clangd, use a [ready-made release](https://github.com/clangd/clangd/releases) instead.
