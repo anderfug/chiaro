@@ -158,6 +158,17 @@ Items:
   - Find in Project and the symbol scan already skip files > 1 MB.
 - **Incremental tree-sitter parsing or a rope-based buffer** (`ropey`) (large, only if needed): today every edit re-highlights and copies the whole file, which is fine for Pico-sized files.
 
+### Builds (GitHub Actions)
+- **CI and release builds** (small to medium): standard GitHub-hosted runners are free without a minute cap for public repos (this one is), Linux, macOS and Windows alike.
+  - On every push: a matrix job runs `cargo fmt --check`, `clippy` and `cargo test` per OS (the clangd tests skip themselves where clangd isn't installed).
+  - On a version tag (`v0.1.0`): release binaries attached to a GitHub Release.
+  - Targets:
+    - **Linux x86_64** on `ubuntu-22.04`: an older glibc than `ubuntu-latest`, so the binary runs on more distros.
+    - **Apple Silicon** on `macos-latest` (arm64), the `.app` via cargo-bundle. Not a declared platform yet, but nothing in the code is Intel-specific.
+    - **Maybe Windows** on `windows-latest`: all dependencies support it and tree-sitter's C builds with MSVC, but it was never tried. Risk: `canonicalize` gives `\\?\C:\…` paths, which may break matching documents to clangd URIs; CI only proves it compiles.
+    - Intel Macs could build on `macos-15-intel` (GitHub's last Intel image, retired around fall 2027), or the two Mac builds could be merged into a universal binary with `lipo`.
+  - Downloads are unsigned: macOS Gatekeeper blocks the app until right-click > Open (signing and notarizing needs a $99/year Apple Developer account), and Windows shows a SmartScreen warning.
+
 ### Maybe later
 - **Tab / Shift+Tab on a multi-line selection:** indent or unindent every touched line (`indent.rs`, like `toggle_comment`). Today Tab replaces the selection.
 - **Auto-close pairs:** typing `(`, `[`, `"` or `'` adds the closer, and typing the closer steps over it. Use `scan()` to skip strings and comments.
