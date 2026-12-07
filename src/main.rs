@@ -42,7 +42,13 @@ fn main() -> eframe::Result {
             .with_title("Chiaro")
             .with_app_id("chiaro")
             .with_inner_size([1200.0, 800.0])
-            .with_min_inner_size([500.0, 300.0]),
+            .with_min_inner_size([500.0, 300.0])
+            // Without this, eframe sets its own egui logo as the dock icon on macOS,
+            // even inside a bundle that has an .icns.
+            .with_icon(std::sync::Arc::new(
+                eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon/512x512.png"))
+                    .expect("bundled icon is a valid PNG"),
+            )),
         ..Default::default()
     };
     eframe::run_native(

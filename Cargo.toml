@@ -38,6 +38,16 @@ name = "chiaro"
 identifier = "no.chiaro.chiaro"
 category = "public.app-category.developer-tools"
 short_description = "C editor for Raspberry Pi Pico projects"
+# PNGs become the .icns (@2x = retina).
+icon = [
+    "assets/icon/32x32.png",
+    "assets/icon/128x128.png",
+    "assets/icon/128x128@2x.png",
+    "assets/icon/256x256.png",
+    "assets/icon/256x256@2x.png",
+    "assets/icon/512x512.png",
+    "assets/icon/512x512@2x.png",
+]
 
 # cargo-bundle 0.12+ wants macOS settings in this table (it rejects the old
 # top-level `osx_minimum_system_version`). Becomes LSMinimumSystemVersion.

@@ -86,6 +86,8 @@ src/
                    requests; initialize declares completion, signatureHelp, hover, definition
   testutil.rs      (tests only) self-deleting TempDir, fixture copies
 fonts/              Hack-Bold.ttf (light-mode keywords) + its license
+assets/icon/        app icon (a dompap/bullfinch) in the bundle's sizes; 512x512.png is
+                    embedded as the window/dock icon (main.rs)
 fixtures/host-c11   plain C11 CMake project (no ARM toolchain needed)
 fixtures/pico-blink pico-sdk blink with a deliberately missing header
 fixtures/make-c99   plain Makefile project, deliberately missing header
@@ -204,6 +206,7 @@ Dev hooks for scripted checks:
   - `CharIndex`/`ByteIndex` are newtypes.
   - `LayoutSection` requires `wrap_indent`.
 - **egui_dock 0.23:** `OnCloseResponse` is at `egui_dock::tab_viewer::OnCloseResponse`. The tab context menu can't show shortcuts; keep the standard one. The tab body style (`Style::from_egui` + zero margin, stroke and rounding) lets the editor fill it edge to edge.
+- **App icon:** `main.rs` sets it with `ViewportBuilder::with_icon`. Without it, eframe puts its own egui logo in the macOS dock at runtime (`NSApp.setApplicationIconImage`), even inside a bundle with an `.icns`. The PNG has Apple's template margin (an 824 px rounded square on a 1024 canvas, transparent around it) because the dock shows the image as is.
 - **Fonts:** egui is built with `monochrome_emoji_fonts`. egui_kittest panics on missing glyphs: `●`, `Ⓒ` and `→` are missing, so use `•`, `📝`, `⚙`, `📄`, `📁`, `⚠`, `✖` and `>`.
 - **tree-sitter-highlight:** for the same node the *later* capture wins, so `EXTRA_QUERY` is appended after the stock C query. The C++ grammar extends C's and its stock query only adds to the C one (as in its `tree-sitter.json`): the C++ query is C + C++ + `EXTRA_QUERY` + `EXTRA_CPP_QUERY`.
 - **C or C++** (`lang.rs`): by extension; `.h`/`.inc` are C++ only when `App::cpp_project` is set. That comes from the compile database, not CMakeLists (Pico templates say `project(x C CXX ASM)` even for pure C): `makedb::cpp_in_db` looks for C++ sources inside the root, outside the build dir and outside nested git repos, because pico-sdk compiles its own `new_delete.cpp` into every program. It's recomputed on project open and after each configure; open docs' `lang` follows. clangd itself ignores our `languageId` (checked: forcing `"c"` for `.cpp` changes nothing); it goes by file name and compile command.
