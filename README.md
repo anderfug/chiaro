@@ -48,25 +48,6 @@ cthrough generates the database for you. When a project has none, a banner offer
 
 You can also make the file yourself, for example with CMake as above or with [Bear](https://github.com/rizsotto/Bear) (`bear -- make`). A `compile_commands.json` in the project root is used first, then the one in `build/`.
 
-## Shortcuts
-
-| Shortcut | Action |
-|---|---|
-| ⌘/Ctrl+O | Open project folder |
-| ⌘/Ctrl+S, ⌘/Ctrl+W | Save, close tab |
-| ⌘/Ctrl+L | Reindent selection or file |
-| ⌘/Ctrl+/ | Comment / uncomment lines |
-| ⌘/Ctrl+F, ⌘/Ctrl+R | Find, replace in file |
-| ⌘/Ctrl+Shift+F, ⌘/Ctrl+Shift+R | Find, replace in project |
-| Ctrl+Space, Tab | Show completions, accept |
-| ⌘/Ctrl+B | Go to definition |
-| Alt+← / Alt+→ (macOS: ⌃⌘← / ⌃⌘→), mouse back/forward buttons | Back / Forward |
-| Alt+1 (macOS: ⌘1) | Focus the file tree, or back to the editor |
-| ↑ / ↓ (in the file tree) | Move |
-| → / ← (in the file tree) | Open / close folder; → on a file opens it and moves into its editor |
-| Enter (in the file tree) | Open / close folder, open file (focus stays in the tree) |
-| ← at the very start of a file | Back to the file tree |
-
 ## Configuration
 
 Optional: `~/.config/cthrough/config.toml` on Linux, `~/Library/Application Support/no.cthrough.cthrough/config.toml` on macOS.
