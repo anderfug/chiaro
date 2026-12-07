@@ -30,8 +30,6 @@ macOS (Intel):
 xcode-select --install   # macOS SDK and clangd
 ```
 
-On macOS, Xcode's clangd is enough. Avoid `brew install llvm`, which may build LLVM from source on Intel Macs. For a newer clangd, use a [ready-made release](https://github.com/clangd/clangd/releases) instead.
-
 ## Build
 
 ```sh
@@ -39,23 +37,18 @@ cargo build --release
 ./target/release/cthrough [PROJECT_DIR] [FILES...]
 ```
 
-Without a folder, cthrough reopens the last project. Every project reopens with the tabs it was left with, each at its cursor and scroll position (unless files are given on the command line). To build for an Intel Mac from an Apple Silicon Mac:
+## clangd and compile_commands.json
 
-```sh
-rustup target add x86_64-apple-darwin
-cargo build --release --target x86_64-apple-darwin
-cargo install cargo-bundle && cargo bundle --release --target x86_64-apple-darwin   # optional .app
-```
+Diagnostics, completion, parameter hints and go to definition all come from [clangd](https://clangd.llvm.org), which cthrough starts in the background for each project. To understand your code, clangd needs to know how each file is compiled: the include paths, defines and compiler flags. It reads them from `compile_commands.json`, a compile database that lists the exact compiler command for every source file. Without it, clangd can't find your headers or the SDK's, and you get "file not found" errors.
 
-Build on a Mac: cross-compiling from Linux needs Apple's SDK.
+cthrough generates the database for you. When a project has none, a banner offers to create it (the Project menu has the same command):
 
-## Usage
+- **CMake projects:** cthrough runs `cmake -S . -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON`, which writes `build/compile_commands.json`. Extra arguments go in `cmake_args` in the config (for example `-DPICO_BOARD=pico_w`).
+- **Makefile projects:** cthrough runs `make -n` (a dry run that only prints the commands) and writes `compile_commands.json` to the project root from its output. It does this again whenever you save the Makefile.
 
-Files are saved automatically a second after you stop typing.
+You can also make the file yourself, for example with CMake as above or with [Bear](https://github.com/rizsotto/Bear) (`bear -- make`). A `compile_commands.json` in the project root is used first, then the one in `build/`.
 
-Right-click the file tree to create, rename or delete files and folders (File > New File… works too). Drag an item onto a folder, or onto the project name, to move it; renaming to another path (`src/app/led.c`) moves it as well. Open tabs follow, and deleting is permanent (it asks first). New File creates a C file plus header by default (`led` → `led.h` with an `LED_H` include guard, and `led.c` including it); the dropdown also offers the C++ pair (`led.hpp` + `led.cpp`), lone headers and source files, or any other file.
-
-If a project has no `compile_commands.json` yet, a banner offers to generate it, by running CMake or a `make` dry run.
+## Shortcuts
 
 | Shortcut | Action |
 |---|---|
