@@ -33,7 +33,7 @@ C++ files are supported too (C++ grammar highlighting, clangd).
 - **Include errors** (`code == "pp_file_not_found"` or a "file not found" message) get a whole-line tint.
 - **User files:**
   - `config.toml` is the user's. The app only ever changes its `theme` line.
-  - `history.toml` (data dir) is app-written: recent projects.
+  - `history.toml` (data dir) is app-written: recent projects and their open tabs.
 
 ## Architecture
 
@@ -50,6 +50,7 @@ src/
                    and clangd follow moves
   app/ui.rs        menus, banner, status bar, file tree, log panel, unsaved-changes dialogs,
                    egui_dock TabViewer
+  app/icons.rs     file tree icons painted with shapes (folder, page, gear), colour per type
   app/tests.rs     egui_kittest UI tests
   editor/mod.rs    TextEdit + highlight layouter; gutter in the left margin; squiggles;
                    diagnostic hover logic; completion keys/ghost text; indent key interception
@@ -76,7 +77,8 @@ src/
   toolchain.rs     find clangd/cmake/make/arm-none-eabi-gcc (--version check), query-driver
                    globs, macOS login-shell env import
   config.rs        config.toml (read; save_theme rewrites only the `theme` line); load_toml
-  history.rs       history.toml: recent projects (RECENT_MAX = 8), last_project()
+  history.rs       history.toml: recent projects (RECENT_MAX = 8), last_project(); per-project
+                   Session (tabs, cursors, scroll, active tab)
   lsp/transport.rs Content-Length framing; reader/writer/stderr threads
   lsp/client.rs    generic client: request ids, notifications, null replies to server
                    requests; initialize declares completion, signatureHelp, hover, definition
@@ -97,6 +99,7 @@ testproject/        the user's own projects for real-world checks (git-ignored; 
 | Find/replace in file (⌘/Ctrl+F, ⌘/Ctrl+R) and in project (⌘/Ctrl+Shift+F/R), case-sensitive substring | ✅ |
 | Error dots in the file tree (open files only), Open Folder in New Window | ✅ |
 | File tree: New File/Folder, Rename/move (also drag and drop), Delete (permanent, asks) | ✅ |
+| File tree keyboard: Alt+1/⌘1 focus, ↑/↓, →/← folders (→ into a file's editor), Enter opens; ← at a file's start returns | ✅ |
 | tree-sitter highlighting, line-number gutter, dark/light theme | ✅ |
 | clangd: diagnostics (squiggles, gutter dots, selectable popup), include-error tint, held new diagnostics | ✅ verified with clangd 21 + pico-sdk + arm-none-eabi-gcc 14 |
 | CMake configure banner; Makefile → compile database (regenerated on Makefile save) | ✅ verified on a real Makefile project |
@@ -105,7 +108,7 @@ testproject/        the user's own projects for real-world checks (git-ignored; 
 | C++: highlighting, symbol scan, clangd, New File types, `public:` reindent | ✅ |
 | Signature help: parameter hint popup with doxygen docs | ✅ verified on `testproject/pico2-blink` |
 | Go to definition (Ctrl+B), Back/Forward, read-only external files | ✅ verified on `testproject/pico2-blink` (`gpio_put` → pico-sdk `gpio.h`) |
-| Theme in `config.toml`, Open Recent, last project reopens | ✅ |
+| Theme in `config.toml`, Open Recent, last project reopens, tabs and positions restored | ✅ |
 | Intel macOS build | ⏳ cfg-gated; not yet built on a real Mac |
 
 ## Roadmap
@@ -191,7 +194,7 @@ Dev hooks for scripted checks:
   - `TextEditOutput.response` is a `WidgetAtomResponse`; the inner `Response` is `.response`.
   - `CharIndex`/`ByteIndex` are newtypes.
   - `LayoutSection` requires `wrap_indent`.
-- **egui_dock 0.23:** `OnCloseResponse` is at `egui_dock::tab_viewer::OnCloseResponse`. The tab context menu can't show shortcuts; keep the standard one.
+- **egui_dock 0.23:** `OnCloseResponse` is at `egui_dock::tab_viewer::OnCloseResponse`. The tab context menu can't show shortcuts; keep the standard one. The tab body style (`Style::from_egui` + zero margin, stroke and rounding) lets the editor fill it edge to edge.
 - **Fonts:** egui is built with `monochrome_emoji_fonts`. egui_kittest panics on missing glyphs: `●`, `Ⓒ` and `→` are missing, so use `•`, `📝`, `⚙`, `📄`, `📁`, `⚠`, `✖` and `>`.
 - **tree-sitter-highlight:** for the same node the *later* capture wins, so `EXTRA_QUERY` is appended after the stock C query. The C++ grammar extends C's and its stock query only adds to the C one (as in its `tree-sitter.json`): the C++ query is C + C++ + `EXTRA_QUERY` + `EXTRA_CPP_QUERY`.
 - **C or C++** (`lang.rs`): by extension; `.h`/`.inc` are C++ only when `App::cpp_project` is set. That comes from the compile database, not CMakeLists (Pico templates say `project(x C CXX ASM)` even for pure C): `makedb::cpp_in_db` looks for C++ sources inside the root, outside the build dir and outside nested git repos, because pico-sdk compiles its own `new_delete.cpp` into every program. It's recomputed on project open and after each configure; open docs' `lang` follows. clangd itself ignores our `languageId` (checked: forcing `"c"` for `.cpp` changes nothing); it goes by file name and compile command.
@@ -202,7 +205,8 @@ Dev hooks for scripted checks:
   - Order: `handle_completion_keys`, then `handle_indent_keys`.
   - `REINDENT_ALT` (Shift) is consumed before `REINDENT`.
   - Reindent and toggle comment set `Document::pending_reindent` / `pending_comment`, which are applied on the next editor frame. `⌘/Ctrl+/` also matches with Shift held (`/` is Shift+7 on Nordic layouts).
-- **File tree error dots:** painted circles in room reserved by an empty atom (`ErrorMarks` in `ui.rs`); a `•` glyph would clash with the tab's unsaved marker. clangd only reports diagnostics for open files.
+- **File tree rows** (`Tree::row` in `ui.rs`) are painted by hand, not `CollapsingHeader` + buttons, so arrows, icons and names line up in columns at every depth (`name_x`). Folder open state is egui temp data keyed by path. Icons are shapes (`app/icons.rs`), since the emoji font's are tilted. Rows expose `Role::TreeItem` with the bare name; tabs have the same label, so tests look tree items up by role (`tree_item`).
+- **File tree error dots:** painted circles after the name (`ErrorMarks`); a `•` glyph would clash with the tab's unsaved marker. clangd only reports diagnostics for open files.
 - **Escape:** egui's `Memory::begin_pass` unfocuses on Esc before any widget code runs. While the completion list or the parameter hint is open, the TextEdit's `EventFilter.escape` is set. Esc closes the list first, then the hint (`take_escape`).
 - **Clicking a popup** (completion list, diagnostic popup) must not unfocus the editor. While the pointer is over their layer, `surrender_focus_on = Never` is set. Both tricks come from egui's own `CompletionPopup`, which we don't use: it anchors to the whole widget and is synchronous.
 - **Line height:** every section gets `TextFormat::line_height` (`config.line_height` × `font_size`); egui centres glyphs in the taller row. Anything painted per row (gutter numbers, ghost text) must be centred on the row rect, not placed at its top.
@@ -219,6 +223,7 @@ Dev hooks for scripted checks:
 - **Jumps:** `Document::jump` is applied by the editor on its next frame: cursor (and `anchor` selection) set before `TextEdit::show`, focus requested if `focus`. A focusing jump centres it instantly (`scroll_to_rect_animation` with `ScrollAnimation::none()`; plain `scroll_to_rect` animates); Back/Forward restore the exact `ScrollArea::scroll_offset`. kittest steps 0.25 s by default, which hides animations: the scroll test uses `with_step_dt(1/60)`. The editor records `Document::scroll` every frame for `NavPos`.
 - **Navigation keys** are consumed in `App::shortcuts` before the editor runs. `matches_logically` allows extra Alt, so Ctrl+Alt+arrow comes before Alt+arrow in `BACK`/`FORWARD`. GNOME takes Ctrl+Alt+arrows for workspaces (hence Alt+arrows), and macOS skips ⌥+arrows (word moves).
 - **File operations** (`app/files_ui.rs`, helpers in `project.rs`): the tree's context menus and drag and drop produce a `TreeAction`; dialogs are one `FileDialog` modal. Rename takes a root-relative path, so it also moves. `move_path` saves dirty docs under the path first, renames, then each doc gets `set_path` plus didClose/didOpen under its new uri. Delete is permanent (`remove_dir_all`) and closes tabs unsaved. After each change the tree is refreshed at once (the watcher comes later) and `App::reveal` opens the folders down to the new item via `CollapsingHeader::open(Some(true))`. Drag: items set a `PathBuf` payload (`dnd_set_drag_payload`; folder headers get `interact(Sense::drag())`), folder headers, the project name and the empty space below the tree are drop targets. In kittest, drag with `PointerButton` events and `hover_at` steps in between. Back/Forward entries for moved or deleted files just fail to open. New File's `FileType` dropdown (default C file + header) names the files from a base name and fills them (`project::header_text`/`source_text`); all targets are checked before any is created, and the cursor lands between the header's guard lines. kittest finds the dropdown by `Role::ComboBox` (it has no label, only a value).
+- **File tree keys:** the tree has one focus target, `tree_id()` (registered with `Sense::focusable_noninteractive` over the scroll area); rows aren't focusable. Clicking a row or Alt+1/⌘1 (`FOCUS_TREE`, `toggle_tree_focus`) focuses it. While focused, `set_focus_lock_filter` claims the arrows (else egui's `Memory::begin_pass` moves focus to other widgets on them). `tree_keys` runs before the tree is drawn, on last frame's visible rows (`App::tree_rows`); the cursor (`App::tree_cursor`) is outlined only while focused. Enter on a file opens it (focus stays); → opens it and focuses its editor (`focus_editor`: an editor without a saved cursor gets one at 0, since egui's `cursor_at_end` would put it at the end). A fresh ← in the editor with the cursor at 0 and nothing selected goes back to the tree (`left_out_of_editor`, in `shortcuts`); egui sets `repeat` itself from whether the key is still down, so holding ← to reach the start stops there (tests must send key releases, or the next press counts as a repeat). egui-winit only holds back text for Ctrl/Cmd, so Alt+1 also delivers the text "1" in the same frame; `shortcuts` drops the frame's `Event::Text` events, or the editor focused by the toggle would type it. kittest gives each `harness.event` its own frame, so the test pushes both via `input_mut()`.
 - **Parameter hint:** a non-interactive `Area` above the cursor (below if the completion list flipped above).
 
 ### clangd / LSP
@@ -269,6 +274,7 @@ Dev hooks for scripted checks:
   - **Light-mode text:** `App::new` tweaks only the light style: `FontColorTransferFunction::Gamma(0.6)` (egui's light default `Off` draws thin, grayish glyphs) near-black `noninteractive`/`inactive` widget text (egui's are gray 80/60), and panels at gray 252 (egui: 248) next to the white editor.
 - **History:**
   - `open_project` records the root in `history.toml`.
+  - **Sessions:** `save_session` (on quit via `on_exit`, and in `open_project` before switching) stores the open tabs in dock order with canonical paths (CLI paths may be relative to the start dir), `cursor_char`, `Document::scroll` and the active tab. `open_project(root, restore)` then reopens them with `go_to` jumps (exact scroll; only the active one focuses). `App::new` passes `restore = false` when files are given on the command line. Sessions are kept only for projects in `recent`; missing files are skipped.
   - With no project argument, `App::new` opens `history.last_project()`.
   - Open Folder… and Open Recent go through `request_open_project`, which saves everything first (`open_project` clears all docs) and shows the unsaved-changes modal only if a save fails.
   - Open Folder in New Window… just starts another `cthrough <dir>` process (`current_exe`); the processes share nothing but `history.toml` (last writer wins).

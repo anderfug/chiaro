@@ -4,6 +4,7 @@
 mod clangd;
 mod configure;
 mod files_ui;
+mod icons;
 mod search_ui;
 #[cfg(test)]
 mod tests;
@@ -29,7 +30,7 @@ use crate::diagnostics::{LineIndex, LspPos, Severity, byte_index, char_index};
 use crate::document::{DocId, Document, Jump};
 use crate::editor;
 use crate::highlight::{self, Highlighter, Theme};
-use crate::history::History;
+use crate::history::{self, History};
 use crate::lang::Lang;
 use crate::lsp::client::RequestId;
 use crate::lsp::{LspClient, LspEvent, uri_to_path};
@@ -59,6 +60,12 @@ const FIND_IN_PROJECT: KeyboardShortcut =
 const REPLACE_IN_PROJECT: KeyboardShortcut =
     KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::R);
 const GOTO_DEFINITION: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::B);
+/// Into the file tree and back to the editor, IntelliJ style. On macOS ⌥1
+/// types a character, so it's ⌘1 there.
+#[cfg(not(target_os = "macos"))]
+const FOCUS_TREE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::ALT, Key::Num1);
+#[cfg(target_os = "macos")]
+const FOCUS_TREE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::MAC_CMD, Key::Num1);
 /// Back/Forward, IntelliJ style: Ctrl+Alt+arrows (⌥⌘ on macOS) and ⌘[ / ⌘].
 /// GNOME takes Ctrl+Alt+arrows for workspaces, so Linux also gets Alt+arrows
 /// (on macOS those move by word). Checked in order: Ctrl+Alt before Alt.
@@ -116,6 +123,13 @@ pub struct App {
     file_dialog: Option<files_ui::FileDialog>,
     /// Expand the file tree down to this path next frame (a new or moved item).
     reveal: Option<PathBuf>,
+    /// The file tree's keyboard cursor (shown while the tree has focus).
+    tree_cursor: Option<PathBuf>,
+    /// The tree's visible rows last frame, in order, and whether each is a
+    /// folder: what the arrow keys move through.
+    tree_rows: Vec<(PathBuf, bool)>,
+    /// Scroll the cursor row into view on the next frame.
+    tree_scroll: bool,
     allow_quit: bool,
     /// The build compiles the project's own C++ sources: `.h` files are C++.
     cpp_project: bool,
@@ -206,6 +220,9 @@ impl App {
             confirm_switch: None,
             file_dialog: None,
             reveal: None,
+            tree_cursor: None,
+            tree_rows: Vec::new(),
+            tree_scroll: false,
             cpp_project: false,
             allow_quit: false,
             history,
@@ -223,7 +240,8 @@ impl App {
             }),
         };
         if let Some(root) = root {
-            app.open_project(root.clone());
+            // Files on the command line replace the remembered tabs.
+            app.open_project(root.clone(), files.is_empty());
             for file in files {
                 let path = if file.is_absolute() {
                     file
@@ -257,12 +275,14 @@ impl App {
 
     // ---------------------------------------------------------------- project
 
-    fn open_project(&mut self, root: PathBuf) {
+    /// Open `root`; `restore` reopens its tabs as they were last left.
+    fn open_project(&mut self, root: PathBuf, restore: bool) {
         let root = std::fs::canonicalize(&root).unwrap_or(root);
         if !root.is_dir() {
             self.status = format!("not a directory: {}", root.display());
             return;
         }
+        self.save_session();
         if let Some(lsp) = self.lsp.take() {
             lsp.shutdown();
         }
@@ -281,6 +301,56 @@ impl App {
         self.symbols = ProjectSymbols::default();
         self.scan_symbols();
         self.start_lsp();
+        if restore {
+            self.restore_session();
+        }
+    }
+
+    /// Remember the open tabs, their cursors and scroll offsets, and the
+    /// active tab of the current project in `history.toml`.
+    fn save_session(&mut self) {
+        let Some(root) = self.root().map(Path::to_path_buf) else {
+            return;
+        };
+        let active = self.active_doc();
+        let ids: Vec<DocId> = self.dock.iter_all_tabs().map(|(_, id)| *id).collect();
+        let tabs = ids
+            .iter()
+            .filter_map(|id| self.docs.get(id))
+            .map(|doc| history::Tab {
+                // Canonical: `path` may be relative to where cthrough started.
+                path: doc.canonical.clone(),
+                cursor: doc.cursor_char,
+                scroll: [doc.scroll.x, doc.scroll.y],
+            })
+            .collect();
+        let session = history::Session {
+            root,
+            active: active.and_then(|a| ids.iter().position(|id| *id == a)),
+            tabs,
+        };
+        self.history.set_session(session);
+        self.history.save();
+    }
+
+    /// Reopen the current project's remembered tabs, each at its cursor and
+    /// scroll offset; the active one gets focus. Files gone since are skipped.
+    fn restore_session(&mut self) {
+        let Some(session) = self.root().and_then(|r| self.history.session(r)).cloned() else {
+            return;
+        };
+        for (i, tab) in session.tabs.iter().enumerate() {
+            let focus = session.active == Some(i);
+            self.go_to(&tab.path, |text| Jump {
+                cursor: tab.cursor.min(text.chars().count()),
+                anchor: None,
+                scroll: Some(egui::vec2(tab.scroll[0], tab.scroll[1])),
+                focus,
+            });
+        }
+        if let Some(tab) = session.active.and_then(|i| session.tabs.get(i)) {
+            self.open_file(&tab.path); // makes it the active tab again
+        }
     }
 
     /// Does the compile database build the project's own C++ sources? Then
@@ -363,7 +433,7 @@ impl App {
         if !self.save_all() {
             self.confirm_switch = Some(dir);
         } else {
-            self.open_project(dir);
+            self.open_project(dir, true);
         }
     }
 
@@ -600,6 +670,19 @@ impl App {
         if ctx.input_mut(|i| i.consume_shortcut(&GOTO_DEFINITION)) {
             self.request_goto_definition();
         }
+        if self.left_out_of_editor(ctx) {
+            self.toggle_tree_focus(ctx);
+        }
+        if ctx.input_mut(|i| {
+            let hit = i.consume_shortcut(&FOCUS_TREE);
+            if hit {
+                // Alt+1 may also arrive as the text "1"; don't type it.
+                i.events.retain(|e| !matches!(e, egui::Event::Text(_)));
+            }
+            hit
+        }) {
+            self.toggle_tree_focus(ctx);
+        }
         let pressed = |keys: &[KeyboardShortcut], button| {
             ctx.input_mut(|i| {
                 keys.iter().any(|k| i.consume_shortcut(k)) || i.pointer.button_pressed(button)
@@ -611,6 +694,28 @@ impl App {
         if pressed(FORWARD, egui::PointerButton::Extra2) {
             self.navigate(true);
         }
+    }
+
+    /// A fresh ← (not a key repeat, so holding ← to reach the start stops
+    /// there) with the editor's cursor already at the very start of the file
+    /// and nothing selected: consumed, to move focus to the file tree.
+    fn left_out_of_editor(&mut self, ctx: &egui::Context) -> bool {
+        let Some(id) = self.active_doc() else {
+            return false;
+        };
+        let edit_id = editor::edit_id(id);
+        if !ctx.memory(|m| m.has_focus(edit_id)) || editor::find::selection(ctx, edit_id) != (0, 0)
+        {
+            return false;
+        }
+        ctx.input_mut(|i| {
+            let fresh_left = |e: &egui::Event| {
+                matches!(e, egui::Event::Key { key: Key::ArrowLeft, pressed: true, repeat: false, modifiers, .. } if modifiers.is_none())
+            };
+            let hit = i.events.iter().any(fresh_left);
+            i.events.retain(|e| !fresh_left(e));
+            hit
+        })
     }
 
     /// Ask for the definition of the name at the active editor's cursor.
@@ -702,7 +807,13 @@ impl eframe::App for App {
                 .default_size(180.0)
                 .show(ui, |ui| self.log_panel(ui));
         }
+        // No top margin: the project name lines up with the tab bar.
+        let files_frame = egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin {
+            top: 0,
+            ..egui::Margin::symmetric(8, 2)
+        });
         egui::Panel::left("files")
+            .frame(files_frame)
             .resizable(true)
             .default_size(230.0)
             .show(ui, |ui| self.file_tree(ui));
@@ -731,7 +842,13 @@ impl eframe::App for App {
                     close_requests: Vec::new(),
                     last_query: &mut self.last_query,
                 };
+                // The editor fills the tab body: no margin, border or rounding.
+                let mut style = egui_dock::Style::from_egui(ui.style());
+                style.tab.tab_body.inner_margin = egui::Margin::ZERO;
+                style.tab.tab_body.stroke = egui::Stroke::NONE;
+                style.tab.tab_body.corner_radius = egui::CornerRadius::ZERO;
                 DockArea::new(&mut self.dock)
+                    .style(style)
                     .show_close_buttons(true)
                     .show_add_buttons(false)
                     .show_leaf_collapse_buttons(false)
@@ -758,6 +875,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self) {
+        self.save_session();
         if let Some(lsp) = self.lsp.take() {
             lsp.shutdown();
         }

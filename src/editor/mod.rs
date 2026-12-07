@@ -21,7 +21,7 @@ use egui::{
 
 use crate::completion::{self, Session, Trigger};
 use crate::diagnostics::{Diagnostic, LineIndex, Severity, byte_index, char_index};
-use crate::document::Document;
+use crate::document::{DocId, Document};
 use crate::highlight::{self, Highlighter, Theme};
 use crate::indent;
 use crate::signature::{self, Signature};
@@ -41,6 +41,11 @@ pub fn severity_color(s: Severity, dark: bool) -> Color32 {
     }
 }
 
+/// The editor widget's id for `doc` (to give it keyboard focus).
+pub fn edit_id(doc: DocId) -> Id {
+    Id::unique(("editor", doc))
+}
+
 /// Show the editor for `doc` (with its find bar on top, if open). Returns
 /// true if the text changed. `last_query` is shared by all find bars.
 pub fn show(
@@ -55,7 +60,7 @@ pub fn show(
     let char_w = ui.ctx().fonts_mut(|f| f.glyph_width(&theme.font, '0'));
     let gutter_w = digits as f32 * char_w + 22.0;
 
-    let edit_id = Id::unique(("editor", doc.id));
+    let edit_id = edit_id(doc.id);
     if let Some(replace) = doc.pending_find.take() {
         find::open(ui, doc, edit_id, replace, last_query);
     }

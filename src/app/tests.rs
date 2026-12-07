@@ -331,6 +331,61 @@ fn smart_indent_and_reindent() {
 // ------------------------------------------- menus, config, history
 
 #[test]
+fn open_tabs_and_positions_come_back() {
+    let files = TempDir::new("session-files");
+    let hist = files.join("history.toml");
+    let (dir, other) = (project("session", &[]), project("session-other", &[]));
+    let start = |root: Option<&Path>, files: &[&str]| {
+        app(
+            Config::default(),
+            History::load_from(hist.clone()),
+            root,
+            files,
+        )
+    };
+
+    // Two tabs; main.c active with the cursor three lines down.
+    let mut harness = start(Some(&dir), &["src/util.c", "src/main.c"]);
+    focus_editor_of(&mut harness, "main.c");
+    for _ in 0..3 {
+        harness.key_press(Key::ArrowDown);
+    }
+    harness.run_steps(2);
+    let (name, cursor) = active(&mut harness);
+    assert_eq!(name, "main.c");
+    assert!(cursor > 0);
+    eframe::App::on_exit(harness.state_mut()); // quitting saves the session
+    drop(harness);
+
+    // Started without a project: the last one, with its tabs as left.
+    let mut harness = start(None, &[]);
+    harness.run_steps(3);
+    let tabs: Vec<String> = harness
+        .state()
+        .dock
+        .iter_all_tabs()
+        .map(|(_, id)| harness.state().docs[id].file_name())
+        .collect();
+    assert_eq!(tabs, ["util.c", "main.c"]);
+    assert_eq!(active(&mut harness), ("main.c".to_owned(), cursor));
+
+    // Switching projects saves too; coming back restores.
+    harness.state_mut().open_project(other.to_path_buf(), true);
+    harness.run_steps(2);
+    assert!(harness.state().docs.is_empty(), "nothing remembered there");
+    harness.state_mut().open_project(dir.to_path_buf(), true);
+    harness.run_steps(3);
+    assert_eq!(harness.state().docs.len(), 2);
+    assert_eq!(active(&mut harness), ("main.c".to_owned(), cursor));
+    drop(harness);
+
+    // Files on the command line replace the remembered tabs.
+    let mut harness = start(Some(&dir), &["src/util.h"]);
+    assert_eq!(harness.state().docs.len(), 1);
+    assert_eq!(active(&mut harness).0, "util.h");
+}
+
+#[test]
 fn theme_and_recent_projects_persist() {
     let files = TempDir::new("persist-files");
     let cfg = files.write("config.toml", "# my settings\nfont_size = 14.0\n");
@@ -372,7 +427,7 @@ fn theme_and_recent_projects_persist() {
     harness.run_steps(2);
 
     // Open Recent lists the newest first and opens a project.
-    harness.state_mut().open_project(b.to_path_buf());
+    harness.state_mut().open_project(b.to_path_buf(), true);
     harness.run_steps(2);
     assert_eq!(saved(), [canonical(&b), canonical(&a)]);
     open_recent_menu(&mut harness);
@@ -873,7 +928,7 @@ fn hide_unused_includes_drops_clangds_warning() {
 /// The active editor's selection (sorted char indices).
 fn selection(harness: &mut Harness<'_, App>) -> (usize, usize) {
     let id = harness.state_mut().active_doc().unwrap();
-    editor::find::selection(&harness.ctx, egui::Id::unique(("editor", id)))
+    editor::find::selection(&harness.ctx, editor::edit_id(id))
 }
 
 /// The `n`th single-line text field (find query, replacement…).
@@ -1055,9 +1110,14 @@ fn selecting_after_undo_keeps_redo() {
 
 // ------------------------------------------------- file operations
 
-/// Right-click the tree item labelled `item` and choose `entry`.
+/// The file tree item named `name` (a tab may have the same label).
+fn tree_item<'a>(harness: &'a Harness<'_, App>, name: &'a str) -> egui_kittest::Node<'a> {
+    harness.get_by_role_and_label(Role::TreeItem, name)
+}
+
+/// Right-click the tree item named `item` and choose `entry`.
 fn tree_menu(harness: &mut Harness<'_, App>, item: &str, entry: &str) {
-    harness.get_by_label(item).click_secondary();
+    tree_item(harness, item).click_secondary();
     harness.run_steps(2);
     harness.get_by_label(entry).click();
     harness.run_steps(2);
@@ -1152,7 +1212,7 @@ fn rename_moves_the_open_file_with_its_edits() {
     focus_editor(&mut harness);
     type_text(&mut harness, "/* moved */");
     // The stem `main` is selected: typing replaces it.
-    tree_menu(&mut harness, "📝 main.c", "Rename…");
+    tree_menu(&mut harness, "main.c", "Rename…");
     type_name(&mut harness, "app/blink");
     let new = dir.join("src/app/blink.c");
     assert!(!dir.join("src/main.c").exists());
@@ -1165,7 +1225,9 @@ fn rename_moves_the_open_file_with_its_edits() {
     assert_eq!(doc.canonical, canonical(&new));
     assert_eq!(doc.file_name(), "blink.c");
     assert!(
-        harness.query_by_label("📝 blink.c").is_some(),
+        harness
+            .query_by_role_and_label(Role::TreeItem, "blink.c")
+            .is_some(),
         "revealed in the tree"
     );
 
@@ -1184,14 +1246,14 @@ fn delete_asks_then_removes_and_closes_the_tab() {
     let mut harness = app_on(&dir, &["src/util.c"]);
     harness.get_by_label("src").click();
     harness.run_steps(2);
-    tree_menu(&mut harness, "📝 util.c", "Delete…");
+    tree_menu(&mut harness, "util.c", "Delete…");
     harness
         .get_by_role_and_label(Role::Button, "Cancel")
         .click();
     harness.run_steps(2);
     assert!(dir.join("src/util.c").exists(), "cancelled");
 
-    tree_menu(&mut harness, "📝 util.c", "Delete…");
+    tree_menu(&mut harness, "util.c", "Delete…");
     harness
         .get_by_role_and_label(Role::Button, "Delete")
         .click();
@@ -1208,13 +1270,145 @@ fn delete_asks_then_removes_and_closes_the_tab() {
     assert!(!dir.join("src").exists());
 }
 
+/// The file tree's keyboard cursor, by file name.
+fn tree_cursor(harness: &Harness<'_, App>) -> Option<String> {
+    let path = harness.state().tree_cursor.as_ref()?;
+    Some(path.file_name()?.to_string_lossy().into_owned())
+}
+
+fn press(harness: &mut Harness<'_, App>, key: Key) {
+    harness.key_press(key);
+    harness.run_steps(2);
+}
+
+fn shown(harness: &Harness<'_, App>, name: &str) -> bool {
+    harness
+        .query_by_role_and_label(Role::TreeItem, name)
+        .is_some()
+}
+
+#[test]
+fn file_tree_keyboard_navigation() {
+    let dir = project("tree-keys", &[]);
+    let mut harness = app_on(&dir, &[]);
+
+    // A click opens `src` and gives the tree focus, the cursor on it.
+    tree_item(&harness, "src").click();
+    harness.run_steps(2);
+    assert_eq!(tree_cursor(&harness).as_deref(), Some("src"));
+    assert!(shown(&harness, "main.c"));
+
+    // Left closes the folder, Right opens it again.
+    press(&mut harness, Key::ArrowLeft);
+    assert!(!shown(&harness, "main.c"), "closed");
+    press(&mut harness, Key::ArrowRight);
+    assert!(shown(&harness, "main.c"), "open");
+
+    // Down/Up move through the visible rows.
+    press(&mut harness, Key::ArrowDown);
+    assert_eq!(tree_cursor(&harness).as_deref(), Some("main.c"));
+    press(&mut harness, Key::ArrowDown);
+    assert_eq!(tree_cursor(&harness).as_deref(), Some("util.c"));
+    press(&mut harness, Key::ArrowUp);
+    assert_eq!(tree_cursor(&harness).as_deref(), Some("main.c"));
+
+    // Enter on a file opens it; the tree keeps focus.
+    press(&mut harness, Key::Enter);
+    assert_eq!(active(&mut harness).0, "main.c");
+    let id = harness.state_mut().active_doc().unwrap();
+    let editor_focused = |h: &Harness<'_, App>| h.ctx.memory(|m| m.has_focus(editor::edit_id(id)));
+    assert!(!editor_focused(&harness));
+    press(&mut harness, Key::ArrowDown);
+    assert_eq!(
+        tree_cursor(&harness).as_deref(),
+        Some("util.c"),
+        "still in the tree"
+    );
+    press(&mut harness, Key::ArrowUp);
+
+    // Right on a file opens it and focuses its editor.
+    press(&mut harness, Key::ArrowRight);
+    assert!(editor_focused(&harness));
+
+    // Left at the very start of the file goes back to the tree, but not as
+    // a key repeat (holding ← to get there), nor from elsewhere in the file.
+    // egui marks a press as a repeat while the key is still down.
+    let left = |h: &mut Harness<'_, App>, pressed| {
+        h.input_mut().events.push(egui::Event::Key {
+            key: Key::ArrowLeft,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        });
+        h.run_steps(2);
+    };
+    harness.key_press(Key::ArrowRight);
+    harness.run_steps(2);
+    left(&mut harness, true);
+    assert!(
+        editor_focused(&harness),
+        "from char 1: just moves to the start"
+    );
+    assert_eq!(active(&mut harness).1, 0);
+    left(&mut harness, true);
+    assert!(editor_focused(&harness), "held down: a repeat stays");
+    left(&mut harness, false);
+    left(&mut harness, true);
+    assert!(!editor_focused(&harness), "a fresh press leaves");
+    left(&mut harness, false);
+    assert_eq!(tree_cursor(&harness).as_deref(), Some("main.c"));
+    press(&mut harness, Key::ArrowRight);
+    assert!(editor_focused(&harness));
+
+    // Alt+1 goes to the tree (cursor on the active file) and back. On Linux
+    // the key also arrives as the text "1" in the same frame (`h.event`
+    // would give each its own frame), which must not be typed.
+    let focus_tree = |h: &mut Harness<'_, App>| {
+        h.input_mut().events.extend([
+            egui::Event::Key {
+                key: FOCUS_TREE.logical_key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: FOCUS_TREE.modifiers,
+            },
+            egui::Event::Text("1".into()),
+        ]);
+        h.run_steps(2);
+    };
+    let original = text(&harness);
+    focus_tree(&mut harness);
+    assert_eq!(text(&harness), original, "no \"1\" typed");
+    assert!(!editor_focused(&harness));
+    assert_eq!(tree_cursor(&harness).as_deref(), Some("main.c"));
+    // Arrows move the tree's cursor, not the editor's.
+    let before = active(&mut harness).1;
+    press(&mut harness, Key::ArrowDown);
+    assert_eq!(tree_cursor(&harness).as_deref(), Some("util.c"));
+    assert_eq!(active(&mut harness).1, before);
+    focus_tree(&mut harness);
+    assert!(editor_focused(&harness));
+    assert_eq!(text(&harness), original, "no \"1\" typed on the way back");
+
+    // Enter on a folder closes (and opens) it.
+    focus_tree(&mut harness);
+    press(&mut harness, Key::ArrowUp);
+    press(&mut harness, Key::ArrowUp);
+    assert_eq!(tree_cursor(&harness).as_deref(), Some("src"));
+    press(&mut harness, Key::Enter);
+    assert!(!shown(&harness, "main.c"), "closed");
+    press(&mut harness, Key::Enter);
+    assert!(shown(&harness, "main.c"), "open");
+}
+
 #[test]
 fn dragging_a_file_onto_a_folder_moves_it() {
     let dir = project("drag", &[("lib/x.h", "")]);
     let mut harness = app_on(&dir, &["src/util.c"]);
     harness.get_by_label("src").click();
     harness.run_steps(2);
-    let from = harness.get_by_label("📝 util.c").rect().center();
+    let from = tree_item(&harness, "util.c").rect().center();
     let to = harness.get_by_label("lib").rect().center();
     let button = |pos, pressed| egui::Event::PointerButton {
         pos,

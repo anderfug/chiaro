@@ -40,7 +40,7 @@ cargo build --release
 ./target/release/cthrough [PROJECT_DIR] [FILES...]
 ```
 
-Without a folder, cthrough reopens the last project. To build for an Intel Mac from an Apple Silicon Mac:
+Without a folder, cthrough reopens the last project. Every project reopens with the tabs it was left with, each at its cursor and scroll position (unless files are given on the command line). To build for an Intel Mac from an Apple Silicon Mac:
 
 ```sh
 rustup target add x86_64-apple-darwin
@@ -69,6 +69,11 @@ If a project has no `compile_commands.json` yet, a banner offers to generate it,
 | Ctrl+Space, Tab | Show completions, accept |
 | ⌘/Ctrl+B | Go to definition |
 | Alt+← / Alt+→ (macOS: ⌘[ / ⌘]) | Back / Forward |
+| Alt+1 (macOS: ⌘1) | Focus the file tree, or back to the editor |
+| ↑ / ↓ (in the file tree) | Move |
+| → / ← (in the file tree) | Open / close folder; → on a file opens it and moves into its editor |
+| Enter (in the file tree) | Open / close folder, open file (focus stays in the tree) |
+| ← at the very start of a file | Back to the file tree |
 
 ## Configuration
 

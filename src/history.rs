@@ -1,6 +1,7 @@
 //! Recently opened projects, written by the app to `history.toml` in the
 //! data dir (`~/.local/share/cthrough/history.toml` on Linux). The newest
-//! one reopens when cthrough starts without a project argument.
+//! one reopens when cthrough starts without a project argument, and each
+//! one's open tabs come back with it.
 
 use std::path::{Path, PathBuf};
 
@@ -14,9 +15,34 @@ pub const RECENT_MAX: usize = 8;
 pub struct History {
     /// Project folders, most recent first.
     pub recent: Vec<PathBuf>,
+    /// The open tabs of recent projects, as they were left.
+    pub sessions: Vec<Session>,
     /// Where `save` writes; `None` never writes (tests).
     #[serde(skip)]
     path: Option<PathBuf>,
+}
+
+/// A project's open tabs when it was last closed.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Session {
+    /// The project folder (canonical, as in `recent`).
+    pub root: PathBuf,
+    /// Index of the active tab in `tabs`.
+    pub active: Option<usize>,
+    /// Open tabs in order (last: TOML wants tables after plain values).
+    pub tabs: Vec<Tab>,
+}
+
+/// An open file and where its editor was.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Tab {
+    pub path: PathBuf,
+    /// Cursor as a char index.
+    pub cursor: usize,
+    /// The editor's scroll offset (x, y).
+    pub scroll: [f32; 2],
 }
 
 impl History {
@@ -49,6 +75,19 @@ impl History {
         self.recent.retain(|d| *d != dir);
         self.recent.insert(0, dir);
         self.recent.truncate(RECENT_MAX);
+    }
+
+    /// How `root` was left, if remembered.
+    pub fn session(&self, root: &Path) -> Option<&Session> {
+        self.sessions.iter().find(|s| s.root == root)
+    }
+
+    /// Remember `session` (replacing its project's old one); sessions of
+    /// projects no longer in the recent list are dropped.
+    pub fn set_session(&mut self, session: Session) {
+        self.sessions.retain(|s| s.root != session.root);
+        self.sessions.push(session);
+        self.sessions.retain(|s| self.recent.contains(&s.root));
     }
 
     /// The newest recent project that still exists.
@@ -101,6 +140,38 @@ mod tests {
             back.recent,
             [Path::new("/nonexistent/b"), Path::new("/nonexistent/a")]
         );
+    }
+
+    #[test]
+    fn sessions_round_trip_and_follow_the_recent_list() {
+        let dir = TempDir::new("history-sessions");
+        let path = dir.join("history.toml");
+        let mut h = History::load_from(path.clone());
+        let a = Path::new("/nonexistent/a");
+        h.add_recent(a);
+        let session = |root: &Path, cursor| Session {
+            root: root.to_path_buf(),
+            active: Some(1),
+            tabs: vec![
+                Tab {
+                    path: root.join("src/main.c"),
+                    cursor,
+                    scroll: [0.0, 120.5],
+                },
+                Tab {
+                    path: root.join("src/util.c"),
+                    ..Tab::default()
+                },
+            ],
+        };
+        h.set_session(session(a, 7));
+        h.set_session(session(a, 9));
+        // Not a recent project: not kept.
+        h.set_session(session(Path::new("/nonexistent/other"), 1));
+        h.save();
+        let back = History::load_from(path);
+        assert_eq!(back.sessions, [session(a, 9)]);
+        assert_eq!(back.session(a), Some(&session(a, 9)));
     }
 
     #[test]

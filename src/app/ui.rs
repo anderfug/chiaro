@@ -1,6 +1,7 @@
 //! Menus, banner, status bar, file tree, log panel, dialogs and tabs.
 
 use super::files_ui::TreeAction;
+use super::icons::{self, Icon};
 use super::*;
 
 impl App {
@@ -120,6 +121,17 @@ impl App {
                     .clicked()
                 {
                     self.request_goto_definition();
+                }
+                if ui
+                    .add_enabled(
+                        self.project.is_some(),
+                        egui::Button::new("File Tree")
+                            .shortcut_text(ui.ctx().format_shortcut(&FOCUS_TREE)),
+                    )
+                    .clicked()
+                {
+                    let ctx = ui.ctx().clone();
+                    self.toggle_tree_focus(&ctx);
                 }
                 // The last binding is the one that works everywhere (Alt+arrow
                 // on Linux, ⌘[ / ⌘] on macOS).
@@ -276,6 +288,22 @@ impl App {
     }
 
     pub(super) fn file_tree(&mut self, ui: &mut egui::Ui) {
+        let focused = ui.memory(|m| m.has_focus(tree_id()));
+        let mut open_file = None;
+        if focused {
+            // Keep egui from moving focus to other widgets on arrow keys.
+            ui.memory_mut(|m| {
+                m.set_focus_lock_filter(
+                    tree_id(),
+                    egui::EventFilter {
+                        horizontal_arrows: true,
+                        vertical_arrows: true,
+                        ..Default::default()
+                    },
+                );
+            });
+            open_file = self.tree_keys(ui);
+        }
         let Some(project) = self.project.as_mut() else {
             ui.vertical_centered(|ui| {
                 ui.add_space(20.0);
@@ -300,31 +328,109 @@ impl App {
         };
         let mut action: Option<TreeAction> = None;
         let reveal = self.reveal.take();
-        let tree = Tree {
+        let cursor = self.tree_cursor.clone().filter(|_| focused);
+        let mut tree = Tree {
             active: active_path.as_deref(),
             errors: &errors,
             reveal: reveal.as_deref(),
+            cursor: cursor.as_deref(),
+            scroll_to_cursor: std::mem::take(&mut self.tree_scroll),
+            rows: Vec::new(),
+            clicked: None,
         };
         let root = project.tree.path.clone();
-        let title = ui.add(
-            egui::Label::new(RichText::new(&project.tree.name).strong())
-                .sense(egui::Sense::click()),
-        );
+        let title = project_title(ui, &project.tree.name);
         root_target(ui, &title, &root, &mut action);
-        ui.separator();
-        egui::ScrollArea::both()
+        ui.add_space(4.0);
+        let scrolled = egui::ScrollArea::both()
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
                 for node in project.tree.children().iter_mut() {
-                    tree.node(ui, node, &mut action);
+                    tree.node(ui, node, 0, &mut action);
                 }
                 // The empty space below the tree stands for the root too.
                 let rest = ui.allocate_response(ui.available_size(), egui::Sense::click());
                 root_target(ui, &rest, &root, &mut action);
             });
+        // One focus target for the whole tree; the rows themselves aren't.
+        ui.interact(
+            scrolled.inner_rect,
+            tree_id(),
+            egui::Sense::focusable_noninteractive(),
+        );
+        self.tree_rows = tree.rows;
+        if let Some(path) = tree.clicked {
+            self.tree_cursor = Some(path);
+            ui.memory_mut(|m| m.request_focus(tree_id()));
+        }
         if let Some(action) = action {
             self.tree_action(action);
         }
+        // Enter on a file opens it; Right also moves focus into it.
+        if let Some((path, focus)) = open_file
+            && let Some(id) = self.open_file(&path)
+            && focus
+        {
+            focus_editor(ui.ctx(), id);
+        }
+    }
+
+    /// Arrow keys and Enter while the file tree has focus, on last frame's
+    /// rows. Returns the file to open, and whether to focus its editor
+    /// (Enter on a file: no; Right: yes).
+    fn tree_keys(&mut self, ui: &egui::Ui) -> Option<(PathBuf, bool)> {
+        let key = |k| ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, k));
+        let (down, up) = (key(egui::Key::ArrowDown), key(egui::Key::ArrowUp));
+        let (right, left) = (key(egui::Key::ArrowRight), key(egui::Key::ArrowLeft));
+        let enter = key(egui::Key::Enter);
+        let rows = &self.tree_rows;
+        let index = self
+            .tree_cursor
+            .as_ref()
+            .and_then(|c| rows.iter().position(|(p, _)| p == c));
+        if down || up {
+            let next = match index {
+                Some(i) if down => (i + 1).min(rows.len().saturating_sub(1)),
+                Some(i) => i.saturating_sub(1),
+                None => 0,
+            };
+            if let Some((path, _)) = rows.get(next) {
+                self.tree_cursor = Some(path.clone());
+                self.tree_scroll = true;
+            }
+            return None;
+        }
+        let (path, is_dir) = rows.get(index?)?.clone();
+        if !is_dir {
+            return (enter || right).then_some((path, right));
+        }
+        let open = is_open(ui.ctx(), &path);
+        if enter || (right && !open) || (left && open) {
+            set_open(ui.ctx(), &path, !open);
+        }
+        None
+    }
+
+    /// Alt+1 / ⌘1: from the editor into the file tree, with the cursor on the
+    /// active file (its folders opened), or from the tree back to the editor.
+    pub(super) fn toggle_tree_focus(&mut self, ctx: &egui::Context) {
+        let active = self.active_doc();
+        if ctx.memory(|m| m.has_focus(tree_id())) {
+            if let Some(id) = active {
+                focus_editor(ctx, id);
+            }
+            return;
+        }
+        let path = active
+            .and_then(|id| self.docs.get(&id))
+            .map(|d| d.path.clone());
+        if path.is_some() {
+            self.reveal.clone_from(&path);
+            self.tree_scroll = true;
+        }
+        self.tree_cursor = path.or_else(|| self.tree_rows.first().map(|(p, _)| p.clone()));
+        ctx.memory_mut(|m| m.request_focus(tree_id()));
     }
 
     pub(super) fn log_panel(&mut self, ui: &mut egui::Ui) {
@@ -378,7 +484,7 @@ impl App {
                 self.confirm_switch = None;
                 match choice {
                     Choice::Save if !self.save_all() => {}
-                    Choice::Save | Choice::Discard => self.open_project(dir),
+                    Choice::Save | Choice::Discard => self.open_project(dir, true),
                     Choice::Cancel => {}
                 }
             }
@@ -495,33 +601,12 @@ struct ErrorMarks {
     color: egui::Color32,
 }
 
-/// Room reserved after a tree label for the error dot.
-const DOT_ROOM: f32 = 10.0;
+/// Room after a tree item's name for the error dot.
+const DOT_ROOM: f32 = 14.0;
 
 impl ErrorMarks {
     fn has(&self, path: &Path) -> bool {
         self.files.iter().any(|f| f.starts_with(path))
-    }
-
-    /// `name`, plus room for the dot if `path` (a file or folder) has errors.
-    fn label<'a>(&self, path: &Path, name: String) -> egui::Atoms<'a> {
-        let mut atoms = egui::Atoms::new(name);
-        if self.has(path) {
-            atoms.push_right(egui::AtomExt::atom_size(
-                egui::Atom::default(),
-                egui::vec2(DOT_ROOM, 0.0),
-            ));
-        }
-        atoms
-    }
-
-    /// Paint the dot into the room `label` left at the right of `rect`.
-    fn paint(&self, ui: &egui::Ui, path: &Path, rect: egui::Rect) {
-        if self.has(path) {
-            let x = rect.right() - ui.spacing().button_padding.x - DOT_ROOM / 2.0;
-            ui.painter()
-                .circle_filled(egui::pos2(x, rect.center().y), 3.5, self.color);
-        }
     }
 }
 
@@ -535,6 +620,33 @@ fn root_target(
 ) {
     response.context_menu(|ui| new_items(ui, root, action));
     drop_target(ui, response, root, action);
+}
+
+/// The project name above the tree, in a row shaped like the tab bar next
+/// to it (same height, text centred, same one-pixel line below), so the two
+/// line up. The files panel has no top margin for this.
+fn project_title(ui: &mut egui::Ui, name: &str) -> egui::Response {
+    let bar = egui_dock::Style::from_egui(ui.style()).tab_bar;
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), bar.height),
+        egui::Sense::click(),
+    );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::accesskit::Role::Label, true, name));
+    let painter = ui.painter();
+    let galley = painter.layout_no_wrap(
+        name.to_owned(),
+        egui::TextStyle::Body.resolve(ui.style()),
+        ui.visuals().strong_text_color(),
+    );
+    let pos = egui::pos2(rect.left(), rect.center().y - galley.size().y / 2.0);
+    painter.galley(pos, galley, ui.visuals().strong_text_color());
+    let px = ui.ctx().pixels_per_point().recip();
+    painter.hline(
+        ui.clip_rect().x_range(),
+        rect.bottom() - px,
+        (px, bar.hline_color),
+    );
+    response
 }
 
 /// "New File…" and "New Folder…" in `dir`.
@@ -609,57 +721,198 @@ struct Tree<'a> {
     errors: &'a ErrorMarks,
     /// Open the folders down to this path, and scroll to it.
     reveal: Option<&'a Path>,
+    /// The keyboard cursor's row, while the tree has focus.
+    cursor: Option<&'a Path>,
+    scroll_to_cursor: bool,
+    /// Out: the visible rows in order, and whether each is a folder.
+    rows: Vec<(PathBuf, bool)>,
+    /// Out: the row clicked this frame.
+    clicked: Option<PathBuf>,
 }
 
+/// The file tree's keyboard focus target.
+fn tree_id() -> egui::Id {
+    egui::Id::unique("file-tree")
+}
+
+/// Give keyboard focus to the editor of `doc` (drawn later this frame).
+/// A file not edited yet starts at the top (egui would put it at the end).
+fn focus_editor(ctx: &egui::Context, doc: DocId) {
+    use egui::widgets::text_edit::TextEditState;
+    let id = editor::edit_id(doc);
+    if TextEditState::load(ctx, id).is_none_or(|s| s.cursor.char_range().is_none()) {
+        let mut state = TextEditState::default();
+        let start = egui::text::CCursor::new(0);
+        state
+            .cursor
+            .set_char_range(Some(egui::text_selection::CCursorRange::one(start)));
+        state.store(ctx, id);
+    }
+    ctx.memory_mut(|m| m.request_focus(id));
+}
+
+/// Folder open state, kept in egui's temp data by path.
+fn open_id(path: &Path) -> egui::Id {
+    egui::Id::unique(("tree-open", path))
+}
+
+fn is_open(ctx: &egui::Context, path: &Path) -> bool {
+    ctx.data(|d| d.get_temp(open_id(path)).unwrap_or(false))
+}
+
+fn set_open(ctx: &egui::Context, path: &Path, open: bool) {
+    ctx.data_mut(|d| d.insert_temp(open_id(path), open));
+}
+
+/// Tree row layout: left padding, indent per depth, the arrow column and
+/// the gap after it, the icon column, and the gap before the name.
+const TREE_PAD: f32 = 4.0;
+const TREE_INDENT: f32 = 14.0;
+const ARROW_W: f32 = 12.0;
+const ARROW_GAP: f32 = 6.0;
+const ICON_W: f32 = 16.0;
+const NAME_GAP: f32 = 5.0;
+
 impl Tree<'_> {
-    fn node(&self, ui: &mut egui::Ui, node: &mut TreeNode, action: &mut Option<TreeAction>) {
+    /// One row per item, painted by hand so that at each depth the arrows,
+    /// icons and names line up in columns. Call with `item_spacing.y == 0`.
+    fn node(
+        &mut self,
+        ui: &mut egui::Ui,
+        node: &mut TreeNode,
+        depth: usize,
+        action: &mut Option<TreeAction>,
+    ) {
         let revealed = self.reveal == Some(node.path.as_path());
-        let response = if node.is_dir {
-            let mut header =
-                egui::CollapsingHeader::new(self.errors.label(&node.path, node.name.clone()))
-                    .id_salt(&node.path);
-            if self.reveal.is_some_and(|r| r.starts_with(&node.path)) && !revealed {
-                header = header.open(Some(true));
-            }
-            let header = header.show(ui, |ui| {
-                let children = node.children();
-                if children.is_empty() {
-                    ui.weak("(empty)");
-                }
-                for child in children.iter_mut() {
-                    self.node(ui, child, action);
-                }
-            });
-            let response = header.header_response.interact(egui::Sense::drag());
-            item_menu(&response, &node.path, &node.path, action);
-            drop_target(ui, &response, &node.path, action);
-            response
-        } else {
-            let is_active = self.active == Some(node.path.as_path());
-            let icon = match Lang::of(&node.path, false) {
-                _ if node.name == "CMakeLists.txt" => "⚙",
-                Some(_) => "📝",
-                None => "📄",
-            };
-            let label = self
-                .errors
-                .label(&node.path, format!("{icon} {}", node.name));
-            let response = ui.add(
-                egui::Button::selectable(is_active, label).sense(egui::Sense::click_and_drag()),
-            );
-            if response.clicked() {
+        let mut open = node.is_dir && is_open(ui.ctx(), &node.path);
+        if node.is_dir && self.reveal.is_some_and(|r| r.starts_with(&node.path)) && !revealed {
+            open = true;
+        }
+        let selected = self.active == Some(node.path.as_path());
+        let response = self.row(ui, node, depth, open, selected);
+        self.rows.push((node.path.clone(), node.is_dir));
+
+        if response.clicked() {
+            self.clicked = Some(node.path.clone());
+            if node.is_dir {
+                open = !open;
+            } else {
                 *action = Some(TreeAction::Open(node.path.clone()));
             }
+        }
+        if node.is_dir {
+            set_open(ui.ctx(), &node.path, open);
+            item_menu(&response, &node.path, &node.path, action);
+            drop_target(ui, &response, &node.path, action);
+        } else {
             let dir = node.path.parent().unwrap_or(&node.path);
             item_menu(&response, &node.path, dir, action);
-            response
-        };
-        self.errors.paint(ui, &node.path, response.rect);
+        }
         drag_source(ui, &response, &node.path, &node.name);
-        if revealed {
+        let at_cursor = self.cursor == Some(node.path.as_path());
+        if revealed || (at_cursor && self.scroll_to_cursor) {
             response.scroll_to_me(None);
         }
+
+        if open {
+            let children = node.children();
+            if children.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.add_space(name_x(depth + 1));
+                    ui.weak("(empty)");
+                });
+            }
+            for child in children.iter_mut() {
+                self.node(ui, child, depth + 1, action);
+            }
+        }
     }
+
+    /// Allocate and paint one row: highlight, arrow, icon, name, error dot.
+    fn row(
+        &self,
+        ui: &mut egui::Ui,
+        node: &TreeNode,
+        depth: usize,
+        open: bool,
+        selected: bool,
+    ) -> egui::Response {
+        let visuals = ui.visuals().clone();
+        let font = egui::TextStyle::Body.resolve(ui.style());
+        let text_color = if selected {
+            visuals.strong_text_color()
+        } else {
+            visuals.text_color()
+        };
+        let galley = ui
+            .painter()
+            .layout_no_wrap(node.name.clone(), font, text_color);
+        let height = ui.spacing().interact_size.y.max(galley.size().y) + 4.0;
+        let x_name = name_x(depth);
+        let width = ui
+            .available_width()
+            .max(x_name + galley.size().x + DOT_ROOM + TREE_PAD);
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click_and_drag());
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(egui::accesskit::Role::TreeItem, true, selected, &node.name)
+        });
+        if !ui.is_rect_visible(rect) {
+            return response;
+        }
+
+        let painter = ui.painter();
+        if selected {
+            painter.rect_filled(rect, 3.0, visuals.selection.bg_fill);
+        } else if response.hovered() {
+            painter.rect_filled(rect, 3.0, visuals.widgets.hovered.weak_bg_fill);
+        }
+        if self.cursor == Some(node.path.as_path()) {
+            painter.rect_stroke(
+                rect,
+                3.0,
+                visuals.selection.stroke,
+                egui::StrokeKind::Inside,
+            );
+        }
+        let column = |x: f32, w: f32| {
+            egui::Rect::from_min_size(
+                egui::pos2(rect.left() + x, rect.top()),
+                egui::vec2(w, height),
+            )
+        };
+        let x_arrow = x_name - NAME_GAP - ICON_W - ARROW_GAP - ARROW_W;
+        if node.is_dir {
+            icons::paint_arrow(
+                painter,
+                column(x_arrow, ARROW_W),
+                open,
+                visuals.text_color().gamma_multiply(0.55),
+            );
+        }
+        let icon_rect = column(x_arrow + ARROW_W + ARROW_GAP, ICON_W)
+            .shrink2(egui::vec2(0.0, (height - ICON_W) / 2.0));
+        Icon::of(&node.path, node.is_dir).paint(painter, icon_rect, visuals.dark_mode);
+        let name_pos = egui::pos2(
+            rect.left() + x_name,
+            rect.center().y - galley.size().y / 2.0,
+        );
+        let name_end = name_pos.x + galley.size().x;
+        painter.galley(name_pos, galley, text_color);
+        if self.errors.has(&node.path) {
+            painter.circle_filled(
+                egui::pos2(name_end + DOT_ROOM / 2.0, rect.center().y),
+                3.5,
+                self.errors.color,
+            );
+        }
+        response
+    }
+}
+
+/// Where names start at `depth`, from the row's left edge.
+fn name_x(depth: usize) -> f32 {
+    TREE_PAD + depth as f32 * TREE_INDENT + ARROW_W + ARROW_GAP + ICON_W + NAME_GAP
 }
 
 /// Renders tabs; borrows what it needs from the app for one frame.
