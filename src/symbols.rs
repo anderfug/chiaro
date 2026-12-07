@@ -5,11 +5,12 @@
 //! tags, enumerators, fields and `#define`s.
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use tree_sitter::{Node, Parser};
 
 use crate::lang::Lang;
+use crate::project::Filter;
 
 /// Files bigger than this are skipped by [`scan`] (generated tables etc.).
 const MAX_FILE_SIZE: u64 = 1 << 20;
@@ -90,12 +91,12 @@ fn innermost(mut node: Node) -> Option<Node> {
     }
 }
 
-/// Declared names of every C/C++ file under `root`, keyed by canonical
-/// path. Skips what the file tree hides (`.gitignore`, dotfiles, build
-/// output). `cpp_project` decides how `.h` files are parsed.
-pub fn scan(root: &Path, cpp_project: bool) -> HashMap<PathBuf, HashSet<String>> {
+/// Declared names of every C/C++ file in the project, keyed by canonical
+/// path. Skips what `filter` ignores (build output, dotfiles, `.gitignore`d
+/// files). `cpp_project` decides how `.h` files are parsed.
+pub fn scan(filter: &Filter, cpp_project: bool) -> HashMap<PathBuf, HashSet<String>> {
     let mut files = HashMap::new();
-    for entry in crate::project::walker(root).build().flatten() {
+    for entry in crate::project::walker(filter).build().flatten() {
         let path = entry.path();
         let Some(lang) = Lang::of(path, cpp_project) else {
             continue;
@@ -222,7 +223,8 @@ template <typename T> T clamp_to(T v) { return v; }
         root.write("build/gen.c", "int generated_fn(void);\n");
         root.write("notes.txt", "int not_c(void);\n");
         root.write("src/led.cpp", "int cpp_fn();\n");
-        let symbols = ProjectSymbols::new(scan(&root, false));
+        let filter = Filter::new(&root, &crate::config::Config::default());
+        let symbols = ProjectSymbols::new(scan(&filter, false));
         assert!(symbols.contains("cpp_fn"));
         assert!(symbols.contains("project_fn"));
         assert!(!symbols.contains("generated_fn"));

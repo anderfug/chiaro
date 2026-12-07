@@ -74,7 +74,7 @@ src/
   undo.rs          pure undo/redo history: text-only steps, typing grouped (1 s, same place)
   diagnostics.rs   Diagnostic, LineIndex (LSP UTF-16 ↔ byte), char/byte helpers
   document.rs      open file: text, dirty (hash), LSP version, layout cache, editor state
-  project.rs       lazy file tree (ignore crate), notify watcher, HIDDEN_DIRS
+  project.rs       lazy file tree, notify watcher, walker; Filter (config hidden/ignored)
   makedb.rs        `make -n` dry run → <root>/compile_commands.json; compilers_in_db()
   toolchain.rs     find clangd/cmake/make/arm-none-eabi-gcc (--version check), query-driver
                    globs, macOS login-shell env import
@@ -100,7 +100,7 @@ testproject/        the user's own projects for real-world checks (git-ignored; 
 | Window, file tree, tabs, open/edit/save, autosave (1 s), shortcuts, prompts when a save fails | ✅ |
 | Find/replace in file (⌘/Ctrl+F, ⌘/Ctrl+R) and in project (⌘/Ctrl+Shift+F/R), case-sensitive substring | ✅ |
 | Error dots in the file tree (open files only), Open Folder in New Window | ✅ |
-| Read-only viewer (files outside the project, and files over `big_file_mb`: "(big)", plain, no clangd): find, select, copy; Go to Line (Ctrl+G) everywhere; binary files show "(binary)"; over 128 MB refused | ✅ verified with a 114 MB log |
+| Read-only viewer (files outside the project, and files over `big_file_mb`: "(big)", plain, no clangd): find, select, copy; Go to Line (Ctrl+G) everywhere; binary files show "(binary)", files over 128 MB "(file size 300 MB is above limit of 128 MB)" | ✅ verified with a 114 MB log |
 | File tree: New File/Folder, Rename/move (also drag and drop), Delete (permanent, asks) | ✅ |
 | File tree keyboard: Alt+1/⌘1 focus, ↑/↓, →/← folders (→ into a file's editor), Enter opens; ← at a file's start returns | ✅ |
 | tree-sitter highlighting, line-number gutter, dark/light theme | ✅ |
@@ -140,7 +140,7 @@ Grouped by theme; sizes: small = an afternoon, medium = a day or two, large = se
 ### Git
 Shared plumbing for all git items:
 - **Choice to make:** `gix` (pure Rust, fits "no system libs") or shelling out to the `git` CLI (simplest, and the user has git anyway). Avoid `git2`, since libgit2 complicates the macOS build.
-- **Watcher:** `project.rs` ignores dot dirs, so it needs to watch `.git/HEAD` and `.git/index` (or poll) to refresh status after commits, checkouts and pulls made in the terminal.
+- **Watcher:** `project.rs` ignores changes inside `.git`, so it needs to watch `.git/HEAD` and `.git/index` (or poll) to refresh status after commits, checkouts and pulls made in the terminal.
 
 Items:
 - **Status in the file tree + branch in the status bar** (small): modified blue, new/untracked green, ignored grey, deleted shown somehow; folders tinted when something inside changed; the current branch in the status bar.
@@ -214,6 +214,11 @@ Dev hooks for scripted checks:
   - Order: `handle_completion_keys`, then `handle_indent_keys`.
   - `REINDENT` (⌘/Ctrl+L) also fires with Shift held, since egui's `consume_shortcut` ignores an extra Shift; that's fine.
   - Reindent and toggle comment set `Document::pending_reindent` / `pending_comment`, which are applied on the next editor frame. `⌘/Ctrl+/` also matches with Shift held (`/` is Shift+7 on Nordic layouts).
+- **Hidden and ignored files** (`project::Filter`, from `config.toml`'s `hidden` and `ignored`, both `.gitignore` patterns via `ignore::gitignore`):
+  - The tree (`list_dir`) leaves out only `hidden` (default `.git`). Big and binary files open safely (the viewer), so nothing else needs hiding.
+  - Ignored entries (`ignored` patterns, default `build`, `target`, `.cache`, `node_modules`, `.*`; `.gitignore`d files; anything inside an ignored folder) get `TreeNode::ignored` and `Theme::ignored` (light: the preprocessor brown). The tree checks `.gitignore` files from the root down to the listed folder, deepest rule first.
+  - Find in Project and the symbol scan go through `project::walker`, which skips hidden, ignored and gitignored entries.
+  - The watcher refreshes the tree on any change outside `.git`, but asks for a symbol rescan only for changes not matched by `hidden`/`ignored`, so a build doesn't trigger rescans.
 - **File tree rows** (`Tree::row` in `ui.rs`) are painted by hand, not `CollapsingHeader` + buttons, so arrows, icons and names line up in columns at every depth (`name_x`). Folder open state is egui temp data keyed by path. Icons are shapes (`app/icons.rs`), since the emoji font's are tilted. Rows expose `Role::TreeItem` with the bare name; tabs have the same label, so tests look tree items up by role (`tree_item`).
 - **File tree error dots:** painted circles after the name (`ErrorMarks`); a `•` glyph would clash with the tab's unsaved marker. clangd only reports diagnostics for open files.
 - **Escape:** egui's `Memory::begin_pass` unfocuses on Esc before any widget code runs. While the completion list or the parameter hint is open, the TextEdit's `EventFilter.escape` is set. Esc closes the list first, then the hint (`take_escape`).
@@ -225,7 +230,9 @@ Dev hooks for scripted checks:
   - It stays open within `DIAG_POPUP_SLACK` of the popup or its target, or during a selection drag that started inside. It closes on typing.
   - TextEdit ignores Copy when its selection is empty, so ⌘/Ctrl+C copies the label selection.
 - **Undo/redo is ours** (`undo.rs`, `Document::undo`): egui's undoer stores the cursor with the text, so a selection after an undo dropped the redo history and a resting selection became an undo step. The editor removes ⌘/Ctrl+Z, ⌘/Ctrl+Shift+Z and ⌘/Ctrl+Y before `TextEdit` sees them, and records `(text, selection)` at the end of every frame: cursor moves never make steps; single typed/deleted characters at the same place less than 1 s apart join one step; anything else (paste, Enter, reindent, replace) is its own step.
-- **Binary and huge files** (`Document::open`): a binary file (a NUL in the first 8 KB, `document::looks_binary`, also used by Find in Project) opens read-only with empty text and `binary` set; the viewer shows just "(binary)", and clangd never sees it (`lsp_lang`). Editing it as lossy UTF-8 and autosaving would corrupt it. Files over `MAX_FILE_SIZE` (128 MB) aren't opened (the status bar says why): the viewer needs the file in RAM, reading it freezes the window, and f32 coordinates get coarse.
+- **Binary and huge files** (`Document::open`): both open read-only with empty text and `Document::placeholder` set; the viewer shows just that in parentheses, and clangd never sees them (`lsp_lang`).
+  - Binary (a NUL in the first 8 KB, `document::looks_binary`, also used by Find in Project): "(binary)". Editing it as lossy UTF-8 and autosaving would corrupt it.
+  - Over `MAX_FILE_SIZE` (128 MB): not read at all, "(file size 300 MB is above limit of 128 MB)" (GB from 1 GB). The viewer needs the file in RAM, reading it freezes the window, and f32 coordinates get coarse.
 - **Autosave:** `App::autosave` saves dirty docs `AUTOSAVE` (1 s) after their last edit (quietly; a failure retries a second later). Closing a tab (Ctrl+W or its ✖, via `Viewer::close_requests`), switching project and quitting save first; the "Unsaved changes" modals only appear when a save fails.
 - **Find bar** (`editor/find.rs`): drawn above the editor or the viewer in the tab. Its matches are cached per query and `Document::edits` (bumped in `mark_edited`), capped at `MAX_FIND`, so an open bar costs nothing per frame on a big file; the editor's highlight painting still searches afresh, since the text can change earlier in the same frame. egui's unfocused `TextEdit` collapses its selection to the cursor (IME handling), so while the bar has focus the *current match* is the one ending at the cursor; bar moves are jumps with `anchor` and `focus: false` (they scroll just enough, not centre). Esc closes the bar and selects the current match. Match highlights are translucent rects painted over the galley (visible lines only), not layout sections, so the layout cache is untouched.
 - **Project search** (`app/search_ui.rs`, `search.rs`): no index; each query change starts a fresh walk (`project::walker`, files > 1 MB, binary or non-UTF-8 skipped) on a thread, open docs searched in their buffers, capped at `MAX_HITS`. Replace All first counts everything (uncapped, synchronously), asks, then edits open buffers (autosave writes them) and rewrites closed files directly. egui keeps last frame's modal layer for one more frame and drops focus behind it, so a focusing jump made from the modal is re-applied the next frame.

@@ -70,7 +70,7 @@ impl App {
 
     /// Search again for the current query (open documents: their buffers).
     fn start_project_search(&mut self) {
-        let Some(root) = self.root().map(Path::to_path_buf) else {
+        let Some(filter) = self.project.as_ref().map(|p| p.filter.clone()) else {
             return;
         };
         let open: HashMap<PathBuf, String> = self
@@ -88,7 +88,7 @@ impl App {
         let (tx, rx) = channel();
         std::thread::spawn(move || {
             let _ = tx.send(search::search_project(
-                &root,
+                &filter,
                 &query,
                 &open,
                 search::MAX_HITS,
@@ -111,7 +111,11 @@ impl App {
     }
 
     pub(super) fn project_search_modal(&mut self, ctx: &egui::Context) {
-        let Some(root) = self.root().map(Path::to_path_buf) else {
+        let Some((root, filter)) = self
+            .project
+            .as_ref()
+            .map(|p| (p.root.clone(), p.filter.clone()))
+        else {
             self.project_search = None;
             return;
         };
@@ -325,7 +329,7 @@ impl App {
                     .filter(|d| !d.big)
                     .map(|d| (d.canonical.clone(), d.text.clone()))
                     .collect();
-                let (all, _) = search::search_project(&root, &search.query, &open, usize::MAX);
+                let (all, _) = search::search_project(&filter, &search.query, &open, usize::MAX);
                 let mut files: Vec<PathBuf> = all.iter().map(|h| h.path.clone()).collect();
                 files.dedup();
                 search.confirm_all = Some((files, all.len()));

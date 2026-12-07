@@ -9,6 +9,8 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
+use crate::project::Filter;
+
 /// Files bigger than this are not searched (generated tables etc.).
 const MAX_FILE_SIZE: u64 = 1 << 20;
 /// The project search stops after this many hits.
@@ -81,7 +83,7 @@ pub fn file_count(hits: &[Hit]) -> usize {
 /// text), which are searched instead of the file on disk. The bool is true
 /// if the result stopped at `limit` hits.
 pub fn search_project(
-    root: &Path,
+    filter: &Filter,
     query: &str,
     open: &HashMap<PathBuf, String>,
     limit: usize,
@@ -90,7 +92,7 @@ pub fn search_project(
     if query.is_empty() {
         return (hits, false);
     }
-    let mut paths: Vec<PathBuf> = crate::project::walker(root)
+    let mut paths: Vec<PathBuf> = crate::project::walker(filter)
         .build()
         .flatten()
         .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
@@ -191,6 +193,7 @@ pub fn replace_all_in_file(path: &Path, query: &str, with: &str) -> std::io::Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Config;
     use crate::testutil::TempDir;
 
     #[test]
@@ -237,7 +240,12 @@ mod tests {
         let c = std::fs::canonicalize(c).unwrap();
         let open = HashMap::from([(c.clone(), "unsaved needle\n".to_owned())]);
 
-        let (hits, truncated) = search_project(&root, "needle", &open, MAX_HITS);
+        let (hits, truncated) = search_project(
+            &Filter::new(&root, &Config::default()),
+            "needle",
+            &open,
+            MAX_HITS,
+        );
         assert!(!truncated);
         let lines: Vec<(String, usize)> = hits
             .iter()
@@ -258,7 +266,12 @@ mod tests {
 
         let many = "x\n".repeat(MAX_HITS + 5);
         root.write("many.txt", &many);
-        let (hits, truncated) = search_project(&root, "x", &HashMap::new(), MAX_HITS);
+        let (hits, truncated) = search_project(
+            &Filter::new(&root, &Config::default()),
+            "x",
+            &HashMap::new(),
+            MAX_HITS,
+        );
         assert!(truncated);
         assert_eq!(hits.len(), MAX_HITS);
     }

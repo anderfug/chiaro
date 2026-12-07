@@ -72,9 +72,10 @@ pub struct Document {
     pub view: Option<View>,
     /// Bigger than `big_file_mb`: read-only, plain text, never sent to clangd.
     pub big: bool,
-    /// Not text (a NUL in its first 8 KB): read-only, shown as "(binary)",
-    /// with empty `text`.
-    pub binary: bool,
+    /// Why the text isn't shown: binary (a NUL in its first 8 KB) or over
+    /// `MAX_FILE_SIZE`. Read-only with empty `text`; the viewer shows this
+    /// in parentheses instead.
+    pub placeholder: Option<String>,
     /// Go to definition at the cursor wanted (Ctrl+B); sent by `App`.
     pub definition_wanted: bool,
     /// A cursor move for the editor to apply on its next frame.
@@ -113,6 +114,16 @@ fn hash_str(s: &str) -> u64 {
 /// past a few million rows.
 pub const MAX_FILE_SIZE: u64 = 128 << 20;
 
+/// `size` bytes in whole MB, or in GB with one decimal from 1 GB.
+fn size_text(size: u64) -> String {
+    let mb = size >> 20;
+    if mb < 1024 {
+        format!("{mb} MB")
+    } else {
+        format!("{:.1} GB", mb as f64 / 1024.0)
+    }
+}
+
 /// A NUL byte in the first 8 KB: what git and grep call binary.
 pub fn looks_binary(bytes: &[u8]) -> bool {
     bytes[..bytes.len().min(8192)].contains(&0)
@@ -127,29 +138,24 @@ impl Document {
         cpp_project: bool,
         big_limit: u64,
     ) -> std::io::Result<Self> {
+        // A file over the limit isn't read: the viewer needs it in RAM, and
+        // reading it would freeze the window.
         let size = std::fs::metadata(path)?.len();
-        if size > MAX_FILE_SIZE {
-            let mb = size >> 20;
-            let shown = if mb < 1024 {
-                format!("{mb} MB")
-            } else {
-                format!("{:.1} GB", mb as f64 / 1024.0)
-            };
+        let (mut bytes, mut placeholder) = if size > MAX_FILE_SIZE {
             let message = format!(
-                "{shown}; files over {} MB aren't opened",
-                MAX_FILE_SIZE >> 20
+                "file size {} is above limit of {}",
+                size_text(size),
+                size_text(MAX_FILE_SIZE)
             );
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::FileTooLarge,
-                message,
-            ));
-        }
-        let mut bytes = std::fs::read(path)?;
-        // A binary file opens with no text (the viewer says "(binary)"):
-        // editing it as lossy UTF-8 and autosaving would corrupt it.
-        let binary = looks_binary(&bytes);
-        if binary {
+            (Vec::new(), Some(message))
+        } else {
+            (std::fs::read(path)?, None)
+        };
+        // A binary file opens with no text: editing it as lossy UTF-8 and
+        // autosaving would corrupt it.
+        if looks_binary(&bytes) {
             bytes.clear();
+            placeholder = Some("binary".into());
         }
         let big = bytes.len() as u64 > big_limit;
         // No copy for valid UTF-8 (a 100 MB log would briefly need twice that).
@@ -164,7 +170,7 @@ impl Document {
             canonical,
             saved_hash: hash_str(&text),
             big,
-            binary,
+            placeholder,
             text,
             edits: 0,
             dirty: false,
@@ -213,7 +219,8 @@ impl Document {
     /// The language clangd sees this file as; `None`: it never sees it
     /// (not C/C++, or big).
     pub fn lsp_lang(&self) -> Option<Lang> {
-        self.lang.filter(|_| !self.big && !self.binary)
+        self.lang
+            .filter(|_| !self.big && self.placeholder.is_none())
     }
 
     /// Is this a file clangd should see?
@@ -404,6 +411,12 @@ impl Document {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sizes_in_mb_then_gb() {
+        assert_eq!(size_text(300 << 20), "300 MB");
+        assert_eq!(size_text((3 << 30) + (512 << 20)), "3.5 GB");
+    }
     use crate::diagnostics::LspPos;
 
     fn diag(line: u32, message: &str) -> Diagnostic {

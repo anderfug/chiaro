@@ -62,6 +62,10 @@ tab_width = 2
 theme = "system"                            # system | dark | light
 hide_unused_includes = true                 # hide clangd's "not used directly" warnings
 big_file_mb = 2.0                           # bigger files open read-only, plain, without clangd
+hidden = [".git"]                           # not shown in the file tree (.gitignore patterns)
+ignored = ["build", "target", ".cache", "node_modules", ".*"]
+                                            # shown in brown, skipped by search and symbol scan,
+                                            # like .gitignore'd files
 ```
 
 ## License

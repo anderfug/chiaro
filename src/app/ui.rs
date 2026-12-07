@@ -188,7 +188,7 @@ impl App {
                     .clicked()
                     && let Some(p) = self.project.as_mut()
                 {
-                    p.tree.refresh();
+                    p.refresh();
                 }
             });
             ui.menu_button("View", |ui| {
@@ -337,6 +337,8 @@ impl App {
         let mut tree = Tree {
             active: active_path.as_deref(),
             errors: &errors,
+            filter: &project.filter,
+            ignored: self.theme.ignored,
             reveal: reveal.as_deref(),
             cursor: cursor.as_deref(),
             scroll_to_cursor: std::mem::take(&mut self.tree_scroll),
@@ -351,7 +353,7 @@ impl App {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                for node in project.tree.children().iter_mut() {
+                for node in project.tree.children(&project.filter).iter_mut() {
                     tree.node(ui, node, 0, &mut action);
                 }
                 // The empty space below the tree stands for the root too.
@@ -760,6 +762,9 @@ struct Tree<'a> {
     /// The active tab's file.
     active: Option<&'a Path>,
     errors: &'a ErrorMarks,
+    filter: &'a Filter,
+    /// Name colour of ignored items.
+    ignored: egui::Color32,
     /// Open the folders down to this path, and scroll to it.
     reveal: Option<&'a Path>,
     /// The keyboard cursor's row, while the tree has focus.
@@ -856,7 +861,7 @@ impl Tree<'_> {
         }
 
         if open {
-            let children = node.children();
+            let children = node.children(self.filter);
             if children.is_empty() {
                 ui.horizontal(|ui| {
                     ui.add_space(name_x(depth + 1));
@@ -880,7 +885,9 @@ impl Tree<'_> {
     ) -> egui::Response {
         let visuals = ui.visuals().clone();
         let font = egui::TextStyle::Body.resolve(ui.style());
-        let text_color = if selected {
+        let text_color = if node.ignored {
+            self.ignored
+        } else if selected {
             visuals.strong_text_color()
         } else {
             visuals.text_color()

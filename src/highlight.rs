@@ -177,21 +177,25 @@ pub struct Theme {
     pub include_error_bg: Color32,
     /// Background of read-only files (editor and tab): a yellow tint.
     pub read_only_bg: Color32,
+    /// File tree names of ignored files (light: the preprocessor brown).
+    pub ignored: Color32,
 }
 
 impl Theme {
     pub fn new(font: FontId, line_height: f32, tab_width: usize, dark: bool) -> Self {
-        let (plain, include_error_bg, read_only_bg) = if dark {
+        let (plain, include_error_bg, read_only_bg, ignored) = if dark {
             (
                 Color32::from_rgb(0xd4, 0xd4, 0xd4),
                 Color32::from_rgba_unmultiplied(0xf1, 0x4c, 0x4c, 0x38),
                 Color32::from_rgb(0x2a, 0x26, 0x0e),
+                Color32::from_rgb(0xa8, 0x87, 0x63),
             )
         } else {
             (
                 Color32::BLACK,
                 Color32::from_rgba_unmultiplied(0xe5, 0x14, 0x00, 0x24),
                 Color32::from_rgb(0xfd, 0xf6, 0xd3),
+                Color32::from_rgb(0x64, 0x38, 0x20),
             )
         };
         Self {
@@ -202,6 +206,7 @@ impl Theme {
             plain,
             include_error_bg,
             read_only_bg,
+            ignored,
         }
     }
 
@@ -377,6 +382,7 @@ mod tests {
             plain: Color32::WHITE,
             include_error_bg: Color32::RED,
             read_only_bg: Color32::YELLOW,
+            ignored: Color32::BROWN,
         };
         let tinted = vec![std::ops::Range { start: 0, end: 6 }];
         let job = layout_job(text, &spans, &tinted, &theme);

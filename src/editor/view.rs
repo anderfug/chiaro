@@ -155,8 +155,9 @@ pub fn show(ui: &mut Ui, doc: &mut Document, theme: &Theme, last_query: &mut Str
     // Editing commands don't apply here.
     doc.pending_reindent = false;
     doc.pending_comment = false;
-    if doc.binary {
-        binary(ui, doc, theme);
+    if let Some(text) = &doc.placeholder {
+        let text = format!("({text})");
+        placeholder(ui, doc, &text, theme);
         return;
     }
     if let Some(replace) = doc.pending_find.take() {
@@ -430,20 +431,19 @@ pub fn show(ui: &mut Ui, doc: &mut Document, theme: &Theme, last_query: &mut Str
     doc.view = Some(view);
 }
 
-/// A binary file: "(binary)" where the text would be, nothing else.
-fn binary(ui: &mut Ui, doc: &mut Document, theme: &Theme) {
+/// A file whose text isn't shown: `text` (e.g. "(binary)") where the text
+/// would be, nothing else.
+fn placeholder(ui: &mut Ui, doc: &mut Document, text: &str, theme: &Theme) {
     doc.pending_find = None;
     doc.jump = None;
     let rect = ui.available_rect_before_wrap();
     ui.painter().rect_filled(rect, 0.0, theme.read_only_bg);
     let response = ui.allocate_rect(rect, Sense::click());
-    response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::accesskit::Role::Document, true, "(binary)")
-    });
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::accesskit::Role::Document, true, text));
     ui.painter().text(
         rect.min + Vec2::new(12.0, TOP),
         egui::Align2::LEFT_TOP,
-        "(binary)",
+        text,
         theme.font.clone(),
         ui.visuals().weak_text_color(),
     );

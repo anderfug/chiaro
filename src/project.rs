@@ -3,21 +3,80 @@
 use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
 
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use notify::{RecursiveMode, Watcher};
 
-/// Directory names never shown in the tree.
-const HIDDEN_DIRS: &[&str] = &["build", ".git", "target", ".cache", "node_modules"];
+/// What the tree hides (`hidden` in the config) and what Find in Project and
+/// the symbol scan skip (`ignored`, the hidden entries, and `.gitignore`d
+/// files). Both lists use `.gitignore` patterns, relative to the root.
+#[derive(Clone)]
+pub struct Filter {
+    root: PathBuf,
+    hidden: Gitignore,
+    ignored: Gitignore,
+}
+
+impl Filter {
+    pub fn new(root: &Path, cfg: &crate::config::Config) -> Self {
+        let rules = |patterns: Vec<&String>| {
+            let mut builder = GitignoreBuilder::new(root);
+            for p in patterns {
+                if let Err(e) = builder.add_line(None, p) {
+                    log::warn!("ignoring the pattern {p:?}: {e}");
+                }
+            }
+            builder.build().unwrap_or_else(|_| Gitignore::empty())
+        };
+        Self {
+            root: root.to_path_buf(),
+            hidden: rules(cfg.hidden.iter().collect()),
+            ignored: rules(cfg.hidden.iter().chain(&cfg.ignored).collect()),
+        }
+    }
+
+    fn hides(&self, path: &Path, is_dir: bool) -> bool {
+        self.hidden.matched(path, is_dir).is_ignore()
+    }
+
+    /// Is `path` (under the root, or relative to it), or a folder it's in,
+    /// hidden or ignored? `.gitignore` files aren't consulted here.
+    fn ignores(&self, path: &Path, is_dir: bool) -> bool {
+        self.ignored
+            .matched_path_or_any_parents(path, is_dir)
+            .is_ignore()
+    }
+
+    /// The `.gitignore` files that apply in `dir`, deepest first.
+    fn gitignores(&self, dir: &Path) -> Vec<Gitignore> {
+        dir.ancestors()
+            .take_while(|d| d.starts_with(&self.root))
+            .map(|d| Gitignore::new(d.join(".gitignore")).0)
+            .filter(|g| !g.is_empty())
+            .collect()
+    }
+}
+
+/// Does the deepest `.gitignore` rule matching `path` ignore it?
+fn gitignored(rules: &[Gitignore], path: &Path, is_dir: bool) -> bool {
+    rules
+        .iter()
+        .map(|g| g.matched(path, is_dir))
+        .find(|m| !m.is_none())
+        .is_some_and(|m| m.is_ignore())
+}
 
 pub struct TreeNode {
     pub path: PathBuf,
     pub name: String,
     pub is_dir: bool,
+    /// Skipped by Find in Project and the symbol scan (drawn in its own colour).
+    pub ignored: bool,
     /// `None` until the directory is first expanded.
     pub children: Option<Vec<TreeNode>>,
 }
 
 impl TreeNode {
-    fn new(path: PathBuf, is_dir: bool) -> Self {
+    fn new(path: PathBuf, is_dir: bool, ignored: bool) -> Self {
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -26,65 +85,75 @@ impl TreeNode {
             path,
             name,
             is_dir,
+            ignored,
             children: None,
         }
     }
 
-    pub fn children(&mut self) -> &mut Vec<TreeNode> {
-        let path = &self.path;
-        self.children.get_or_insert_with(|| list_dir(path))
+    pub fn children(&mut self, filter: &Filter) -> &mut Vec<TreeNode> {
+        let (path, ignored) = (&self.path, self.ignored);
+        self.children
+            .get_or_insert_with(|| list_dir(path, filter, ignored))
     }
 
     /// Re-read every directory that has been listed, keeping the same
     /// lazily-loaded shape.
-    pub fn refresh(&mut self) {
+    fn refresh(&mut self, filter: &Filter) {
         let Some(old) = self.children.take() else {
             return;
         };
-        self.children = Some(list_dir(&self.path));
-        restore_open(self, &old);
+        self.children = Some(list_dir(&self.path, filter, self.ignored));
+        restore_open(self, &old, filter);
     }
 }
 
 /// Re-list the children of `node` that were listed in `old`.
-fn restore_open(node: &mut TreeNode, old: &[TreeNode]) {
+fn restore_open(node: &mut TreeNode, old: &[TreeNode], filter: &Filter) {
     for kid in node.children.iter_mut().flatten() {
         if let Some(prev) = old.iter().find(|p| p.path == kid.path)
             && let Some(prev_kids) = &prev.children
         {
-            kid.children = Some(list_dir(&kid.path));
-            restore_open(kid, prev_kids);
+            kid.children = Some(list_dir(&kid.path, filter, kid.ignored));
+            restore_open(kid, prev_kids, filter);
         }
     }
 }
 
-/// Walks `dir` like the file tree shows it: honors `.gitignore`, hides
-/// dotfiles and [`HIDDEN_DIRS`].
-pub fn walker(dir: &Path) -> ignore::WalkBuilder {
-    let mut builder = ignore::WalkBuilder::new(dir);
+/// Walks the project for Find in Project and the symbol scan: skips what
+/// `filter` hides or ignores, and `.gitignore`d files.
+pub fn walker(filter: &Filter) -> ignore::WalkBuilder {
+    let mut builder = ignore::WalkBuilder::new(&filter.root);
+    let filter = filter.clone();
     builder
-        .hidden(true)
+        .hidden(false)
         .git_ignore(true)
         .git_global(false)
         .parents(true)
         .require_git(false)
-        .filter_entry(|e| {
-            let name = e.file_name().to_string_lossy();
-            !(e.file_type().is_some_and(|t| t.is_dir()) && HIDDEN_DIRS.contains(&name.as_ref()))
+        .filter_entry(move |e| {
+            !filter.ignores(e.path(), e.file_type().is_some_and(|t| t.is_dir()))
         });
     builder
 }
 
-/// List one directory: dirs first, then files, both alphabetically.
-pub fn list_dir(dir: &Path) -> Vec<TreeNode> {
-    let mut nodes: Vec<TreeNode> = walker(dir)
-        .max_depth(Some(1))
-        .build()
+/// List one directory, all but what `filter` hides: dirs first, then
+/// files, both alphabetically. Everything in an ignored dir is ignored.
+fn list_dir(dir: &Path, filter: &Filter, ignored: bool) -> Vec<TreeNode> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let gitignores = filter.gitignores(dir);
+    let mut nodes: Vec<TreeNode> = entries
         .flatten()
-        .filter(|e| e.depth() == 1)
-        .map(|e| {
-            let is_dir = e.file_type().is_some_and(|t| t.is_dir());
-            TreeNode::new(e.into_path(), is_dir)
+        .filter_map(|e| {
+            let path = e.path();
+            let is_dir = path.is_dir();
+            if filter.hides(&path, is_dir) {
+                return None;
+            }
+            let ignored =
+                ignored || filter.ignores(&path, is_dir) || gitignored(&gitignores, &path, is_dir);
+            Some(TreeNode::new(path, is_dir, ignored))
         })
         .collect();
     nodes.sort_by(|a, b| {
@@ -98,16 +167,20 @@ pub fn list_dir(dir: &Path) -> Vec<TreeNode> {
 pub struct Project {
     pub root: PathBuf,
     pub tree: TreeNode,
+    pub filter: Filter,
     _watcher: Option<notify::RecommendedWatcher>,
-    changes: Receiver<()>,
+    /// One message per change: whether it was somewhere [`walker`] goes
+    /// (ignoring `.gitignore`).
+    changes: Receiver<bool>,
 }
 
 impl Project {
-    pub fn open(root: PathBuf, wake: impl Fn() + Send + Sync + 'static) -> Self {
-        let mut tree = TreeNode::new(root.clone(), true);
-        tree.children();
+    pub fn open(root: PathBuf, filter: Filter, wake: impl Fn() + Send + Sync + 'static) -> Self {
+        let mut tree = TreeNode::new(root.clone(), true, false);
+        tree.children(&filter);
         let (tx, rx) = channel();
         let watch_root = root.clone();
+        let watch_filter = filter.clone();
         let watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
             let Ok(event) = res else { return };
             if !matches!(
@@ -118,16 +191,18 @@ impl Project {
             ) {
                 return;
             }
-            let relevant = event.paths.iter().any(|p| {
-                p.strip_prefix(&watch_root).is_ok_and(|rel| {
-                    !rel.components().any(|c| {
-                        let s = c.as_os_str().to_string_lossy();
-                        HIDDEN_DIRS.contains(&s.as_ref()) || s.starts_with('.')
-                    })
-                })
-            });
-            if relevant {
-                let _ = tx.send(());
+            // Inside `.git`, files change on every git command: ignored.
+            let rels: Vec<&Path> = event
+                .paths
+                .iter()
+                .filter_map(|p| p.strip_prefix(&watch_root).ok())
+                .filter(|rel| !rel.starts_with(".git"))
+                .collect();
+            if !rels.is_empty() {
+                let _ = tx.send(
+                    rels.iter()
+                        .any(|rel| !watch_filter.ignores(rel, watch_root.join(rel).is_dir())),
+                );
                 wake();
             }
         })
@@ -137,21 +212,29 @@ impl Project {
         Self {
             root,
             tree,
+            filter,
             _watcher: watcher,
             changes: rx,
         }
     }
 
-    /// Re-read the tree if the watcher reported changes. Returns true if so.
+    /// Re-read the tree if the watcher reported changes. Returns true if
+    /// one was where the symbol scan looks (not in `build` etc.).
     pub fn poll_changes(&mut self) -> bool {
-        let mut changed = false;
-        while self.changes.try_recv().is_ok() {
+        let (mut changed, mut scanned) = (false, false);
+        while let Ok(in_scan) = self.changes.try_recv() {
             changed = true;
+            scanned |= in_scan;
         }
         if changed {
-            self.tree.refresh();
+            self.refresh();
         }
-        changed
+        scanned
+    }
+
+    /// Re-read every directory the tree has listed.
+    pub fn refresh(&mut self) {
+        self.tree.refresh(&self.filter);
     }
 }
 
@@ -295,11 +378,56 @@ mod tests {
     }
 
     #[test]
-    fn lists_fixture_dirs_first_and_hides_build() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/host-c11");
-        let names: Vec<String> = list_dir(&root).into_iter().map(|n| n.name).collect();
-        assert_eq!(names.first().map(String::as_str), Some("src"));
-        assert!(names.contains(&"CMakeLists.txt".to_string()));
-        assert!(!names.contains(&"build".to_string()));
+    fn lists_all_but_hidden_dirs_first_and_marks_ignored() {
+        let dir = crate::testutil::TempDir::fixture("list", "host-c11");
+        dir.write("build/CMakeCache.txt", "");
+        dir.write(".git/HEAD", "");
+        dir.write(".clangd", "");
+        dir.write(".gitignore", "*.log\n!keep.log\n");
+        dir.write("src/out.log", "");
+        dir.write("src/keep.log", "");
+        let filter = Filter::new(&dir, &crate::config::Config::default());
+        let list = |path: &Path, ignored| -> Vec<(String, bool)> {
+            list_dir(path, &filter, ignored)
+                .into_iter()
+                .map(|n| (n.name, n.ignored))
+                .collect()
+        };
+        let top = list(&dir, false);
+        let s = |name: &str, ignored| (name.to_string(), ignored);
+        assert_eq!(
+            top,
+            [
+                s("build", true),
+                s("src", false),
+                s(".clangd", true),
+                s(".gitignore", true),
+                s("CMakeLists.txt", false)
+            ]
+        );
+        let src = list(&dir.join("src"), false);
+        assert!(src.contains(&s("out.log", true)), "{src:?}");
+        assert!(src.contains(&s("keep.log", false)), "{src:?}");
+        assert!(src.contains(&s("main.c", false)), "{src:?}");
+        assert_eq!(list(&dir.join("build"), true), [s("CMakeCache.txt", true)]);
+
+        let walked: Vec<PathBuf> = walker(&filter)
+            .build()
+            .flatten()
+            .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
+            .map(|e| e.path().strip_prefix(&*dir).unwrap().to_path_buf())
+            .collect();
+        assert!(walked.contains(&PathBuf::from("src/main.c")), "{walked:?}");
+        assert!(
+            walked.contains(&PathBuf::from("src/keep.log")),
+            "{walked:?}"
+        );
+        assert!(
+            !walked
+                .iter()
+                .any(|p| p.starts_with("build") || p.starts_with(".git"))
+        );
+        assert!(!walked.contains(&PathBuf::from("src/out.log")));
+        assert!(!walked.contains(&PathBuf::from(".clangd")));
     }
 }

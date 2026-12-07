@@ -35,7 +35,7 @@ use crate::lang::Lang;
 use crate::lsp::client::RequestId;
 use crate::lsp::{LspClient, LspEvent, uri_to_path};
 use crate::navigation::{self, NavPos};
-use crate::project::{Project, TreeNode};
+use crate::project::{Filter, Project, TreeNode};
 use crate::signature;
 use crate::symbols::{self, ProjectSymbols};
 use crate::toolchain::Toolchain;
@@ -293,7 +293,8 @@ impl App {
         self.log_line(format!("opened project {}", root.display()));
         self.history.add_recent(&root);
         self.history.save();
-        self.project = Some(Project::open(root, self.wake()));
+        let filter = Filter::new(&root, &self.cfg);
+        self.project = Some(Project::open(root, filter, self.wake()));
         self.update_cpp_project();
         self.symbols = ProjectSymbols::default();
         self.scan_symbols();
@@ -371,14 +372,14 @@ impl App {
 
     /// (Re)scan the project's declared names on a background thread.
     fn scan_symbols(&mut self) {
-        let Some(root) = self.root().map(Path::to_path_buf) else {
+        let Some(filter) = self.project.as_ref().map(|p| p.filter.clone()) else {
             return;
         };
         let (tx, rx) = channel();
         let wake = self.wake();
         let cpp = self.cpp_project;
         std::thread::spawn(move || {
-            let _ = tx.send(symbols::scan(&root, cpp));
+            let _ = tx.send(symbols::scan(&filter, cpp));
             wake();
         });
         self.symbols_scan = Some(rx);
@@ -457,7 +458,7 @@ impl App {
             Ok(mut doc) => {
                 // Read-only (outside the project, or big): the viewer, with
                 // highlighting worked out once (none for big files).
-                if doc.big || doc.binary || !in_project {
+                if doc.big || doc.placeholder.is_some() || !in_project {
                     let spans = match doc.lsp_lang() {
                         Some(lang) => self.hl.spans(&doc.text, lang),
                         None => Vec::new(),

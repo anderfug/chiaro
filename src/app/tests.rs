@@ -1645,7 +1645,7 @@ fn go_to_line_in_the_editor() {
 }
 
 #[test]
-fn binary_files_show_as_binary_huge_ones_are_refused() {
+fn binary_and_huge_files_show_a_placeholder() {
     // A binary file opens read-only, with no text: just "(binary)".
     let dir = project("binary", &[("blob.bin", "ab\0cd")]);
     let mut harness = app_on(&dir, &[]);
@@ -1655,21 +1655,24 @@ fn binary_files_show_as_binary_huge_ones_are_refused() {
         .unwrap();
     harness.run_steps(2);
     let doc = &harness.state().docs[&id];
-    assert!(doc.binary && doc.read_only() && doc.text.is_empty());
+    assert_eq!(doc.placeholder.as_deref(), Some("binary"));
+    assert!(doc.read_only() && doc.text.is_empty());
     assert!(harness.query_by_label("(binary)").is_some());
     harness.state_mut().close_doc(id);
 
-    // Files over the hard limit aren't opened (a sparse file: no disk space used).
+    // Files over the hard limit open unread (a sparse file: no disk space used).
     let huge = dir.join("huge.log");
     std::fs::File::create(&huge)
         .unwrap()
-        .set_len(crate::document::MAX_FILE_SIZE + 1)
+        .set_len(300 << 20)
         .unwrap();
-    assert!(harness.state_mut().open_file(&huge).is_none());
+    let id = harness.state_mut().open_file(&huge).unwrap();
+    harness.run_steps(2);
+    let doc = &harness.state().docs[&id];
+    assert!(doc.read_only() && doc.text.is_empty() && doc.lsp_lang().is_none());
     assert!(
-        harness.state().status.contains("aren't opened"),
-        "{}",
-        harness.state().status
+        harness
+            .query_by_label("(file size 300 MB is above limit of 128 MB)")
+            .is_some()
     );
-    assert!(harness.state().docs.is_empty());
 }

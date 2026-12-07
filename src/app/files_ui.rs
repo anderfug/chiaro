@@ -230,7 +230,7 @@ impl App {
     /// open the folders down to `reveal`, rescan the project's names.
     fn files_changed(&mut self, reveal: Option<&Path>) {
         if let Some(project) = self.project.as_mut() {
-            project.tree.refresh();
+            project.refresh();
         }
         self.reveal = reveal.map(Path::to_path_buf);
         self.scan_symbols();
