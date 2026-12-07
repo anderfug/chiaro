@@ -132,7 +132,7 @@ pub fn read_text(path: &Path) -> Option<String> {
         return None;
     }
     let bytes = std::fs::read(path).ok()?;
-    if bytes[..bytes.len().min(8192)].contains(&0) {
+    if crate::document::looks_binary(&bytes) {
         return None;
     }
     String::from_utf8(bytes).ok()

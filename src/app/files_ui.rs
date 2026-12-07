@@ -310,7 +310,7 @@ impl App {
             doc.set_path(new, self.cpp_project);
             doc.set_diagnostics(Vec::new(), Duration::ZERO);
             doc.built = false;
-            if let Some(lang) = doc.lang
+            if let Some(lang) = doc.lsp_lang()
                 && let Some(lsp) = self.lsp.as_mut()
             {
                 doc.version += 1;

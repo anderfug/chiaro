@@ -68,7 +68,7 @@ impl App {
         match LspClient::start(&clangd, &args, &root, self.wake()) {
             Ok(mut client) => {
                 for doc in self.docs.values_mut() {
-                    let Some(lang) = doc.lang else { continue };
+                    let Some(lang) = doc.lsp_lang() else { continue };
                     doc.version += 1;
                     doc.lsp_pending = false;
                     client.did_open(&doc.uri, lang, doc.version, &doc.text);
@@ -212,6 +212,10 @@ impl App {
             return;
         };
         let doc = self.docs.get_mut(&id).expect("found above");
+        if doc.big {
+            self.status = "big files aren't sent to clangd".into();
+            return;
+        }
         let Some(lsp) = self.lsp.as_mut().filter(|l| l.is_ready()) else {
             self.status = "clangd is not ready".into();
             return;

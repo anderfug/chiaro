@@ -5,9 +5,11 @@
 //! `TextEdit` sees them (see `indent.rs`). Completion (ghost text + list,
 //! see `completion.rs`) also lives here; `App` sends the clangd requests.
 //! The popups (diagnostics, completion list, parameter hint) are in `popups`.
+//! Read-only documents use the viewer (`view`) instead.
 
 pub mod find;
 mod popups;
+pub mod view;
 
 use std::sync::Arc;
 
@@ -62,7 +64,8 @@ pub fn show(
 
     let edit_id = edit_id(doc.id);
     if let Some(replace) = doc.pending_find.take() {
-        find::open(ui, doc, edit_id, replace, last_query);
+        let sel = doc.selection(ui.ctx());
+        find::open(doc, sel, replace, last_query);
     }
     let mut changed = find::show(ui, doc, edit_id, last_query);
     let mut scroll_area = egui::ScrollArea::both()
@@ -106,14 +109,9 @@ pub fn show(
                     .collect()
             });
             let popup_open = focused && visible_items(&text, cursor_of(ui, edit_id), doc).is_some();
-            // Files outside the project are read-only: no edit keys, and
-            // TextEdit gets a `&str` (cursor and selection still work).
-            let editable = !doc.read_only;
             // Undo/redo: ours, not TextEdit's (see `undo.rs`).
             let mut undone = false;
-            if focused
-                && editable
-                && let Some(redo) = take_undo_key(ui)
+            if focused && let Some(redo) = take_undo_key(ui)
             {
                 let current = Snapshot {
                     text: text.clone(),
@@ -132,7 +130,7 @@ pub fn show(
                     undone = true;
                 }
             }
-            let accepted = if focused && editable {
+            let accepted = if focused {
                 handle_completion_keys(
                     ui,
                     edit_id,
@@ -157,8 +155,8 @@ pub fn show(
             }
             let reindent = std::mem::take(&mut doc.pending_reindent);
             let comment = std::mem::take(&mut doc.pending_comment);
-            let indented = editable
-                && handle_indent_keys(ui, edit_id, &mut text, reindent, comment, theme.tab_width);
+            let indented =
+                handle_indent_keys(ui, edit_id, &mut text, reindent, comment, theme.tab_width);
 
             // Clicking the completion list or the diagnostic popup must not
             // take focus from the editor.
@@ -180,14 +178,7 @@ pub fn show(
                     let job = doc.layout_job(buf.as_str(), hl, theme);
                     ui.ctx().fonts_mut(|f| f.layout_job((*job).clone()))
                 };
-                let mut view: &str;
-                let buffer: &mut dyn TextBuffer = if editable {
-                    &mut text
-                } else {
-                    view = text.as_str();
-                    &mut view
-                };
-                let edit = egui::TextEdit::multiline(buffer)
+                let edit = egui::TextEdit::multiline(&mut text)
                     .id(edit_id)
                     .code_editor()
                     .lock_focus(true);
@@ -202,11 +193,7 @@ pub fn show(
                     .min_size(ui.available_size())
                     .frame(
                         egui::Frame::NONE
-                            .fill(if editable {
-                                ui.visuals().extreme_bg_color
-                            } else {
-                                theme.read_only_bg
-                            })
+                            .fill(ui.visuals().extreme_bg_color)
                             .inner_margin(Margin {
                                 left: gutter_w as i8,
                                 right: 8,
@@ -246,7 +233,7 @@ pub fn show(
 
             // --- completion: keep the session in step, ask for suggestions,
             // draw ghost text + list ------------------------------------------
-            if output.response.response.has_focus() && editable {
+            if output.response.response.has_focus() {
                 let text_changed = indented || output.response.changed();
                 if !completed {
                     update_completion(doc, &typed, text_changed);
@@ -259,14 +246,6 @@ pub fn show(
             let cursor_rect = galley
                 .pos_from_cursor(CCursor::new(cursor))
                 .translate(origin.to_vec2());
-            // Hidden (not closed) while the cursor is scrolled out of view.
-            // egui draws no cursor for a `&str`; draw it (needed for Ctrl+B).
-            if !editable && output.response.response.has_focus() {
-                ui.painter().line_segment(
-                    [cursor_rect.left_top(), cursor_rect.left_bottom()],
-                    Stroke::new(2.0, ui.visuals().text_cursor.stroke.color),
-                );
-            }
             // A jump to a new place (not Back/Forward) centres the cursor,
             // instantly (egui animates `scroll_to_rect` by default). Find
             // bar moves (no focus) scroll just enough to show it.
@@ -380,13 +359,8 @@ pub fn show(
                 } else {
                     ui.visuals().weak_text_color()
                 };
-                painter.text(
-                    Pos2::new(gutter_rect.right() - 6.0, row_rect.center().y),
-                    Align2::RIGHT_CENTER,
-                    (i + 1).to_string(),
-                    theme.font.clone(),
-                    color,
-                );
+                let right = gutter_rect.right() - 6.0;
+                paint_line_number(&painter, right, row_rect.center().y, i, theme, color);
                 if let Some(Some(sev)) = worst.get(i) {
                     painter.circle_filled(
                         Pos2::new(gutter_rect.left() + 7.0, row_rect.center().y),
@@ -491,12 +465,29 @@ pub fn show(
             ui.data_mut(|d| d.insert_temp(diag_popup_id, state));
         });
     doc.scroll = scrolled.state.clamped_offset();
-    if !doc.read_only {
-        let now = ui.input(|i| i.time);
-        doc.undo
-            .record(&doc.text, find::selection(ui.ctx(), edit_id), now);
-    }
+    let now = ui.input(|i| i.time);
+    doc.undo
+        .record(&doc.text, find::selection(ui.ctx(), edit_id), now);
     changed
+}
+
+/// Line `line`'s number (0-based in, 1-based shown) in the gutter, right
+/// edge at `right`, centred on `y` (the editor's and the viewer's).
+fn paint_line_number(
+    painter: &egui::Painter,
+    right: f32,
+    y: f32,
+    line: usize,
+    theme: &Theme,
+    color: Color32,
+) {
+    painter.text(
+        Pos2::new(right, y),
+        Align2::RIGHT_CENTER,
+        (line + 1).to_string(),
+        theme.font.clone(),
+        color,
+    );
 }
 
 /// Remove undo/redo key presses (⌘/Ctrl+Z, ⌘/Ctrl+Shift+Z, ⌘/Ctrl+Y) from

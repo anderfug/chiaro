@@ -124,6 +124,16 @@ impl App {
                 }
                 if ui
                     .add_enabled(
+                        !self.docs.is_empty(),
+                        egui::Button::new("Go to Line…")
+                            .shortcut_text(ui.ctx().format_shortcut(&GO_TO_LINE)),
+                    )
+                    .clicked()
+                {
+                    self.request_go_to_line();
+                }
+                if ui
+                    .add_enabled(
                         self.project.is_some(),
                         egui::Button::new("File Tree")
                             .shortcut_text(ui.ctx().format_shortcut(&FOCUS_TREE)),
@@ -256,7 +266,7 @@ impl App {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let active = active_tab(&mut self.dock);
                 if let Some(doc) = active.and_then(|id| self.docs.get(&id)) {
-                    if doc.read_only {
+                    if doc.read_only() {
                         ui.weak("read-only");
                     }
                     if let Some((l, c)) = doc.cursor {
@@ -446,6 +456,7 @@ impl App {
     }
 
     pub(super) fn dialogs(&mut self, ctx: &egui::Context) {
+        self.go_to_line_modal(ctx);
         if let Some(id) = self.confirm_close {
             let name = self
                 .docs
@@ -503,6 +514,41 @@ impl App {
                     Choice::Cancel => {}
                 }
             }
+        }
+    }
+
+    /// The Go to Line dialog: a line number, Enter jumps, Esc cancels.
+    fn go_to_line_modal(&mut self, ctx: &egui::Context) {
+        let lines = self
+            .active_doc()
+            .and_then(|id| self.docs.get(&id))
+            .map_or(1, Document::line_count);
+        let Some(input) = self.goto_line.as_mut() else {
+            return;
+        };
+        let mut go = None;
+        let modal = egui::Modal::new(egui::Id::unique("go-to-line")).show(ctx, |ui| {
+            ui.heading("Go to Line");
+            let resp = ui.add(
+                egui::TextEdit::singleline(input)
+                    .hint_text(format!("Line (1–{lines})"))
+                    .desired_width(200.0),
+            );
+            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                go = Some(input.trim().parse::<usize>().ok());
+            } else {
+                resp.request_focus();
+            }
+        });
+        match go {
+            Some(line) => {
+                self.goto_line = None;
+                if let Some(line) = line {
+                    self.go_to_line(line);
+                }
+            }
+            None if modal.should_close() => self.goto_line = None,
+            None => {}
         }
     }
 
@@ -933,11 +979,15 @@ impl TabViewer for Viewer<'_> {
             Some(doc) => {
                 let (errors, _) = doc.counts();
                 let mut title = doc.file_name();
+                if doc.big {
+                    title.push_str(" (big)");
+                }
                 if doc.dirty {
                     title.push_str(" •");
                 }
                 let text = RichText::new(title);
-                if errors > 0 {
+                // The viewer draws no diagnostics, so the tab doesn't either.
+                if errors > 0 && !doc.read_only() {
                     text.color(editor::severity_color(
                         crate::diagnostics::Severity::Error,
                         self.theme.dark,
@@ -955,7 +1005,9 @@ impl TabViewer for Viewer<'_> {
         let Some(doc) = self.docs.get_mut(tab) else {
             return;
         };
-        if editor::show(ui, doc, self.hl, self.theme, self.last_query) {
+        if doc.read_only() {
+            editor::view::show(ui, doc, self.theme, self.last_query);
+        } else if editor::show(ui, doc, self.hl, self.theme, self.last_query) {
             doc.mark_edited();
         }
     }
@@ -984,7 +1036,7 @@ impl TabViewer for Viewer<'_> {
         tab: &DocId,
         global: &egui_dock::TabStyle,
     ) -> Option<egui_dock::TabStyle> {
-        if !self.docs.get(tab)?.read_only {
+        if !self.docs.get(tab)?.read_only() {
             return None;
         }
         let mut style = global.clone();

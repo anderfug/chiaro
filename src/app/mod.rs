@@ -58,6 +58,8 @@ const FIND_IN_PROJECT: KeyboardShortcut =
 const REPLACE_IN_PROJECT: KeyboardShortcut =
     KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::R);
 const GOTO_DEFINITION: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::B);
+/// Ctrl+G on macOS too (⌘G is Find Next there), as in VS Code.
+const GO_TO_LINE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::CTRL, Key::G);
 /// Into the file tree and back to the editor, IntelliJ style. On macOS ⌥1
 /// types a character, so it's ⌘1 there.
 #[cfg(not(target_os = "macos"))]
@@ -113,6 +115,8 @@ pub struct App {
     confirm_switch: Option<PathBuf>,
     /// The New File / New Folder / Rename / Delete dialog, while open.
     file_dialog: Option<files_ui::FileDialog>,
+    /// The Go to Line dialog's input, while open.
+    goto_line: Option<String>,
     /// Expand the file tree down to this path next frame (a new or moved item).
     reveal: Option<PathBuf>,
     /// The file tree's keyboard cursor (shown while the tree has focus).
@@ -211,6 +215,7 @@ impl App {
             project_search: None,
             confirm_switch: None,
             file_dialog: None,
+            goto_line: None,
             reveal: None,
             tree_cursor: None,
             tree_rows: Vec::new(),
@@ -447,12 +452,21 @@ impl App {
             return Some(id);
         }
         let in_project = self.root().is_some_and(|r| canonical.starts_with(r));
-        match Document::open(self.next_id, path, self.cpp_project) {
+        let big_limit = (self.cfg.big_file_mb * (1 << 20) as f64) as u64;
+        match Document::open(self.next_id, path, self.cpp_project, big_limit) {
             Ok(mut doc) => {
-                doc.read_only = !in_project;
+                // Read-only (outside the project, or big): the viewer, with
+                // highlighting worked out once (none for big files).
+                if doc.big || doc.binary || !in_project {
+                    let spans = match doc.lsp_lang() {
+                        Some(lang) => self.hl.spans(&doc.text, lang),
+                        None => Vec::new(),
+                    };
+                    doc.view = Some(editor::view::View::new(&doc.text, spans));
+                }
                 let id = doc.id;
                 self.next_id += 1;
-                if let Some(lang) = doc.lang
+                if let Some(lang) = doc.lsp_lang()
                     && let Some(lsp) = self.lsp.as_mut()
                 {
                     lsp.did_open(&doc.uri, lang, doc.version, &doc.text);
@@ -596,7 +610,7 @@ impl App {
     fn autosave(&mut self) {
         let mut due = Vec::new();
         let mut wait: Option<Duration> = None;
-        for doc in self.docs.values().filter(|d| d.dirty && !d.read_only) {
+        for doc in self.docs.values().filter(|d| d.dirty && !d.read_only()) {
             match AUTOSAVE.checked_sub(doc.last_edit.elapsed()) {
                 Some(left) if !left.is_zero() => wait = Some(wait.map_or(left, |w| w.min(left))),
                 _ => due.push(doc.id),
@@ -662,6 +676,9 @@ impl App {
         if ctx.input_mut(|i| i.consume_shortcut(&GOTO_DEFINITION)) {
             self.request_goto_definition();
         }
+        if ctx.input_mut(|i| i.consume_shortcut(&GO_TO_LINE)) {
+            self.request_go_to_line();
+        }
         if self.left_out_of_editor(ctx) {
             self.toggle_tree_focus(ctx);
         }
@@ -693,9 +710,11 @@ impl App {
         let Some(id) = self.active_doc() else {
             return false;
         };
-        let edit_id = editor::edit_id(id);
-        if !ctx.memory(|m| m.has_focus(edit_id)) || editor::find::selection(ctx, edit_id) != (0, 0)
-        {
+        let at_start = self
+            .docs
+            .get(&id)
+            .is_some_and(|d| d.selection(ctx) == (0, 0));
+        if !ctx.memory(|m| m.has_focus(editor::edit_id(id))) || !at_start {
             return false;
         }
         ctx.input_mut(|i| {
@@ -706,6 +725,38 @@ impl App {
             i.events.retain(|e| !fresh_left(e));
             hit
         })
+    }
+
+    /// Open the Go to Line dialog for the active tab.
+    fn request_go_to_line(&mut self) {
+        if self.active_doc().is_some() {
+            self.goto_line = Some(String::new());
+        }
+    }
+
+    /// Put the active tab's cursor at the start of 1-based `line` (clamped),
+    /// remembering where it was for Back.
+    fn go_to_line(&mut self, line: usize) {
+        let Some(id) = self.active_doc() else {
+            return;
+        };
+        let from = self.current_pos();
+        let doc = &self.docs[&id];
+        let (path, cursor) = (
+            doc.path.clone(),
+            doc.line_start_char(line.saturating_sub(1)),
+        );
+        let target = move |_: &str| Jump {
+            cursor,
+            anchor: None,
+            scroll: None,
+            focus: true,
+        };
+        if self.go_to(&path, target)
+            && let Some(from) = from
+        {
+            self.nav.jumped(from);
+        }
     }
 
     /// Ask for the definition of the name at the active editor's cursor.

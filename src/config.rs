@@ -80,6 +80,9 @@ pub struct Config {
     /// Drop clangd's "not used directly" include warnings (they misfire on
     /// umbrella headers such as `pico/stdlib.h`).
     pub hide_unused_includes: bool,
+    /// Files bigger than this (in MB) open read-only in the viewer, without
+    /// highlighting or clangd: the editor slows down with size.
+    pub big_file_mb: f64,
     /// The file `save_theme` writes; `None` (the default) never writes, so
     /// tests using `Config::default()` can't touch the user's file.
     #[serde(skip)]
@@ -101,6 +104,7 @@ impl Default for Config {
             tab_width: DEFAULT_TAB_WIDTH,
             theme: Theme::System,
             hide_unused_includes: false,
+            big_file_mb: 2.0,
             file: None,
         }
     }

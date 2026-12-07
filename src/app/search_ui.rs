@@ -76,6 +76,8 @@ impl App {
         let open: HashMap<PathBuf, String> = self
             .docs
             .values()
+            // Big files are never searched (and cloning them is costly).
+            .filter(|d| !d.big)
             .map(|d| (d.canonical.clone(), d.text.clone()))
             .collect();
         let wake = self.wake();
@@ -319,6 +321,8 @@ impl App {
                 let open = self
                     .docs
                     .values()
+                    // Big files are never searched (and cloning them is costly).
+                    .filter(|d| !d.big)
                     .map(|d| (d.canonical.clone(), d.text.clone()))
                     .collect();
                 let (all, _) = search::search_project(&root, &search.query, &open, usize::MAX);

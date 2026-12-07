@@ -96,7 +96,6 @@ fn type_text(harness: &mut Harness<'_, App>, text: &str) {
     harness.run_steps(1);
 }
 
-/// Does the open completion list contain `name`?
 /// Press `key` (no modifiers) and let two frames pass.
 fn press(harness: &mut Harness<'_, App>, key: Key) {
     harness.key_press(key);
@@ -127,6 +126,7 @@ fn place_cursor(harness: &mut Harness<'_, App>, at: usize) {
     select(harness, at, at);
 }
 
+/// Does the open completion list contain `name`?
 fn suggests(app: &App, name: &str) -> bool {
     the_doc(app)
         .completion
@@ -876,11 +876,16 @@ fn definitions_outside_the_project_open_read_only() {
     harness.run_steps(2);
     let id = harness.state_mut().active_doc().unwrap();
     let header = &harness.state().docs[&id];
-    assert!(header.read_only, "{} is read-only", header.path.display());
+    assert!(header.read_only(), "{} is read-only", header.path.display());
+    assert!(header.view.is_some(), "it opens in the viewer");
     let before = header.text.clone();
 
     // Typing, Enter and Tab change nothing; Ctrl+S refuses.
-    type_text(&mut harness, "x");
+    harness
+        .input_mut()
+        .events
+        .push(egui::Event::Text("x".into()));
+    harness.run_steps(1);
     harness.key_press(Key::Enter);
     harness.key_press(Key::Tab);
     harness.key_press_modifiers(Modifiers::COMMAND, Key::S);
@@ -1465,4 +1470,206 @@ fn cpp_files_are_diagnosed_and_completed() {
             && suggests(h.state(), "level")),
         "members after `.`"
     );
+}
+
+// ------------------------------------------------------------ the viewer
+
+/// 200 lines of 20 bytes ("line 007 alpha beta\n") in `big.c`, opened as a
+/// big file (the limit is 1 KB).
+fn big_app(name: &str) -> (TempDir, Harness<'static, App>, String) {
+    let text: String = (0..200)
+        .map(|i| format!("line {i:03} alpha beta\n"))
+        .collect();
+    let dir = project(name, &[("big.c", &text)]);
+    let mut cfg = Config::default();
+    cfg.big_file_mb = 0.001;
+    let mut harness = app(cfg, History::in_memory(), Some(&dir), &["big.c"]);
+    harness.run_steps(2);
+    (dir, harness, text)
+}
+
+/// Where (line, col) of the active viewer is on screen (unscrolled).
+fn viewer_pos(harness: &Harness<'_, App>, name: &str, line: usize, col: f32) -> egui::Pos2 {
+    let app = harness.state();
+    let theme = &app.theme;
+    let char_w = harness.ctx.fonts_mut(|f| f.glyph_width(&theme.font, '0'));
+    let lines = the_doc(app).line_count();
+    let gutter_w = lines.to_string().len().max(3) as f32 * char_w + 22.0;
+    let rect = harness.get_by_label(&format!("Viewer: {name}")).rect();
+    egui::pos2(
+        rect.min.x + gutter_w + col * char_w,
+        rect.min.y + 4.0 + (line as f32 + 0.5) * theme.line_height,
+    )
+}
+
+fn copied(harness: &mut Harness<'_, App>) -> Vec<String> {
+    harness.event(egui::Event::Copy);
+    harness.step();
+    harness
+        .output()
+        .platform_output
+        .commands
+        .iter()
+        .filter_map(|c| match c {
+            egui::OutputCommand::CopyText(t) => Some(t.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn button(pos: egui::Pos2, pressed: bool) -> egui::Event {
+    egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    }
+}
+
+#[test]
+fn big_files_open_read_only_in_the_viewer() {
+    let (_dir, mut harness, text) = big_app("viewer-big");
+    assert!(
+        harness.query_by_label("big.c (big)").is_some(),
+        "the tab says (big)"
+    );
+    assert!(
+        harness.query_by_role(Role::MultilineTextInput).is_none(),
+        "no TextEdit"
+    );
+    let doc = the_doc(harness.state());
+    assert!(doc.big && doc.read_only());
+    assert!(
+        doc.lang.is_some() && !doc.is_c_like(),
+        "a C file, but clangd never sees it"
+    );
+    harness.state_mut().update_cpp_project();
+    assert!(
+        !the_doc(harness.state()).is_c_like(),
+        "not even after the language is recomputed"
+    );
+
+    // Drag from line 2, column 5 to line 3, column 9 and copy.
+    let from = viewer_pos(&harness, "big.c", 2, 5.0);
+    let to = viewer_pos(&harness, "big.c", 3, 9.0);
+    harness.hover_at(from);
+    harness.run_steps(1);
+    harness.event(button(from, true));
+    harness.run_steps(1);
+    harness.hover_at(to);
+    harness.run_steps(1);
+    harness.event(button(to, false));
+    harness.run_steps(1);
+    assert_eq!(copied(&mut harness), [&text[2 * 20 + 5..3 * 20 + 9]]);
+
+    // A click in the gutter selects the whole line.
+    let gutter = viewer_pos(&harness, "big.c", 4, -4.0);
+    harness.event(button(gutter, true));
+    harness.event(button(gutter, false));
+    harness.run_steps(1);
+    assert_eq!(copied(&mut harness), ["line 004 alpha beta\n"]);
+
+    // A double-click selects a word.
+    let word = viewer_pos(&harness, "big.c", 5, 11.0);
+    harness.input_mut().events.extend([
+        button(word, true),
+        button(word, false),
+        button(word, true),
+        button(word, false),
+    ]);
+    harness.run_steps(1);
+    assert_eq!(copied(&mut harness), ["alpha"]);
+
+    // Typing and Ctrl+S change nothing.
+    harness
+        .input_mut()
+        .events
+        .push(egui::Event::Text("x".into()));
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::S);
+    harness.run_steps(2);
+    assert_eq!(the_doc(harness.state()).text, text);
+}
+
+#[test]
+fn find_and_go_to_line_in_the_viewer() {
+    let (_dir, mut harness, _text) = big_app("viewer-find");
+    harness.get_by_label("Viewer: big.c").click();
+    harness.run_steps(1);
+
+    // Ctrl+F finds and selects the match.
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::F);
+    harness.run_steps(2);
+    harness.get_by_role(Role::TextInput).type_text("line 010");
+    harness.run_steps(2);
+    let sel = |h: &Harness<'_, App>| the_doc(h.state()).view.as_ref().unwrap().sel;
+    assert_eq!(sel(&harness), (200, 208));
+    assert!(harness.query_by_label("1 / 1").is_some());
+    harness.key_press(Key::Escape);
+    harness.run_steps(2);
+    assert!(the_doc(harness.state()).find.is_none());
+    assert_eq!(active(&mut harness), ("big.c".into(), 208));
+
+    // Ctrl+G 150 scrolls down to line 150; Back returns.
+    harness.key_press_modifiers(Modifiers::CTRL, Key::G);
+    harness.run_steps(2);
+    harness.get_by_role(Role::TextInput).type_text("150");
+    harness.key_press(Key::Enter);
+    harness.run_steps(3);
+    assert_eq!(active(&mut harness), ("big.c".into(), 149 * 20));
+    assert!(the_doc(harness.state()).scroll.y > 0.0, "scrolled down");
+    back(&mut harness);
+    assert_eq!(active(&mut harness), ("big.c".into(), 208));
+    assert_eq!(
+        the_doc(harness.state()).scroll.y,
+        0.0,
+        "the view is back at the top"
+    );
+}
+
+#[test]
+fn go_to_line_in_the_editor() {
+    let dir = project("goto-line", &[]);
+    let mut harness = app_on(&dir, &["src/main.c"]);
+    focus_editor(&mut harness);
+    let before = the_doc(harness.state()).cursor_char;
+    harness.key_press_modifiers(Modifiers::CTRL, Key::G);
+    harness.run_steps(2);
+    harness.get_by_role(Role::TextInput).type_text("6");
+    harness.key_press(Key::Enter);
+    harness.run_steps(3);
+    let text = text(&harness);
+    let line6 = text.find("#define LED_PIN").unwrap();
+    assert_eq!(the_doc(harness.state()).cursor_char, line6);
+    back(&mut harness);
+    assert_eq!(the_doc(harness.state()).cursor_char, before);
+}
+
+#[test]
+fn binary_files_show_as_binary_huge_ones_are_refused() {
+    // A binary file opens read-only, with no text: just "(binary)".
+    let dir = project("binary", &[("blob.bin", "ab\0cd")]);
+    let mut harness = app_on(&dir, &[]);
+    let id = harness
+        .state_mut()
+        .open_file(&dir.join("blob.bin"))
+        .unwrap();
+    harness.run_steps(2);
+    let doc = &harness.state().docs[&id];
+    assert!(doc.binary && doc.read_only() && doc.text.is_empty());
+    assert!(harness.query_by_label("(binary)").is_some());
+    harness.state_mut().close_doc(id);
+
+    // Files over the hard limit aren't opened (a sparse file: no disk space used).
+    let huge = dir.join("huge.log");
+    std::fs::File::create(&huge)
+        .unwrap()
+        .set_len(crate::document::MAX_FILE_SIZE + 1)
+        .unwrap();
+    assert!(harness.state_mut().open_file(&huge).is_none());
+    assert!(
+        harness.state().status.contains("aren't opened"),
+        "{}",
+        harness.state().status
+    );
+    assert!(harness.state().docs.is_empty());
 }

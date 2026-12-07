@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 
 use egui::text::LayoutJob;
 
-use crate::diagnostics::{Diagnostic, LineIndex, Severity};
+use crate::diagnostics::{Diagnostic, LineIndex, Severity, byte_index, char_index};
+use crate::editor::view::View;
 use crate::highlight::{self, Highlighter, Theme};
 use crate::lang::Lang;
 use crate::lsp::path_to_uri;
@@ -24,6 +25,8 @@ pub struct Document {
     /// C or C++ (highlighting, clangd); `None` for other files.
     pub lang: Option<Lang>,
     pub text: String,
+    /// Bumped on every edit (keys caches of the text, like the find bar's).
+    pub edits: u64,
     saved_hash: u64,
     pub dirty: bool,
     /// LSP document version; bumped on every didChange.
@@ -64,8 +67,14 @@ pub struct Document {
     pub built: bool,
     /// Names declared in `text`, keyed by its hash (for completion ranking).
     names_cache: Option<(u64, Arc<HashSet<String>>)>,
-    /// Outside the project (SDK/libc headers reached by Ctrl+B): not editable.
-    pub read_only: bool,
+    /// Read-only documents (outside the project, or big) are shown in the
+    /// viewer, which keeps its state here; `None` for the editor.
+    pub view: Option<View>,
+    /// Bigger than `big_file_mb`: read-only, plain text, never sent to clangd.
+    pub big: bool,
+    /// Not text (a NUL in its first 8 KB): read-only, shown as "(binary)",
+    /// with empty `text`.
+    pub binary: bool,
     /// Go to definition at the cursor wanted (Ctrl+B); sent by `App`.
     pub definition_wanted: bool,
     /// A cursor move for the editor to apply on its next frame.
@@ -99,10 +108,53 @@ fn hash_str(s: &str) -> u64 {
     h.finish()
 }
 
+/// Bigger files aren't opened at all: the viewer needs their size in RAM,
+/// reading them freezes the window, and egui's f32 coordinates get coarse
+/// past a few million rows.
+pub const MAX_FILE_SIZE: u64 = 128 << 20;
+
+/// A NUL byte in the first 8 KB: what git and grep call binary.
+pub fn looks_binary(bytes: &[u8]) -> bool {
+    bytes[..bytes.len().min(8192)].contains(&0)
+}
+
 impl Document {
-    /// Open `path`; `cpp_project` decides the language of `.h` files.
-    pub fn open(id: DocId, path: &Path, cpp_project: bool) -> std::io::Result<Self> {
-        let text = String::from_utf8_lossy(&std::fs::read(path)?).into_owned();
+    /// Open `path`; `cpp_project` decides the language of `.h` files, and
+    /// files over `big_limit` bytes are big.
+    pub fn open(
+        id: DocId,
+        path: &Path,
+        cpp_project: bool,
+        big_limit: u64,
+    ) -> std::io::Result<Self> {
+        let size = std::fs::metadata(path)?.len();
+        if size > MAX_FILE_SIZE {
+            let mb = size >> 20;
+            let shown = if mb < 1024 {
+                format!("{mb} MB")
+            } else {
+                format!("{:.1} GB", mb as f64 / 1024.0)
+            };
+            let message = format!(
+                "{shown}; files over {} MB aren't opened",
+                MAX_FILE_SIZE >> 20
+            );
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::FileTooLarge,
+                message,
+            ));
+        }
+        let mut bytes = std::fs::read(path)?;
+        // A binary file opens with no text (the viewer says "(binary)"):
+        // editing it as lossy UTF-8 and autosaving would corrupt it.
+        let binary = looks_binary(&bytes);
+        if binary {
+            bytes.clear();
+        }
+        let big = bytes.len() as u64 > big_limit;
+        // No copy for valid UTF-8 (a 100 MB log would briefly need twice that).
+        let text = String::from_utf8(bytes)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
         let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         Ok(Self {
             id,
@@ -111,7 +163,10 @@ impl Document {
             lang: Lang::of(path, cpp_project),
             canonical,
             saved_hash: hash_str(&text),
+            big,
+            binary,
             text,
+            edits: 0,
             dirty: false,
             version: 1,
             lsp_pending: false,
@@ -133,7 +188,7 @@ impl Document {
             signature_wanted: None,
             names_cache: None,
             built: false,
-            read_only: false,
+            view: None,
             definition_wanted: false,
             jump: None,
             scroll: egui::Vec2::ZERO,
@@ -155,9 +210,68 @@ impl Document {
             .unwrap_or_default()
     }
 
+    /// The language clangd sees this file as; `None`: it never sees it
+    /// (not C/C++, or big).
+    pub fn lsp_lang(&self) -> Option<Lang> {
+        self.lang.filter(|_| !self.big && !self.binary)
+    }
+
     /// Is this a file clangd should see?
     pub fn is_c_like(&self) -> bool {
-        self.lang.is_some()
+        self.lsp_lang().is_some()
+    }
+
+    /// Shown in the read-only viewer, not editable.
+    pub fn read_only(&self) -> bool {
+        self.view.is_some()
+    }
+
+    /// Number of lines.
+    pub fn line_count(&self) -> usize {
+        match &self.view {
+            Some(view) => view.line_count(),
+            None => self.text.matches('\n').count() + 1,
+        }
+    }
+
+    /// Char index where 0-based `line` starts (clamped to the last line).
+    pub fn line_start_char(&self, line: usize) -> usize {
+        let line = line.min(self.line_count() - 1);
+        match &self.view {
+            Some(view) => view.char_of(&self.text, view.line_start(line)),
+            None => {
+                let index = LineIndex::new(&self.text);
+                char_index(&self.text, index.line_range(&self.text, line).start)
+            }
+        }
+    }
+
+    /// The selection as sorted char indices: the viewer's, else what the
+    /// editor's `TextEdit` stored last frame.
+    pub fn selection(&self, ctx: &egui::Context) -> (usize, usize) {
+        match &self.view {
+            Some(view) => {
+                let (a, b) = view.sel;
+                (self.char_of_byte(a.min(b)), self.char_of_byte(a.max(b)))
+            }
+            None => crate::editor::find::selection(ctx, crate::editor::edit_id(self.id)),
+        }
+    }
+
+    /// Char index -> byte offset (fast in the viewer, which indexes lines).
+    pub fn byte_of_char(&self, chars: usize) -> usize {
+        match &self.view {
+            Some(view) => view.byte_of(&self.text, chars),
+            None => byte_index(&self.text, chars),
+        }
+    }
+
+    /// Byte offset -> char index.
+    pub fn char_of_byte(&self, byte: usize) -> usize {
+        match &self.view {
+            Some(view) => view.char_of(&self.text, byte),
+            None => char_index(&self.text, byte),
+        }
     }
 
     /// Names declared in the current (possibly unsaved) text.
@@ -175,7 +289,7 @@ impl Document {
     }
 
     pub fn save(&mut self) -> std::io::Result<()> {
-        if self.read_only {
+        if self.read_only() {
             return Err(std::io::Error::other("read-only file"));
         }
         std::fs::write(&self.path, self.text.as_bytes())?;
@@ -186,6 +300,7 @@ impl Document {
 
     /// Call after the editor changed `text`.
     pub fn mark_edited(&mut self) {
+        self.edits += 1;
         self.dirty = hash_str(&self.text) != self.saved_hash;
         self.lsp_pending = true;
         self.last_edit = Instant::now();
@@ -313,7 +428,7 @@ mod tests {
     fn new_diagnostics_wait_fixed_ones_go_at_once() {
         let dir = crate::testutil::TempDir::new("doc");
         let path = dir.write("a.c", "int x;\n");
-        let mut doc = Document::open(1, &path, false).unwrap();
+        let mut doc = Document::open(1, &path, false, u64::MAX).unwrap();
         let hold = Duration::from_secs(60);
 
         // Freshly opened (not dirty): shown immediately.
