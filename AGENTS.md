@@ -1,4 +1,4 @@
-# AGENTS.md — cthrough
+# AGENTS.md — Chiaro
 
 Context, plan and conventions for agents (and humans) working on this repo.
 User-facing docs live in `README.md`.
@@ -39,7 +39,7 @@ C++ files are supported too (C++ grammar highlighting, clangd).
 
 ```
 src/
-  main.rs          entry; CLI: cthrough [PROJECT_DIR] [FILES...] (no dir → last project)
+  main.rs          entry; CLI: chiaro [PROJECT_DIR] [FILES...] (no dir → last project)
   app/mod.rs       App state, new, frame layout (eframe::App::ui), project switching +
                    history, open/save/close docs, shortcuts
   app/clangd.rs    clangd lifecycle, debounced didChange (300 ms), DIAGNOSTICS_HOLD (2000 ms),
@@ -176,7 +176,7 @@ Items:
 - **Find usages:** Ctrl+B on a definition itself lists usages (`textDocument/references`), like IntelliJ; today clangd jumps to the declaration. The Find in Project hit list can be reused.
 - **More history points:** Back/Forward also records tab switches and big cursor moves (today only jumps).
 - **Snippet placeholders** for function parameters (`snippetSupport: true` + tab-stop state).
-- **Open a single file / "Open With":** `cthrough some/file.c` opens the nearest project above it (`CMakeLists.txt`, `Makefile` or `.git`; else the file's folder) with the file in a tab; a `cthrough.desktop` (`%F`) for Linux. macOS Finder sends files as Apple Events, which winit doesn't pass on, so "Open With" there needs native code; dropping a file on the window (egui `dropped_files`) is a cheap substitute.
+- **Open a single file / "Open With":** `chiaro some/file.c` opens the nearest project above it (`CMakeLists.txt`, `Makefile` or `.git`; else the file's folder) with the file in a tab; a `chiaro.desktop` (`%F`) for Linux. macOS Finder sends files as Apple Events, which winit doesn't pass on, so "Open With" there needs native code; dropping a file on the window (egui `dropped_files`) is a cheap substitute.
 
 ## Commands
 
@@ -187,10 +187,10 @@ cargo build --release
 ```
 
 Dev hooks for scripted checks:
-- `CTHROUGH_SCREENSHOT=out.ppm` (+ `CTHROUGH_SCREENSHOT_DELAY_MS`, default 3000) saves a screenshot and quits.
+- `CHIARO_SCREENSHOT=out.ppm` (+ `CHIARO_SCREENSHOT_DELAY_MS`, default 3000) saves a screenshot and quits.
   - It's needed on GNOME Wayland, where external screenshot tools see black windows. Convert the output with Python PIL.
   - Occasionally no file appears if the window was never painted (occluded). Rerun, and use `timeout 25`.
-- `CTHROUGH_AUTOCONFIGURE=1` runs the configure step (CMake or Makefile) at startup.
+- `CHIARO_AUTOCONFIGURE=1` runs the configure step (CMake or Makefile) at startup.
 - Run the real app against temp `XDG_CONFIG_HOME`/`XDG_DATA_HOME` so it doesn't touch the user's `config.toml`/`history.toml`.
 
 ## Conventions and gotchas
@@ -302,7 +302,7 @@ Dev hooks for scripted checks:
   - **Sessions:** `save_session` (on quit via `on_exit`, and in `open_project` before switching) stores the open tabs in dock order with canonical paths (CLI paths may be relative to the start dir), `cursor_char`, `Document::scroll` and the active tab. `open_project(root, restore)` then reopens them with `go_to` jumps (exact scroll; only the active one focuses). `App::new` passes `restore = false` when files are given on the command line. Sessions are kept only for projects in `recent`; missing files are skipped.
   - With no project argument, `App::new` opens `history.last_project()`.
   - Open Folder… and Open Recent go through `request_open_project`, which saves everything first (`open_project` clears all docs) and shows the unsaved-changes modal only if a save fails.
-  - Open Folder in New Window… just starts another `cthrough <dir>` process (`current_exe`); the processes share nothing but `history.toml` (last writer wins).
+  - Open Folder in New Window… just starts another `chiaro <dir>` process (`current_exe`); the processes share nothing but `history.toml` (last writer wins).
 
 ### Build system / toolchain
 - **Build system:** `App::build_system()` → `BuildSystem::{CMake, Make, None}`, and `run_configure()` dispatches on it. `compile_db_dir()` prefers `<root>/compile_commands.json` over `build/`.

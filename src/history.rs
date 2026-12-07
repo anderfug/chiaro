@@ -1,6 +1,6 @@
 //! Recently opened projects, written by the app to `history.toml` in the
-//! data dir (`~/.local/share/cthrough/history.toml` on Linux). The newest
-//! one reopens when cthrough starts without a project argument, and each
+//! data dir (`~/.local/share/chiaro/history.toml` on Linux). The newest
+//! one reopens when Chiaro starts without a project argument, and each
 //! one's open tabs come back with it.
 
 use std::path::{Path, PathBuf};
@@ -47,7 +47,7 @@ pub struct Tab {
 
 impl History {
     pub fn default_path() -> Option<PathBuf> {
-        directories::ProjectDirs::from("no", "cthrough", "cthrough")
+        directories::ProjectDirs::from("no", "chiaro", "chiaro")
             .map(|d| d.data_dir().join("history.toml"))
     }
 

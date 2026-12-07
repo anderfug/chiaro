@@ -1,4 +1,4 @@
-# cthrough
+# Chiaro
 
 A small desktop editor for C11 microcontroller projects, mainly the Raspberry Pi Pico.
 
@@ -15,7 +15,7 @@ A small desktop editor for C11 microcontroller projects, mainly the Raspberry Pi
 
 ## Prerequisites
 
-- [Rust](https://rustup.rs), to build cthrough.
+- [Rust](https://rustup.rs), to build Chiaro.
 - **clangd**, for code intelligence.
 
 Linux (Ubuntu/Debian):
@@ -34,23 +34,23 @@ xcode-select --install   # macOS SDK and clangd
 
 ```sh
 cargo build --release
-./target/release/cthrough [PROJECT_DIR] [FILES...]
+./target/release/chiaro [PROJECT_DIR] [FILES...]
 ```
 
 ## clangd and compile_commands.json
 
-Diagnostics, completion, parameter hints and go to definition all come from [clangd](https://clangd.llvm.org), which cthrough starts in the background for each project. To understand your code, clangd needs to know how each file is compiled: the include paths, defines and compiler flags. It reads them from `compile_commands.json`, a compile database that lists the exact compiler command for every source file. Without it, clangd can't find your headers or the SDK's, and you get "file not found" errors.
+Diagnostics, completion, parameter hints and go to definition all come from [clangd](https://clangd.llvm.org), which Chiaro starts in the background for each project. To understand your code, clangd needs to know how each file is compiled: the include paths, defines and compiler flags. It reads them from `compile_commands.json`, a compile database that lists the exact compiler command for every source file. Without it, clangd can't find your headers or the SDK's, and you get "file not found" errors.
 
-cthrough generates the database for you. When a project has none, a banner offers to create it (the Project menu has the same command):
+Chiaro generates the database for you. When a project has none, a banner offers to create it (the Project menu has the same command):
 
-- **CMake projects:** cthrough runs `cmake -S . -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON`, which writes `build/compile_commands.json`. Extra arguments go in `cmake_args` in the config (for example `-DPICO_BOARD=pico_w`).
-- **Makefile projects:** cthrough runs `make -n` (a dry run that only prints the commands) and writes `compile_commands.json` to the project root from its output. It does this again whenever you save the Makefile.
+- **CMake projects:** Chiaro runs `cmake -S . -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON`, which writes `build/compile_commands.json`. Extra arguments go in `cmake_args` in the config (for example `-DPICO_BOARD=pico_w`).
+- **Makefile projects:** Chiaro runs `make -n` (a dry run that only prints the commands) and writes `compile_commands.json` to the project root from its output. It does this again whenever you save the Makefile.
 
 You can also make the file yourself, for example with CMake as above or with [Bear](https://github.com/rizsotto/Bear) (`bear -- make`). A `compile_commands.json` in the project root is used first, then the one in `build/`.
 
 ## Configuration
 
-Optional: `~/.config/cthrough/config.toml` on Linux, `~/Library/Application Support/no.cthrough.cthrough/config.toml` on macOS.
+Optional: `~/.config/chiaro/config.toml` on Linux, `~/Library/Application Support/no.chiaro.chiaro/config.toml` on macOS.
 
 ```toml
 clangd = "/path/to/clangd"                  # default: searched on PATH

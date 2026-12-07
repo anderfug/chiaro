@@ -1,6 +1,6 @@
-//! User settings, read from `<config dir>/cthrough/config.toml`
-//! (`~/.config/cthrough/config.toml` on Linux,
-//! `~/Library/Application Support/no.cthrough.cthrough/config.toml` on macOS).
+//! User settings, read from `<config dir>/chiaro/config.toml`
+//! (`~/.config/chiaro/config.toml` on Linux,
+//! `~/Library/Application Support/no.chiaro.chiaro/config.toml` on macOS).
 //! The file is the user's: the app only ever changes its `theme` line (from
 //! the Settings menu).
 
@@ -127,7 +127,7 @@ impl Config {
     }
 
     pub fn path() -> Option<PathBuf> {
-        directories::ProjectDirs::from("no", "cthrough", "cthrough")
+        directories::ProjectDirs::from("no", "chiaro", "chiaro")
             .map(|d| d.config_dir().join("config.toml"))
     }
 

@@ -1,5 +1,5 @@
 [package]
-name = "cthrough"
+name = "chiaro"
 version = "0.1.0"
 edition = "2024"
 description = "A small C editor for microcontroller (Raspberry Pi Pico) projects, using clangd"
@@ -32,10 +32,10 @@ egui_kittest = { version = "0.38.0", features = ["eframe"] }
 lto = "thin"
 strip = true
 
-# `cargo install cargo-bundle && cargo bundle --release` produces cthrough.app on macOS.
+# `cargo install cargo-bundle && cargo bundle --release` produces chiaro.app on macOS.
 [package.metadata.bundle]
-name = "cthrough"
-identifier = "no.cthrough.cthrough"
+name = "chiaro"
+identifier = "no.chiaro.chiaro"
 category = "public.app-category.developer-tools"
 short_description = "C editor for Raspberry Pi Pico projects"
 

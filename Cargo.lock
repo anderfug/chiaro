@@ -663,6 +663,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "chiaro"
+version = "0.1.0"
+dependencies = [
+ "directories",
+ "eframe",
+ "egui",
+ "egui_dock",
+ "egui_kittest",
+ "env_logger",
+ "ignore",
+ "log",
+ "notify",
+ "rfd",
+ "serde",
+ "serde_json",
+ "toml",
+ "tree-sitter",
+ "tree-sitter-c",
+ "tree-sitter-cpp",
+ "tree-sitter-highlight",
+ "url",
+ "which",
+]
+
+[[package]]
 name = "clipboard-win"
 version = "5.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -795,31 +820,6 @@ name = "crunchy"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
-
-[[package]]
-name = "cthrough"
-version = "0.1.0"
-dependencies = [
- "directories",
- "eframe",
- "egui",
- "egui_dock",
- "egui_kittest",
- "env_logger",
- "ignore",
- "log",
- "notify",
- "rfd",
- "serde",
- "serde_json",
- "toml",
- "tree-sitter",
- "tree-sitter-c",
- "tree-sitter-cpp",
- "tree-sitter-highlight",
- "url",
- "which",
-]
 
 [[package]]
 name = "cursor-icon"

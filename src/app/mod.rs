@@ -135,8 +135,8 @@ pub struct App {
     /// Recently opened projects (`history.toml`).
     history: History,
     status: String,
-    /// Dev aid: `CTHROUGH_SCREENSHOT=out.ppm` saves a screenshot after
-    /// `CTHROUGH_SCREENSHOT_DELAY_MS` (default 3000) and quits.
+    /// Dev aid: `CHIARO_SCREENSHOT=out.ppm` saves a screenshot after
+    /// `CHIARO_SCREENSHOT_DELAY_MS` (default 3000) and quits.
     screenshot: Option<(PathBuf, std::time::Instant, Duration)>,
 }
 
@@ -228,8 +228,8 @@ impl App {
             allow_quit: false,
             history,
             status: String::new(),
-            screenshot: std::env::var_os("CTHROUGH_SCREENSHOT").map(|p| {
-                let delay = std::env::var("CTHROUGH_SCREENSHOT_DELAY_MS")
+            screenshot: std::env::var_os("CHIARO_SCREENSHOT").map(|p| {
+                let delay = std::env::var("CHIARO_SCREENSHOT_DELAY_MS")
                     .ok()
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(3000);
@@ -252,7 +252,7 @@ impl App {
                 app.open_file(&path);
             }
             // Dev aid for scripted testing: run the configure step at startup.
-            if std::env::var_os("CTHROUGH_AUTOCONFIGURE").is_some()
+            if std::env::var_os("CHIARO_AUTOCONFIGURE").is_some()
                 && app.build_system() != BuildSystem::None
                 && !app.has_compile_db()
             {
@@ -320,7 +320,7 @@ impl App {
             .iter()
             .filter_map(|id| self.docs.get(id))
             .map(|doc| history::Tab {
-                // Canonical: `path` may be relative to where cthrough started.
+                // Canonical: `path` may be relative to where Chiaro started.
                 path: doc.canonical.clone(),
                 cursor: doc.cursor_char,
                 scroll: [doc.scroll.x, doc.scroll.y],
@@ -418,7 +418,7 @@ impl App {
         dialog.pick_folder()
     }
 
-    /// Another window is simply another cthrough process.
+    /// Another window is simply another Chiaro process.
     fn open_folder_in_new_window(&mut self) {
         let Some(dir) = self.folder_dialog() else {
             return;

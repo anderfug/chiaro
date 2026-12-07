@@ -72,7 +72,7 @@ impl LspClient {
             "initialize",
             json!({
                 "processId": std::process::id(),
-                "clientInfo": {"name": "cthrough", "version": env!("CARGO_PKG_VERSION")},
+                "clientInfo": {"name": "chiaro", "version": env!("CARGO_PKG_VERSION")},
                 "rootUri": root_uri,
                 "workspaceFolders": [{"uri": root_uri, "name": name}],
                 "capabilities": {
