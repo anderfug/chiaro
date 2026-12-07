@@ -295,12 +295,13 @@ fn smart_indent_and_reindent() {
     assert!(text(&harness).ends_with("}\n  "), "Tab inserts 2 spaces");
     assert!(the_doc(harness.state()).dirty);
 
-    // Reindent the whole file with either shortcut.
+    // Ctrl+L reindents the whole file; with Shift too (egui ignores an
+    // extra Shift).
     let messy = "void f(void) {\nif (x) {\n y();\n      }\n}\n";
     let want = "void f(void) {\n  if (x) {\n    y();\n  }\n}\n";
     for shortcut in [
-        Modifiers::COMMAND.plus(Modifiers::SHIFT),
         Modifiers::COMMAND,
+        Modifiers::COMMAND.plus(Modifiers::SHIFT),
     ] {
         {
             let doc = harness.state_mut().docs.values_mut().next().unwrap();
@@ -764,12 +765,12 @@ fn active(harness: &mut Harness<'_, App>) -> (String, usize) {
 }
 
 fn back(harness: &mut Harness<'_, App>) {
-    harness.key_press_modifiers(Modifiers::ALT, Key::ArrowLeft);
+    harness.key_press_modifiers(BACK.modifiers, BACK.logical_key);
     harness.run_steps(3);
 }
 
 fn forward(harness: &mut Harness<'_, App>) {
-    harness.key_press_modifiers(Modifiers::ALT, Key::ArrowRight);
+    harness.key_press_modifiers(FORWARD.modifiers, FORWARD.logical_key);
     harness.run_steps(3);
 }
 

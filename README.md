@@ -68,7 +68,7 @@ If a project has no `compile_commands.json` yet, a banner offers to generate it,
 | ⌘/Ctrl+Shift+F, ⌘/Ctrl+Shift+R | Find, replace in project |
 | Ctrl+Space, Tab | Show completions, accept |
 | ⌘/Ctrl+B | Go to definition |
-| Alt+← / Alt+→ (macOS: ⌘[ / ⌘]) | Back / Forward |
+| Alt+← / Alt+→ (macOS: ⌃⌘← / ⌃⌘→), mouse back/forward buttons | Back / Forward |
 | Alt+1 (macOS: ⌘1) | Focus the file tree, or back to the editor |
 | ↑ / ↓ (in the file tree) | Move |
 | → / ← (in the file tree) | Open / close folder; → on a file opens it and moves into its editor |

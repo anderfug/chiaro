@@ -133,17 +133,12 @@ impl App {
                     let ctx = ui.ctx().clone();
                     self.toggle_tree_focus(&ctx);
                 }
-                // The last binding is the one that works everywhere (Alt+arrow
-                // on Linux, ⌘[ / ⌘] on macOS).
                 let ctx = ui.ctx().clone();
-                let shortcut = |keys: &[KeyboardShortcut]| {
-                    keys.last()
-                        .map_or(String::new(), |k| ctx.format_shortcut(k))
-                };
+                let shortcut = |key: &KeyboardShortcut| ctx.format_shortcut(key);
                 if ui
                     .add_enabled(
                         self.nav.can_go_back(),
-                        egui::Button::new("Back").shortcut_text(shortcut(BACK)),
+                        egui::Button::new("Back").shortcut_text(shortcut(&BACK)),
                     )
                     .clicked()
                 {
@@ -152,7 +147,7 @@ impl App {
                 if ui
                     .add_enabled(
                         self.nav.can_go_forward(),
-                        egui::Button::new("Forward").shortcut_text(shortcut(FORWARD)),
+                        egui::Button::new("Forward").shortcut_text(shortcut(&FORWARD)),
                     )
                     .clicked()
                 {

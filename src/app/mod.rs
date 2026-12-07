@@ -47,10 +47,8 @@ const AUTOSAVE: Duration = Duration::from_millis(1000);
 const SAVE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::S);
 const CLOSE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::W);
 const OPEN: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::O);
-/// Reindent selection (or whole file). Both bindings work; the Shift variant
-/// is checked first because egui matches shortcuts ignoring extra Shift.
-const REINDENT_ALT: KeyboardShortcut =
-    KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::L);
+/// Reindent selection (or whole file). Ctrl+Shift+L works too: egui matches
+/// shortcuts ignoring an extra Shift.
 const REINDENT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::L);
 const TOGGLE_COMMENT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Slash);
 const FIND: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::F);
@@ -66,21 +64,15 @@ const GOTO_DEFINITION: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMA
 const FOCUS_TREE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::ALT, Key::Num1);
 #[cfg(target_os = "macos")]
 const FOCUS_TREE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::MAC_CMD, Key::Num1);
-/// Back/Forward, IntelliJ style: Ctrl+Alt+arrows (⌥⌘ on macOS) and ⌘[ / ⌘].
-/// GNOME takes Ctrl+Alt+arrows for workspaces, so Linux also gets Alt+arrows
-/// (on macOS those move by word). Checked in order: Ctrl+Alt before Alt.
-const BACK: &[KeyboardShortcut] = &[
-    KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::ALT), Key::ArrowLeft),
-    KeyboardShortcut::new(Modifiers::COMMAND, Key::OpenBracket),
-    #[cfg(not(target_os = "macos"))]
-    KeyboardShortcut::new(Modifiers::ALT, Key::ArrowLeft),
-];
-const FORWARD: &[KeyboardShortcut] = &[
-    KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::ALT), Key::ArrowRight),
-    KeyboardShortcut::new(Modifiers::COMMAND, Key::CloseBracket),
-    #[cfg(not(target_os = "macos"))]
-    KeyboardShortcut::new(Modifiers::ALT, Key::ArrowRight),
-];
+/// Back/Forward: Alt+arrows, as in browsers (GNOME takes Ctrl+Alt+arrows).
+/// On macOS ⌥+arrows move by word, so it's ⌃⌘+arrows there. The mouse's
+/// back/forward buttons work too.
+#[cfg(not(target_os = "macos"))]
+const NAV_MODIFIERS: Modifiers = Modifiers::ALT;
+#[cfg(target_os = "macos")]
+const NAV_MODIFIERS: Modifiers = Modifiers::MAC_CMD.plus(Modifiers::CTRL);
+const BACK: KeyboardShortcut = KeyboardShortcut::new(NAV_MODIFIERS, Key::ArrowLeft);
+const FORWARD: KeyboardShortcut = KeyboardShortcut::new(NAV_MODIFIERS, Key::ArrowRight);
 
 pub struct App {
     ctx: egui::Context,
@@ -648,7 +640,7 @@ impl App {
         if ctx.input_mut(|i| i.consume_shortcut(&OPEN)) {
             self.pick_folder();
         }
-        if ctx.input_mut(|i| i.consume_shortcut(&REINDENT_ALT) || i.consume_shortcut(&REINDENT)) {
+        if ctx.input_mut(|i| i.consume_shortcut(&REINDENT)) {
             self.request_reindent();
         }
         if ctx.input_mut(|i| i.consume_shortcut(&TOGGLE_COMMENT)) {
@@ -683,15 +675,13 @@ impl App {
         }) {
             self.toggle_tree_focus(ctx);
         }
-        let pressed = |keys: &[KeyboardShortcut], button| {
-            ctx.input_mut(|i| {
-                keys.iter().any(|k| i.consume_shortcut(k)) || i.pointer.button_pressed(button)
-            })
+        let pressed = |key: &KeyboardShortcut, button| {
+            ctx.input_mut(|i| i.consume_shortcut(key) || i.pointer.button_pressed(button))
         };
-        if pressed(BACK, egui::PointerButton::Extra1) {
+        if pressed(&BACK, egui::PointerButton::Extra1) {
             self.navigate(false);
         }
-        if pressed(FORWARD, egui::PointerButton::Extra2) {
+        if pressed(&FORWARD, egui::PointerButton::Extra2) {
             self.navigate(true);
         }
     }
