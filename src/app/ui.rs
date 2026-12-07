@@ -940,7 +940,8 @@ impl Tree<'_> {
         }
         let icon_rect = column(x_arrow + ARROW_W + ARROW_GAP, ICON_W)
             .shrink2(egui::vec2(0.0, (height - ICON_W) / 2.0));
-        Icon::of(&node.path, node.is_dir).paint(painter, icon_rect, visuals.dark_mode);
+        let icon_color = node.ignored.then_some(self.ignored);
+        Icon::of(&node.path, node.is_dir).paint(painter, icon_rect, visuals.dark_mode, icon_color);
         let name_pos = egui::pos2(
             rect.left() + x_name,
             rect.center().y - galley.size().y / 2.0,

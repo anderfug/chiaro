@@ -7,13 +7,17 @@ use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use notify::{RecursiveMode, Watcher};
 
 /// What the tree hides (`hidden` in the config) and what Find in Project and
-/// the symbol scan skip (`ignored`, the hidden entries, and `.gitignore`d
-/// files). Both lists use `.gitignore` patterns, relative to the root.
+/// the symbol scan skip (`ignored`, `build_dir`, the hidden entries, and
+/// `.gitignore`d files). Both lists use `.gitignore` patterns, relative to
+/// the root.
 #[derive(Clone)]
 pub struct Filter {
     root: PathBuf,
     hidden: Gitignore,
     ignored: Gitignore,
+    /// Find in Project skips files bigger than this (`big_file_mb`; they
+    /// open read-only and unsearchable anyway).
+    pub big_limit: u64,
 }
 
 impl Filter {
@@ -27,10 +31,14 @@ impl Filter {
             }
             builder.build().unwrap_or_else(|_| Gitignore::empty())
         };
+        // The build dir, anchored to the root (a relative path, normally).
+        let build = format!("/{}", cfg.build_dir.trim_matches('/'));
+        let build = Path::new(&cfg.build_dir).is_relative().then_some(&build);
         Self {
             root: root.to_path_buf(),
             hidden: rules(cfg.hidden.iter().collect()),
-            ignored: rules(cfg.hidden.iter().chain(&cfg.ignored).collect()),
+            ignored: rules(cfg.hidden.iter().chain(&cfg.ignored).chain(build).collect()),
+            big_limit: cfg.big_limit(),
         }
     }
 
@@ -386,7 +394,11 @@ mod tests {
         dir.write(".gitignore", "*.log\n!keep.log\n");
         dir.write("src/out.log", "");
         dir.write("src/keep.log", "");
-        let filter = Filter::new(&dir, &crate::config::Config::default());
+        dir.write("out/rp2350/x.c", "");
+        dir.write("lib/out/rp2350/y.c", "");
+        let mut cfg = crate::config::Config::default();
+        cfg.build_dir = "out/rp2350".into();
+        let filter = Filter::new(&dir, &cfg);
         let list = |path: &Path, ignored| -> Vec<(String, bool)> {
             list_dir(path, &filter, ignored)
                 .into_iter()
@@ -399,9 +411,11 @@ mod tests {
             top,
             [
                 s("build", true),
+                s("lib", false),
+                s("out", false),
                 s("src", false),
-                s(".clangd", true),
-                s(".gitignore", true),
+                s(".clangd", false),
+                s(".gitignore", false),
                 s("CMakeLists.txt", false)
             ]
         );
@@ -410,6 +424,7 @@ mod tests {
         assert!(src.contains(&s("keep.log", false)), "{src:?}");
         assert!(src.contains(&s("main.c", false)), "{src:?}");
         assert_eq!(list(&dir.join("build"), true), [s("CMakeCache.txt", true)]);
+        assert_eq!(list(&dir.join("out"), false), [s("rp2350", true)]);
 
         let walked: Vec<PathBuf> = walker(&filter)
             .build()
@@ -428,6 +443,14 @@ mod tests {
                 .any(|p| p.starts_with("build") || p.starts_with(".git"))
         );
         assert!(!walked.contains(&PathBuf::from("src/out.log")));
-        assert!(!walked.contains(&PathBuf::from(".clangd")));
+        assert!(
+            !walked.contains(&PathBuf::from("out/rp2350/x.c")),
+            "build_dir"
+        );
+        assert!(
+            walked.contains(&PathBuf::from("lib/out/rp2350/y.c")),
+            "anchored"
+        );
+        assert!(walked.contains(&PathBuf::from(".clangd")));
     }
 }

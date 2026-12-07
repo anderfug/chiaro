@@ -72,12 +72,13 @@ impl Icon {
         let height = ui.spacing().interact_size.y;
         let (rect, _) = ui.allocate_exact_size(vec2(ICON_SIZE, height), egui::Sense::hover());
         let square = Rect::from_center_size(rect.center(), vec2(ICON_SIZE, ICON_SIZE));
-        self.paint(ui.painter(), square, dark);
+        self.paint(ui.painter(), square, dark, None);
     }
 
-    /// Paint the icon centred in `rect` (about one text line square).
-    pub fn paint(self, painter: &Painter, rect: Rect, dark: bool) {
-        let col = self.color(dark);
+    /// Paint the icon centred in `rect` (about one text line square), in
+    /// its own colour or in `color`.
+    pub fn paint(self, painter: &Painter, rect: Rect, dark: bool, color: Option<Color32>) {
+        let col = color.unwrap_or_else(|| self.color(dark));
         let fill = col.gamma_multiply(0.3);
         let s = rect.width().min(rect.height());
         let c = rect.center();

@@ -453,7 +453,7 @@ impl App {
             return Some(id);
         }
         let in_project = self.root().is_some_and(|r| canonical.starts_with(r));
-        let big_limit = (self.cfg.big_file_mb * (1 << 20) as f64) as u64;
+        let big_limit = self.cfg.big_limit();
         match Document::open(self.next_id, path, self.cpp_project, big_limit) {
             Ok(mut doc) => {
                 // Read-only (outside the project, or big): the viewer, with

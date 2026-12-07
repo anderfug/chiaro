@@ -114,13 +114,13 @@ fn hash_str(s: &str) -> u64 {
 /// past a few million rows.
 pub const MAX_FILE_SIZE: u64 = 128 << 20;
 
-/// `size` bytes in whole MB, or in GB with one decimal from 1 GB.
+/// `size` in bytes, whole KB or MB, or GB with one decimal.
 fn size_text(size: u64) -> String {
-    let mb = size >> 20;
-    if mb < 1024 {
-        format!("{mb} MB")
-    } else {
-        format!("{:.1} GB", mb as f64 / 1024.0)
+    match size {
+        0..1024 => format!("{size} bytes"),
+        1024..0x10_0000 => format!("{} KB", size >> 10),
+        0x10_0000..0x4000_0000 => format!("{} MB", size >> 20),
+        _ => format!("{:.1} GB", (size >> 20) as f64 / 1024.0),
     }
 }
 
@@ -155,7 +155,7 @@ impl Document {
         // autosaving would corrupt it.
         if looks_binary(&bytes) {
             bytes.clear();
-            placeholder = Some("binary".into());
+            placeholder = Some(format!("binary, {}", size_text(size)));
         }
         let big = bytes.len() as u64 > big_limit;
         // No copy for valid UTF-8 (a 100 MB log would briefly need twice that).
@@ -414,6 +414,8 @@ mod tests {
 
     #[test]
     fn sizes_in_mb_then_gb() {
+        assert_eq!(size_text(5), "5 bytes");
+        assert_eq!(size_text(12 << 10), "12 KB");
         assert_eq!(size_text(300 << 20), "300 MB");
         assert_eq!(size_text((3 << 30) + (512 << 20)), "3.5 GB");
     }

@@ -11,8 +11,6 @@ use std::path::{Path, PathBuf};
 
 use crate::project::Filter;
 
-/// Files bigger than this are not searched (generated tables etc.).
-const MAX_FILE_SIZE: u64 = 1 << 20;
 /// The project search stops after this many hits.
 pub const MAX_HITS: usize = 2000;
 /// Longest line text kept for a hit (the rest is cut around the match).
@@ -102,7 +100,7 @@ pub fn search_project(
     for path in paths {
         let text = match open.get(&path) {
             Some(text) => text.clone(),
-            None => match read_text(&path) {
+            None => match read_text(&path, filter.big_limit) {
                 Some(text) => text,
                 None => continue,
             },
@@ -128,9 +126,9 @@ pub fn search_project(
     (hits, false)
 }
 
-/// A file's text, unless it's too big, binary or not UTF-8.
-pub fn read_text(path: &Path) -> Option<String> {
-    if std::fs::metadata(path).ok()?.len() > MAX_FILE_SIZE {
+/// A file's text, unless it's bigger than `limit`, binary or not UTF-8.
+pub fn read_text(path: &Path, limit: u64) -> Option<String> {
+    if std::fs::metadata(path).ok()?.len() > limit {
         return None;
     }
     let bytes = std::fs::read(path).ok()?;
@@ -172,7 +170,8 @@ pub fn replace_in_file(
     query: &str,
     with: &str,
 ) -> std::io::Result<()> {
-    let mut text = read_text(path).ok_or_else(|| std::io::Error::other("not a text file"))?;
+    let mut text =
+        read_text(path, u64::MAX).ok_or_else(|| std::io::Error::other("not a text file"))?;
     if text.get(range.clone()) != Some(query) {
         return Err(std::io::Error::other("file changed since the search"));
     }
@@ -182,7 +181,7 @@ pub fn replace_in_file(
 
 /// Replace every `query` in a file on disk; how many were replaced.
 pub fn replace_all_in_file(path: &Path, query: &str, with: &str) -> std::io::Result<usize> {
-    let text = read_text(path).ok_or_else(|| std::io::Error::other("not a text file"))?;
+    let text = read_text(path, u64::MAX).ok_or_else(|| std::io::Error::other("not a text file"))?;
     let (new, n) = replace_all(&text, query, with);
     if n > 0 {
         std::fs::write(path, new)?;

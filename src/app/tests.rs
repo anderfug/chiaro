@@ -1655,9 +1655,9 @@ fn binary_and_huge_files_show_a_placeholder() {
         .unwrap();
     harness.run_steps(2);
     let doc = &harness.state().docs[&id];
-    assert_eq!(doc.placeholder.as_deref(), Some("binary"));
+    assert_eq!(doc.placeholder.as_deref(), Some("binary, 5 bytes"));
     assert!(doc.read_only() && doc.text.is_empty());
-    assert!(harness.query_by_label("(binary)").is_some());
+    assert!(harness.query_by_label("(binary, 5 bytes)").is_some());
     harness.state_mut().close_doc(id);
 
     // Files over the hard limit open unread (a sparse file: no disk space used).
