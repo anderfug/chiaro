@@ -61,7 +61,9 @@ line_height = 1.4                           # row height as a multiple of font_s
 tab_width = 2
 theme = "system"                            # system | dark | light
 hide_unused_includes = true                 # hide clangd's "not used directly" warnings
-big_file_mb = 2.0                           # bigger files open read-only, plain, without clangd
+big_file_mb = 2.0                           # bigger files open plain, without clangd: editable
+                                            # in the project (saved with Ctrl+S, not autosaved;
+                                            # closing asks), read-only outside it
 hidden = [".git"]                           # not shown in the file tree (.gitignore patterns)
 ignored = ["build", "target", ".cache", "node_modules"]
                                             # shown in brown, skipped by search and symbol scan,

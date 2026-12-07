@@ -1038,9 +1038,7 @@ fn project_search_opens_hits_and_replaces_everywhere() {
     harness.run_steps(2);
     assert!(step_until(&mut harness, 5, found));
     type_in_field(&mut harness, 1, "pin");
-    harness.get_by_label("Replace All…").click();
-    harness.run_steps(2);
-    harness.get_by_label("Replace 4").click();
+    harness.get_by_label("Replace All").click();
     harness.run_steps(2);
     let three = std::fs::read_to_string(dir.join("src/three.c")).unwrap();
     assert_eq!(three, "pin pin\n");
@@ -1527,7 +1525,7 @@ fn button(pos: egui::Pos2, pressed: bool) -> egui::Event {
 }
 
 #[test]
-fn big_files_open_read_only_in_the_viewer() {
+fn big_files_open_in_the_viewer() {
     let (_dir, mut harness, text) = big_app("viewer-big");
     assert!(
         harness.query_by_label("big.c (big)").is_some(),
@@ -1538,7 +1536,7 @@ fn big_files_open_read_only_in_the_viewer() {
         "no TextEdit"
     );
     let doc = the_doc(harness.state());
-    assert!(doc.big && doc.read_only());
+    assert!(doc.big && !doc.read_only() && doc.view.as_ref().unwrap().editable);
     assert!(
         doc.lang.is_some() && !doc.is_c_like(),
         "a C file, but clangd never sees it"
@@ -1579,15 +1577,134 @@ fn big_files_open_read_only_in_the_viewer() {
     ]);
     harness.run_steps(1);
     assert_eq!(copied(&mut harness), ["alpha"]);
+}
 
-    // Typing and Ctrl+S change nothing.
-    harness
-        .input_mut()
-        .events
-        .push(egui::Event::Text("x".into()));
+/// Type `s` into the focused widget (one `Text` event per char).
+fn type_chars(harness: &mut Harness<'_, App>, s: &str) {
+    for c in s.chars() {
+        harness.input_mut().events.push(egui::Event::Text(c.into()));
+        harness.step();
+    }
+}
+
+#[test]
+fn big_files_in_the_project_are_edited_and_saved_by_hand() {
+    let (dir, mut harness, text) = big_app("viewer-edit");
+    let path = dir.join("big.c");
+    // Click line 2 after "line 002": the caret is at byte 2 * 20 + 8.
+    let at = viewer_pos(&harness, "big.c", 2, 8.0);
+    harness.event(button(at, true));
+    harness.event(button(at, false));
+    harness.run_steps(1);
+    let caret = 2 * 20 + 8;
+    let edited = |h: &Harness<'_, App>| the_doc(h.state()).text.clone();
+
+    type_chars(&mut harness, "xyz");
+    let mut want = text.clone();
+    want.insert_str(caret, "xyz");
+    assert_eq!(edited(&harness), want);
+    assert!(the_doc(harness.state()).dirty);
+    assert!(
+        harness.query_by_label("big.c (big) •").is_some(),
+        "unsaved mark"
+    );
+
+    // Backspace deletes, paste inserts (an indented line), and Enter
+    // keeps that line's indent.
+    harness.key_press(Key::Backspace);
+    harness.event(egui::Event::Paste("\n    p".into()));
+    harness.key_press(Key::Enter);
+    harness.run_steps(1);
+    want.replace_range(caret..caret + 3, "xy\n    p\n    ");
+    assert_eq!(edited(&harness), want);
+
+    // Undo: the newline, the paste, the Backspace, the typing as one step.
+    for _ in 0..4 {
+        harness.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    }
+    harness.run_steps(1);
+    assert_eq!(edited(&harness), text);
+    harness.key_press_modifiers(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z);
+    harness.run_steps(1);
+    assert_eq!(
+        edited(&harness),
+        want[..caret].to_owned() + "xyz" + &text[caret..]
+    );
+
+    // Cut copies and deletes the selection (a double-clicked word).
+    let word = viewer_pos(&harness, "big.c", 5, 11.0);
+    harness.input_mut().events.extend([
+        button(word, true),
+        button(word, false),
+        button(word, true),
+        button(word, false),
+    ]);
+    harness.run_steps(1);
+    harness.event(egui::Event::Cut);
+    harness.run_steps(1);
+    assert!(!edited(&harness).contains("line 005 alpha"));
+    assert!(edited(&harness).contains("line 005  beta"));
+
+    // Not autosaved, even long after the last edit; Ctrl+S saves.
+    harness.state_mut().docs.values_mut().for_each(|d| {
+        d.last_edit -= Duration::from_secs(5);
+    });
+    harness.run_steps(3);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    assert!(the_doc(harness.state()).dirty);
     harness.key_press_modifiers(Modifiers::COMMAND, Key::S);
+    harness.run_steps(1);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), edited(&harness));
+    assert!(!the_doc(harness.state()).dirty);
+
+    // Switching project with an edited big file asks (and names it).
+    type_chars(&mut harness, "q");
+    let saved = std::fs::read_to_string(&path).unwrap();
+    harness.state_mut().request_open_project(dir.join("src"));
     harness.run_steps(2);
-    assert_eq!(the_doc(harness.state()).text, text);
+    assert!(
+        harness
+            .query_by_label_contains("Unsaved changes in big.c.")
+            .is_some()
+    );
+    harness.get_by_label("Cancel").click();
+    harness.run_steps(2);
+
+    // Closing it asks too: Cancel keeps it, Don't save drops the edit.
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::W);
+    harness.run_steps(2);
+    assert!(
+        harness
+            .query_by_label_contains("Save changes to big.c")
+            .is_some()
+    );
+    harness.get_by_label("Cancel").click();
+    harness.run_steps(2);
+    assert_eq!(harness.state().docs.len(), 1);
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::W);
+    harness.run_steps(2);
+    harness.get_by_label("Don't save").click();
+    harness.run_steps(2);
+    assert!(harness.state().docs.is_empty());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
+}
+
+#[test]
+fn big_files_outside_the_project_are_read_only() {
+    let outside = TempDir::new("viewer-outside");
+    let path = outside.write("log.txt", &"some log line\n".repeat(200));
+    let dir = project("viewer-outside-project", &[]);
+    let mut cfg = Config::default();
+    cfg.big_file_mb = 0.001;
+    let mut harness = app(cfg, History::in_memory(), Some(&dir), &[]);
+    let id = harness.state_mut().open_file(&path).unwrap();
+    harness.run_steps(2);
+    harness.get_by_label("Viewer: log.txt").click();
+    harness.run_steps(1);
+    type_chars(&mut harness, "x");
+    let doc = &harness.state().docs[&id];
+    assert!(doc.big && doc.read_only());
+    assert!(!doc.text.contains('x') && !doc.dirty);
 }
 
 /// Press at `from`, move to `rest` and hold the button there for 6 frames,

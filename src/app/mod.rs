@@ -430,9 +430,9 @@ impl App {
     }
 
     /// Open another project, saving first (opening a project closes all
-    /// tabs); asks only if a save fails.
+    /// tabs); asks if a save fails or a big file was edited.
     fn request_open_project(&mut self, dir: PathBuf) {
-        if !self.save_all() {
+        if !self.save_before_closing_all() {
             self.confirm_switch = Some(dir);
         } else {
             self.open_project(dir, true);
@@ -460,14 +460,17 @@ impl App {
         let big_limit = self.cfg.big_limit();
         match Document::open(self.next_id, path, self.cpp_project, big_limit) {
             Ok(mut doc) => {
-                // Read-only (outside the project, or big): the viewer, with
-                // highlighting worked out once (none for big files).
+                // Big, outside the project, binary or huge: the viewer, with
+                // highlighting worked out once (none for big files). It edits
+                // big files in the project; the others are read-only.
                 if doc.big || doc.placeholder.is_some() || !in_project {
                     let spans = match doc.lsp_lang() {
                         Some(lang) => self.hl.spans(&doc.text, lang),
                         None => Vec::new(),
                     };
-                    doc.view = Some(editor::view::View::new(&doc.text, spans));
+                    let mut view = editor::view::View::new(&doc.text, spans);
+                    view.editable = doc.big && in_project && doc.placeholder.is_none();
+                    doc.view = Some(view);
                 }
                 let id = doc.id;
                 self.next_id += 1;
@@ -615,7 +618,12 @@ impl App {
     fn autosave(&mut self) {
         let mut due = Vec::new();
         let mut wait: Option<Duration> = None;
-        for doc in self.docs.values().filter(|d| d.dirty && !d.read_only()) {
+        // Big files are saved by hand (Ctrl+S): writing them takes a moment.
+        for doc in self
+            .docs
+            .values()
+            .filter(|d| d.dirty && !d.read_only() && !d.big)
+        {
             match AUTOSAVE.checked_sub(doc.last_edit.elapsed()) {
                 Some(left) if !left.is_zero() => wait = Some(wait.map_or(left, |w| w.min(left))),
                 _ => due.push(doc.id),
@@ -634,9 +642,14 @@ impl App {
         }
     }
 
-    /// Close a tab, saving it first; asks only if the save fails.
+    /// Close a tab, saving it first; asks if the save fails, and always for
+    /// an edited big file (they're saved by hand).
     fn request_close(&mut self, id: DocId) {
-        if self.docs.get(&id).is_some_and(|d| d.dirty) && !self.save_doc(id) {
+        let (dirty, big) = self
+            .docs
+            .get(&id)
+            .map_or((false, false), |d| (d.dirty, d.big));
+        if dirty && (big || !self.save_doc(id)) {
             self.confirm_close = Some(id);
         } else {
             self.close_doc(id);
@@ -869,8 +882,12 @@ impl eframe::App for App {
         self.shortcuts(&ctx);
         self.autosave();
 
-        // Quitting saves everything; asks only if a save fails.
-        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_quit && !self.save_all() {
+        // Quitting saves everything; asks if a save fails or a big file
+        // was edited.
+        if ctx.input(|i| i.viewport().close_requested())
+            && !self.allow_quit
+            && !self.save_before_closing_all()
+        {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.confirm_quit = true;
         }

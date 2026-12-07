@@ -18,15 +18,12 @@ pub(super) struct ProjectSearch {
     pending: Option<Receiver<(Vec<Hit>, bool)>>,
     focus_query: bool,
     scroll_to_selected: bool,
-    /// Replace All asked "are you sure?": the files and the match count.
-    confirm_all: Option<(Vec<PathBuf>, usize)>,
 }
 
 enum Action {
     Search,
     Open(usize),
     Replace(usize),
-    AskReplaceAll,
     ReplaceAll,
     Close,
 }
@@ -64,7 +61,6 @@ impl App {
         search.query = query;
         search.replace = replace;
         search.focus_query = true;
-        search.confirm_all = None;
         self.start_project_search();
     }
 
@@ -187,10 +183,10 @@ impl App {
                             .desired_width(ui.available_width() - all_w),
                     );
                     if ui
-                        .add_enabled(!search.hits.is_empty(), egui::Button::new("Replace All…"))
+                        .add_enabled(!search.hits.is_empty(), egui::Button::new("Replace All"))
                         .clicked()
                     {
-                        action = Some(Action::AskReplaceAll);
+                        action = Some(Action::ReplaceAll);
                     }
                 });
             }
@@ -217,25 +213,6 @@ impl App {
                 };
                 ui.weak(status);
             });
-            if let Some((files, count)) = &search.confirm_all {
-                let (files, count) = (files.len(), *count);
-                ui.horizontal(|ui| {
-                    ui.colored_label(
-                        editor::severity_color(Severity::Warning, dark),
-                        format!(
-                            "{} in {}. Files that aren't open are written at once.",
-                            search::count(count, "match"),
-                            search::count(files, "file")
-                        ),
-                    );
-                    if ui.button(format!("Replace {count}")).clicked() {
-                        action = Some(Action::ReplaceAll);
-                    }
-                    if ui.button("Cancel").clicked() {
-                        search.confirm_all = None;
-                    }
-                });
-            }
             ui.separator();
 
             egui::ScrollArea::both()
@@ -281,7 +258,6 @@ impl App {
         }
         match action {
             Action::Search => {
-                search.confirm_all = None;
                 search.selected = 0;
                 self.start_project_search();
             }
@@ -320,8 +296,8 @@ impl App {
                 }
                 self.start_project_search();
             }
-            Action::AskReplaceAll => {
-                // Count everything, not just the hits shown.
+            Action::ReplaceAll => {
+                // Every match, not just the hits shown.
                 let open = self
                     .docs
                     .values()
@@ -332,12 +308,6 @@ impl App {
                 let (all, _) = search::search_project(&filter, &search.query, &open, usize::MAX);
                 let mut files: Vec<PathBuf> = all.iter().map(|h| h.path.clone()).collect();
                 files.dedup();
-                search.confirm_all = Some((files, all.len()));
-            }
-            Action::ReplaceAll => {
-                let Some((files, _)) = search.confirm_all.take() else {
-                    return;
-                };
                 let (query, with) = (search.query.clone(), search.replacement.clone());
                 let (mut count, mut changed) = (0, 0);
                 for path in files {

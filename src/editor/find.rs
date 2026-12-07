@@ -104,7 +104,8 @@ pub fn open(doc: &mut Document, sel: (usize, usize), replace: bool, last_query: 
 /// the editor's `TextEdit` (or the viewer) runs. Returns true if the text
 /// changed.
 pub fn show(ui: &mut Ui, doc: &mut Document, edit_id: Id, last_query: &mut String) -> bool {
-    let read_only = doc.read_only();
+    // No Replace in the viewer (it only edits big files, by hand).
+    let read_only = doc.view.is_some();
     let cursor = doc.byte_of_char(doc.cursor_char);
     let Some(bar) = doc.find.as_mut() else {
         return false;

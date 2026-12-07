@@ -228,9 +228,10 @@ impl Document {
         self.lsp_lang().is_some()
     }
 
-    /// Shown in the read-only viewer, not editable.
+    /// Not editable: shown in the viewer, unless it's a big file in the
+    /// project (which the viewer edits).
     pub fn read_only(&self) -> bool {
-        self.view.is_some()
+        self.view.as_ref().is_some_and(|v| !v.editable)
     }
 
     /// Number of lines.
@@ -300,7 +301,8 @@ impl Document {
             return Err(std::io::Error::other("read-only file"));
         }
         std::fs::write(&self.path, self.text.as_bytes())?;
-        self.saved_hash = hash_str(&self.text);
+        // Big files are always dirty after an edit (hashing them per key is slow).
+        self.saved_hash = if self.big { 0 } else { hash_str(&self.text) };
         self.dirty = false;
         Ok(())
     }
@@ -308,7 +310,7 @@ impl Document {
     /// Call after the editor changed `text`.
     pub fn mark_edited(&mut self) {
         self.edits += 1;
-        self.dirty = hash_str(&self.text) != self.saved_hash;
+        self.dirty = self.big || hash_str(&self.text) != self.saved_hash;
         self.lsp_pending = true;
         self.last_edit = Instant::now();
     }

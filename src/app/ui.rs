@@ -478,7 +478,8 @@ impl App {
         }
         if let Some(dir) = self.confirm_switch.clone() {
             let message = format!(
-                "Some files have unsaved changes. Opening {} closes all tabs.",
+                "Unsaved changes in {}. Opening {} closes all tabs.",
+                self.unsaved_names(),
                 folder_name(&dir)
             );
             let choice = unsaved_modal(
@@ -498,10 +499,11 @@ impl App {
             }
         }
         if self.confirm_quit {
+            let message = format!("Unsaved changes in {}.", self.unsaved_names());
             let choice = unsaved_modal(
                 ctx,
                 "confirm-quit",
-                "Some files have unsaved changes.",
+                &message,
                 "Save all and quit",
                 "Quit without saving",
             );
@@ -552,6 +554,34 @@ impl App {
             None if modal.should_close() => self.goto_line = None,
             None => {}
         }
+    }
+
+    /// Before every tab closes (quit, project switch): save the edited
+    /// files autosave would. True if nothing unsaved is left; edited big
+    /// files are left for the user to decide.
+    pub(super) fn save_before_closing_all(&mut self) -> bool {
+        let dirty: Vec<DocId> = self
+            .docs
+            .values()
+            .filter(|d| d.dirty && !d.big)
+            .map(|d| d.id)
+            .collect();
+        for id in dirty {
+            self.save_doc(id);
+        }
+        !self.docs.values().any(|d| d.dirty)
+    }
+
+    /// The names of the files with unsaved changes.
+    fn unsaved_names(&self) -> String {
+        let mut names: Vec<String> = self
+            .docs
+            .values()
+            .filter(|d| d.dirty)
+            .map(Document::file_name)
+            .collect();
+        names.sort();
+        names.join(", ")
     }
 
     /// Save every file with unsaved changes; false if one failed (the
@@ -995,7 +1025,7 @@ impl TabViewer for Viewer<'_> {
                 }
                 let text = RichText::new(title);
                 // The viewer draws no diagnostics, so the tab doesn't either.
-                if errors > 0 && !doc.read_only() {
+                if errors > 0 && doc.view.is_none() {
                     text.color(editor::severity_color(
                         crate::diagnostics::Severity::Error,
                         self.theme.dark,
@@ -1013,7 +1043,7 @@ impl TabViewer for Viewer<'_> {
         let Some(doc) = self.docs.get_mut(tab) else {
             return;
         };
-        if doc.read_only() {
+        if doc.view.is_some() {
             editor::view::show(ui, doc, self.theme, self.last_query);
         } else if editor::show(ui, doc, self.hl, self.theme, self.last_query) {
             doc.mark_edited();
@@ -1038,17 +1068,21 @@ impl TabViewer for Viewer<'_> {
         }
     }
 
-    /// Read-only files get the yellow tint on their tab too.
+    /// Viewer tabs get its tint: yellow when read-only, blue for big files
+    /// it edits.
     fn tab_style_override(
         &self,
         tab: &DocId,
         global: &egui_dock::TabStyle,
     ) -> Option<egui_dock::TabStyle> {
-        if !self.docs.get(tab)?.read_only() {
-            return None;
-        }
+        let doc = self.docs.get(tab)?;
+        doc.view.as_ref()?;
         let mut style = global.clone();
-        let fill = self.theme.read_only_bg;
+        let fill = if doc.read_only() {
+            self.theme.read_only_bg
+        } else {
+            self.theme.big_bg
+        };
         for state in [
             &mut style.active,
             &mut style.inactive,

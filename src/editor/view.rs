@@ -1,10 +1,12 @@
-//! The read-only viewer, for files outside the project (SDK headers reached
-//! by Ctrl+B) and big files. The editor's `TextEdit` lays out the whole text
-//! as one galley every frame; the viewer indexes the lines once and lays
-//! out only the rows on screen, so a 100 MB log opens and scrolls quickly.
+//! The viewer, for files outside the project (SDK headers reached by
+//! Ctrl+B) and big files. The editor's `TextEdit` lays out the whole text as
+//! one galley every frame; the viewer indexes the lines once and lays out
+//! only the rows on screen, so a 100 MB log opens and scrolls quickly.
 //! It has a caret, text and line selection, copy, the find bar and jumps;
-//! no editing and no diagnostics. Highlighting is computed once at open
-//! (none for big files).
+//! no diagnostics. Highlighting is computed once at open (none for big
+//! files). Big files in the project are `editable`: plain typing, Enter
+//! (keeping the indent), Tab, Backspace/Delete, paste, cut, and undo/redo
+//! with an edit log; the line index is updated per edit.
 
 use std::ops::Range;
 
@@ -19,6 +21,11 @@ use crate::highlight::{self, Span, Theme};
 const MAX_SHOWN: usize = 10_000;
 /// Space above the first row (as in the editor).
 const TOP: f32 = 4.0;
+/// Undo steps kept (as in `undo.rs`).
+const MAX_UNDOS: usize = 300;
+/// Typing or deleting at the same place within this many seconds joins
+/// one undo step.
+const GROUP_GAP: f64 = 1.0;
 
 /// The viewer's state for one document: a line index, highlighting, the
 /// selection and an ongoing mouse drag.
@@ -35,6 +42,54 @@ pub struct View {
     /// Selection as (anchor, caret) byte offsets.
     pub sel: (usize, usize),
     drag: Option<Drag>,
+    /// Editable (a big file in the project), else read-only.
+    pub editable: bool,
+    undo: Vec<Step>,
+    redo: Vec<Step>,
+}
+
+/// One undoable edit: `removed` at `at` was replaced by `inserted`.
+struct Step {
+    at: usize,
+    removed: String,
+    inserted: String,
+    /// The selection before the edit, restored by undo.
+    sel_before: (usize, usize),
+    time: f64,
+}
+
+impl Step {
+    /// Does `next` continue this step (typing on, or deleting on, at the
+    /// same place, soon after)?
+    fn joins(&self, next: &Step) -> bool {
+        let single = |s: &str| s.chars().count() == 1;
+        if next.time - self.time >= GROUP_GAP {
+            return false;
+        }
+        let typing = self.removed.is_empty()
+            && next.removed.is_empty()
+            && single(&next.inserted)
+            && next.inserted != "\n"
+            && next.at == self.at + self.inserted.len();
+        let deleting = self.inserted.is_empty()
+            && next.inserted.is_empty()
+            && single(&next.removed)
+            && (next.at + next.removed.len() == self.at || next.at == self.at);
+        typing || deleting
+    }
+
+    fn join(&mut self, next: Step) {
+        if next.removed.is_empty() {
+            self.inserted.push_str(&next.inserted);
+        } else if next.at < self.at {
+            // Backspace: the removed char comes before.
+            self.removed.insert_str(0, &next.removed);
+            self.at = next.at;
+        } else {
+            self.removed.push_str(&next.removed);
+        }
+        self.time = next.time;
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -67,7 +122,101 @@ impl View {
             spans,
             sel: (0, 0),
             drag: None,
+            editable: false,
+            undo: Vec::new(),
+            redo: Vec::new(),
         }
+    }
+
+    /// Replace `range` of `text` with `insert`, keeping the line index up to
+    /// date: the line starts inside `range` go, those in `insert` come in,
+    /// and the later ones shift.
+    pub fn edit(&mut self, text: &mut String, range: Range<usize>, insert: &str) {
+        let first = self.line_of(range.start);
+        let at_char = self.char_of(text, range.start);
+        let removed_chars = text[range.clone()].chars().count();
+        // Lines starting inside the removed text.
+        let gone = self.line_bytes.partition_point(|&s| s <= range.end);
+        let mut bytes = Vec::new();
+        let mut chars = Vec::new();
+        let mut n = 0;
+        for (i, c) in insert.char_indices() {
+            n += 1;
+            if c == '\n' {
+                bytes.push(range.start + i + 1);
+                chars.push(at_char + n);
+            }
+        }
+        let new_lines = bytes.len();
+        let byte_shift = insert.len() as isize - range.len() as isize;
+        let char_shift = n as isize - removed_chars as isize;
+        for s in &mut self.line_bytes[gone..] {
+            *s = s.wrapping_add_signed(byte_shift);
+        }
+        for s in &mut self.line_chars[gone..] {
+            *s = s.wrapping_add_signed(char_shift);
+        }
+        self.line_bytes.splice(first + 1..gone, bytes);
+        self.line_chars.splice(first + 1..gone, chars);
+        text.replace_range(range, insert);
+        self.text_len = text.len();
+        // The new lines may be the widest (the width never shrinks).
+        for line in first..=first + new_lines {
+            let s = &text[self.line_range(text, line)];
+            let tabs = s.bytes().filter(|&b| b == b'\t').count();
+            let cols = s.chars().take(MAX_SHOWN + 1).count() + 3 * tabs;
+            self.max_cols = self.max_cols.max(cols.min(MAX_SHOWN + 1));
+        }
+    }
+
+    /// Replace `range` with `insert` as an undoable step (typing joins the
+    /// last one) and put the caret after it.
+    fn replace(&mut self, text: &mut String, range: Range<usize>, insert: &str, now: f64) {
+        let step = Step {
+            at: range.start,
+            removed: text[range.clone()].to_owned(),
+            inserted: insert.to_owned(),
+            sel_before: self.sel,
+            time: now,
+        };
+        let caret = range.start + insert.len();
+        self.edit(text, range, insert);
+        self.sel = (caret, caret);
+        self.redo.clear();
+        match self.undo.last_mut() {
+            Some(last) if last.joins(&step) => last.join(step),
+            _ => {
+                self.undo.push(step);
+                if self.undo.len() > MAX_UNDOS {
+                    self.undo.remove(0);
+                }
+            }
+        }
+    }
+
+    /// Undo the last step; false if there was none.
+    fn undo(&mut self, text: &mut String) -> bool {
+        let Some(step) = self.undo.pop() else {
+            return false;
+        };
+        let end = step.at + step.inserted.len();
+        self.edit(text, step.at..end, &step.removed);
+        self.sel = step.sel_before;
+        self.redo.push(step);
+        true
+    }
+
+    /// Redo the last undone step; false if there was none.
+    fn redo(&mut self, text: &mut String) -> bool {
+        let Some(step) = self.redo.pop() else {
+            return false;
+        };
+        let end = step.at + step.removed.len();
+        self.edit(text, step.at..end, &step.inserted);
+        let caret = step.at + step.inserted.len();
+        self.sel = (caret, caret);
+        self.undo.push(step);
+        true
     }
 
     pub fn line_count(&self) -> usize {
@@ -167,20 +316,19 @@ pub fn show(ui: &mut Ui, doc: &mut Document, theme: &Theme, last_query: &mut Str
     find::show(ui, doc, id, last_query);
 
     let mut view = doc.view.take().expect("a viewer doc");
-    let text = &doc.text;
     let focused = ui.memory(|m| m.has_focus(id));
     let bar_open = doc.find.is_some();
     if focused {
-        // Keep the arrows (and Escape, while the find bar is open) here;
-        // egui would move the focus on them.
+        // Keep the arrows (Tab when editing, Escape while the find bar is
+        // open) here; egui would move the focus on them.
         ui.memory_mut(|m| {
             m.set_focus_lock_filter(
                 id,
                 egui::EventFilter {
                     horizontal_arrows: true,
                     vertical_arrows: true,
+                    tab: view.editable,
                     escape: bar_open,
-                    ..Default::default()
                 },
             );
         });
@@ -190,6 +338,12 @@ pub fn show(ui: &mut Ui, doc: &mut Document, theme: &Theme, last_query: &mut Str
     }
 
     let before = view.sel;
+    let edited =
+        focused && view.editable && edit_keys(ui, &mut doc.text, &mut view, theme.tab_width);
+    if edited {
+        doc.mark_edited();
+    }
+    let text = &doc.text;
     // A jump (Go to Definition, Back, find, Go to line) sets the selection.
     let jump = doc.jump.take();
     if let Some(j) = jump {
@@ -209,7 +363,7 @@ pub fn show(ui: &mut Ui, doc: &mut Document, theme: &Theme, last_query: &mut Str
             .fonts_mut(|f| f.layout_job(view.line_job(text, line, theme, weak)))
     };
     let page = (ui.available_height() / row_h).max(1.0) as usize;
-    let keys_moved = focused && move_keys(ui, &mut view, text, page);
+    let keys_moved = (focused && move_keys(ui, &mut view, text, page)) || edited;
     let mut scroll_area = egui::ScrollArea::both()
         .id_salt(("editor-scroll", doc.id))
         .auto_shrink([false, false]);
@@ -316,7 +470,12 @@ pub fn show(ui: &mut Ui, doc: &mut Document, theme: &Theme, last_query: &mut Str
         // --- paint the visible rows -------------------------------------
         let painter = ui.painter();
         let clip = ui.clip_rect();
-        painter.rect_filled(clip, 0.0, theme.read_only_bg);
+        let bg = if view.editable {
+            theme.big_bg
+        } else {
+            theme.read_only_bg
+        };
+        painter.rect_filled(clip, 0.0, bg);
         let gutter = Rect::from_x_y_ranges(origin.x..=text_x - 6.0, clip.y_range());
         painter.rect_filled(gutter, 0.0, ui.visuals().faint_bg_color);
         let first = row_at(view_top);
@@ -475,6 +634,81 @@ fn word_at(text: &str, at: usize) -> (usize, usize) {
     (start, end)
 }
 
+/// Editing keys, for an editable view: typed text, paste, cut, Enter
+/// (keeping the line's indent), Tab (spaces), Backspace/Delete, undo/redo.
+/// Takes the events it handles out of the input. True if the text changed.
+fn edit_keys(ui: &mut Ui, text: &mut String, view: &mut View, tab_width: usize) -> bool {
+    let now = ui.input(|i| i.time);
+    let events = ui.input_mut(|i| std::mem::take(&mut i.events));
+    let mut kept = Vec::new();
+    let mut changed = false;
+    for event in events {
+        let (a, b) = sorted(view.sel);
+        let caret = view.sel.1;
+        let insert = match &event {
+            Event::Text(t) | Event::Paste(t) => Some((a..b, t.clone())),
+            Event::Cut if a < b => {
+                ui.ctx().copy_text(text[a..b].to_owned());
+                Some((a..b, String::new()))
+            }
+            Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } => match key {
+                Key::Enter => {
+                    let start = view.line_start(view.line_of(caret));
+                    let indent: String = text[start..a]
+                        .chars()
+                        .take_while(|c| *c == ' ' || *c == '\t')
+                        .collect();
+                    Some((a..b, format!("\n{indent}")))
+                }
+                Key::Tab if !modifiers.any() => Some((a..b, " ".repeat(tab_width))),
+                Key::Backspace if a < b => Some((a..b, String::new())),
+                Key::Backspace => text[..a]
+                    .chars()
+                    .next_back()
+                    .map(|c| (a - c.len_utf8()..a, String::new())),
+                Key::Delete if a < b => Some((a..b, String::new())),
+                Key::Delete => text[a..]
+                    .chars()
+                    .next()
+                    .map(|c| (a..a + c.len_utf8(), String::new())),
+                Key::Z if modifiers.command && modifiers.shift => {
+                    changed |= view.redo(text);
+                    continue;
+                }
+                Key::Z if modifiers.command => {
+                    changed |= view.undo(text);
+                    continue;
+                }
+                Key::Y if modifiers.command => {
+                    changed |= view.redo(text);
+                    continue;
+                }
+                _ => {
+                    kept.push(event);
+                    continue;
+                }
+            },
+            _ => {
+                kept.push(event);
+                continue;
+            }
+        };
+        if let Some((range, s)) = insert
+            && !(range.is_empty() && s.is_empty())
+        {
+            view.replace(text, range, &s, now);
+            changed = true;
+        }
+    }
+    ui.input_mut(|i| i.events = kept);
+    changed
+}
+
 /// Caret keys: arrows, Home/End, PageUp/PageDown (Shift extends), ⌘/Ctrl+A,
 /// ⌘/Ctrl+Home/End. True if the caret moved.
 fn move_keys(ui: &Ui, view: &mut View, text: &str, page: usize) -> bool {
@@ -537,4 +771,82 @@ fn move_keys(ui: &Ui, view: &mut View, text: &str, page: usize) -> bool {
         moved = true;
     }
     moved
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The index after `edit` equals a fresh one of the result.
+    fn check(view: &View, text: &str) {
+        let fresh = View::new(text, Vec::new());
+        assert_eq!(view.line_bytes, fresh.line_bytes, "{text:?}");
+        assert_eq!(view.line_chars, fresh.line_chars, "{text:?}");
+        assert_eq!(view.text_len, fresh.text_len);
+    }
+
+    #[test]
+    fn edits_keep_the_line_index() {
+        let mut text = String::from("ab\ncdé\n\nfg\nh");
+        let mut view = View::new(&text, Vec::new());
+        let edits: [(Range<usize>, &str); 9] = [
+            (1..1, "x"),      // inside a line
+            (0..0, "\n"),     // a new first line
+            (4..9, ""),       // across lines
+            (2..2, "ø\nå\n"), // multibyte, two new lines
+            (0..8, "q"),      // most of it
+            (1..1, "\n\n\n"),
+            (2..4, "é"),
+            (0..0, ""),
+            (0..1, "end\n"),
+        ];
+        for (range, insert) in edits {
+            let range = range.start.min(text.len())..range.end.min(text.len());
+            view.edit(&mut text, range, insert);
+            check(&view, &text);
+        }
+        let end = text.len();
+        view.edit(&mut text, end..end, "\nlast");
+        check(&view, &text);
+        let end = text.len();
+        view.edit(&mut text, 0..end, "");
+        check(&view, &text);
+    }
+
+    #[test]
+    fn typing_is_one_undo_step_and_redo_restores() {
+        let original = "int x;\n";
+        let mut text = original.to_owned();
+        let mut view = View::new(&text, Vec::new());
+        view.sel = (3, 3);
+        for (i, c) in ["a", "b", "c"].into_iter().enumerate() {
+            let at = view.sel.1;
+            view.replace(&mut text, at..at, c, i as f64 * 0.1);
+        }
+        assert_eq!(text, "intabc x;\n");
+        // Backspace twice joins one step; a newline is its own.
+        for i in 0..2 {
+            let at = view.sel.1;
+            view.replace(&mut text, at - 1..at, "", 1.0 + i as f64 * 0.1);
+        }
+        assert_eq!(text, "inta x;\n");
+        let at = view.sel.1;
+        view.replace(&mut text, at..at, "\n", 1.5);
+        check(&view, &text);
+
+        assert!(view.undo(&mut text));
+        assert_eq!(text, "inta x;\n");
+        assert!(view.undo(&mut text));
+        assert_eq!(text, "intabc x;\n");
+        assert!(view.undo(&mut text));
+        assert_eq!((text.as_str(), view.sel), (original, (3, 3)));
+        assert!(!view.undo(&mut text));
+        check(&view, &text);
+        for _ in 0..3 {
+            assert!(view.redo(&mut text));
+        }
+        assert_eq!(text, "inta\n x;\n");
+        check(&view, &text);
+        assert!(!view.redo(&mut text));
+    }
 }
