@@ -165,6 +165,39 @@ pub fn shift_tab(text: &str, sel: (usize, usize), tab_width: usize) -> Edit {
     }
 }
 
+/// Backspace on a blank line whose whitespace before the cursor is the indent
+/// Enter would give there (the previous non-blank line's, one level more after
+/// `{`): remove the line's whitespace and its line break, so the cursor ends up
+/// at the end of the line above. Enter followed by Backspace undoes the Enter.
+/// `None`: an ordinary Backspace.
+pub fn backspace(text: &str, sel: (usize, usize), tab_width: usize) -> Option<Edit> {
+    if sel.0 != sel.1 {
+        return None;
+    }
+    let s = byte_index(text, sel.0);
+    let ls = line_start(text, s);
+    let line = text[ls..line_end(text, s)].trim_end_matches('\r');
+    if ls == 0 || !line.trim().is_empty() {
+        return None;
+    }
+    let above = &text[..ls - 1];
+    let prev = above.lines().rev().find(|l| !l.trim().is_empty())?;
+    let mut indent = leading_ws(prev).to_string();
+    if strip_line_comment(prev).ends_with('{') {
+        indent.push_str(&" ".repeat(tab_width));
+    }
+    if text[ls..s] != indent {
+        return None;
+    }
+    let cut = above.strip_suffix('\r').unwrap_or(above).len();
+    let out = format!("{}{}", &text[..cut], &text[ls + line.len()..]);
+    let cursor = char_index(&out, cut);
+    Some(Edit {
+        text: out,
+        cursor: (cursor, cursor),
+    })
+}
+
 /// Ctrl+/: comment out the lines touched by the selection with `// ` at
 /// their smallest indentation, or, if every non-blank one already starts
 /// with `//`, remove it (and one space after it). Blank lines are left alone.
@@ -695,6 +728,40 @@ mod tests {
         assert_eq!(enter("s = \"//\" {|"), "s = \"//\" {\n    |\n}");
         // CRLF files get CRLF.
         assert_eq!(enter("a {|\r\nb"), "a {\r\n    |\r\n}\r\nb");
+    }
+
+    fn bs(m: &str) -> Option<String> {
+        let (t, s) = parse(m);
+        backspace(&t, s, 4).map(|e| render(&e))
+    }
+
+    #[test]
+    fn backspace_at_block_indent_removes_the_line() {
+        // Enter then Backspace: back to the end of the line above.
+        assert_eq!(bs("    foo();\n    |").as_deref(), Some("    foo();|"));
+        assert_eq!(bs("if (x) {\n    |\n}").as_deref(), Some("if (x) {|\n}"));
+        assert_eq!(
+            bs("    if (x) { // go\n        |\n    }").as_deref(),
+            Some("    if (x) { // go|\n    }")
+        );
+        // The indent comes from the last non-blank line; spaces after the
+        // cursor go too; a blank line above stays.
+        assert_eq!(
+            bs("    foo();\n\n    |  \nbar").as_deref(),
+            Some("    foo();\n|\nbar")
+        );
+        // CRLF: the line above keeps its CR.
+        assert_eq!(
+            bs("    foo();\r\n    |\r\nbar").as_deref(),
+            Some("    foo();|\r\nbar")
+        );
+        // Ordinary Backspace: more or less than the block indent, text on the
+        // line, a selection, the first line.
+        assert_eq!(bs("    foo();\n     |"), None);
+        assert_eq!(bs("    foo();\n  |"), None);
+        assert_eq!(bs("    foo();\n    |bar"), None);
+        assert_eq!(bs("    foo();\n[    ]"), None);
+        assert_eq!(bs("    |"), None);
     }
 
     #[test]

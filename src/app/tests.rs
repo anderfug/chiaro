@@ -291,6 +291,33 @@ fn makefile_project_generates_compile_db() {
 }
 
 #[test]
+fn backspace_at_block_indent_removes_the_line() {
+    let dir = project("backspace", &[("src/demo.c", "")]);
+    let mut harness = app_on(&dir, &["src/demo.c"]);
+    focus_editor(&mut harness);
+
+    type_text(&mut harness, "int main(void) {");
+    harness.key_press(Key::Enter);
+    harness.run_steps(1);
+    type_text(&mut harness, "a();");
+    harness.key_press(Key::Enter);
+    harness.run_steps(1);
+    assert_eq!(text(&harness), "int main(void) {\n  a();\n  \n}");
+
+    // Past the block indent: an ordinary Backspace removes one space.
+    type_text(&mut harness, " ");
+    harness.key_press(Key::Backspace);
+    harness.run_steps(1);
+    assert_eq!(text(&harness), "int main(void) {\n  a();\n  \n}");
+
+    // At the block indent: the spaces and the line break go.
+    harness.key_press(Key::Backspace);
+    harness.run_steps(1);
+    type_text(&mut harness, "b");
+    assert_eq!(text(&harness), "int main(void) {\n  a();b\n}");
+}
+
+#[test]
 fn smart_indent_and_reindent() {
     let dir = project("indent", &[("src/demo.c", "")]);
     let mut harness = app_on(&dir, &["src/demo.c"]);

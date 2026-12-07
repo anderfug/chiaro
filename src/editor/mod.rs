@@ -559,6 +559,7 @@ enum IndentAction {
     Tab,
     ShiftTab,
     CloseBrace,
+    Backspace,
 }
 
 /// Apply smart-indent keys (and a pending reindent or comment toggle) to `text` before the
@@ -576,11 +577,35 @@ fn handle_indent_keys(
     if !focused && !reindent && !comment {
         return false;
     }
+    let state = TextEditState::load(ui.ctx(), edit_id).unwrap_or_default();
+    let mut sel = state
+        .cursor
+        .char_range()
+        .map(|r| {
+            let [a, b] = r.sorted_cursors();
+            (a.index.0, b.index.0)
+        })
+        .unwrap_or((0, 0));
     let mut actions = Vec::new();
     if focused {
+        // Backspace is decided on this frame's starting text, so it's only
+        // taken when no other input came before it in the frame.
+        let mut other_input = false;
         ui.input_mut(|input| {
             input.events.retain(|event| {
                 let action = match event {
+                    Event::Key {
+                        key: Key::Backspace,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } if modifiers.is_none()
+                        && !other_input
+                        && actions.is_empty()
+                        && indent::backspace(text, sel, tab_width).is_some() =>
+                    {
+                        Some(IndentAction::Backspace)
+                    }
                     Event::Key {
                         key: Key::Enter,
                         pressed: true,
@@ -602,6 +627,12 @@ fn handle_indent_keys(
                     Event::Text(t) if t == "}" => Some(IndentAction::CloseBrace),
                     _ => None,
                 };
+                if matches!(
+                    event,
+                    Event::Text(_) | Event::Paste(_) | Event::Key { pressed: true, .. }
+                ) {
+                    other_input = true;
+                }
                 match action {
                     Some(a) => {
                         actions.push(a);
@@ -616,15 +647,6 @@ fn handle_indent_keys(
         return false;
     }
 
-    let state = TextEditState::load(ui.ctx(), edit_id).unwrap_or_default();
-    let mut sel = state
-        .cursor
-        .char_range()
-        .map(|r| {
-            let [a, b] = r.sorted_cursors();
-            (a.index.0, b.index.0)
-        })
-        .unwrap_or((0, 0));
     let apply = |edit: indent::Edit, text: &mut String, sel: &mut (usize, usize)| {
         *text = edit.text;
         *sel = edit.cursor;
@@ -635,6 +657,10 @@ fn handle_indent_keys(
             IndentAction::Tab => indent::tab(text, sel, tab_width),
             IndentAction::ShiftTab => indent::shift_tab(text, sel, tab_width),
             IndentAction::CloseBrace => indent::close_brace(text, sel),
+            IndentAction::Backspace => match indent::backspace(text, sel, tab_width) {
+                Some(edit) => edit,
+                None => continue,
+            },
         };
         apply(edit, text, &mut sel);
     }

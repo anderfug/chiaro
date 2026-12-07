@@ -67,8 +67,8 @@ src/
                    replace in files on disk
   symbols.rs       names declared in the project's C/C++ files (tree-sitter); background scan
   lang.rs          Lang::{C, Cpp} of a path (`.h` follows the project), LSP languageId
-  indent.rs        pure smart indent: newline, tab, shift_tab, close_brace, reindent,
-                   toggle_comment → Edit;
+  indent.rs        pure smart indent: newline, tab, shift_tab, close_brace, backspace,
+                   reindent, toggle_comment → Edit;
                    small C lexer `scan()`
   highlight.rs     tree-sitter-c/-cpp highlighting → byte spans → egui LayoutJob; Theme palette
   undo.rs          pure undo/redo history: text-only steps, typing grouped (1 s, same place)
@@ -108,7 +108,7 @@ testproject/        the user's own projects for real-world checks (git-ignored; 
 | tree-sitter highlighting, line-number gutter, dark/light theme | ✅ |
 | clangd: diagnostics (squiggles, gutter dots, selectable popup), include-error tint, held new diagnostics | ✅ verified with clangd 21 + pico-sdk + arm-none-eabi-gcc 14 |
 | CMake configure banner; Makefile → compile database (regenerated on Makefile save) | ✅ verified on a real Makefile project |
-| Smart indentation, `{`+Enter auto-close, reindent (⌘/Ctrl+L), toggle comment (⌘/Ctrl+/) | ✅ |
+| Smart indentation, `{`+Enter auto-close, Backspace at the block indent removes the blank line, reindent (⌘/Ctrl+L), toggle comment (⌘/Ctrl+/) | ✅ |
 | Completion: ghost text + list, Tab accepts, Ctrl+Space, `.`/`->`/`#include` paths; project symbols first | ✅ verified on `testproject/pico2-blink` |
 | C++: highlighting, symbol scan, clangd, New File types, `public:` reindent | ✅ |
 | Signature help: parameter hint popup with doxygen docs | ✅ verified on `testproject/pico2-blink` |
@@ -292,6 +292,7 @@ Dev hooks for scripted checks:
 - Keep `reindent(reindent(x)) == reindent(x)`.
 - **Auto-close on Enter** adds `}` only when the `{` ends the line, is a code brace (per `scan`), and the file's brace balance is > 0.
 - `close_brace` steps over a lone `}` on the next line when the balance is ≤ 0, so a habitual `}` isn't doubled.
+- **Backspace** (`indent::backspace`) on a blank line whose whitespace before the cursor is exactly what Enter would give there (the previous non-blank line's indent, one level more after `{`) removes the whitespace and the line break, so Enter + Backspace undoes the Enter. Anything else is egui's ordinary Backspace: the editor only takes the key when the rule applies, and only as the frame's first input (it's decided on the frame's starting text).
 
 ### Config, history, theme
 - **Theme:**
