@@ -117,17 +117,8 @@ impl App {
                     if let Some(doc) = self.docs.values_mut().find(|d| d.canonical == canonical) {
                         doc.set_diagnostics(diagnostics, DIAGNOSTICS_HOLD);
                         // The first diagnostics mean clangd has parsed the file
-                        // with its headers. A completion answered before that
-                        // came from clangd's fallback (no headers): ask again.
-                        if !std::mem::replace(&mut doc.built, true)
-                            && doc.completion.is_some()
-                            && doc.completion_wanted.is_none()
-                        {
-                            doc.completion_wanted = Some(completion::Trigger {
-                                cursor: doc.cursor_char,
-                                character: None,
-                            });
-                        }
+                        // with its headers: completion can be asked now.
+                        doc.built = true;
                     }
                 }
                 LspEvent::Status(s) => {
@@ -180,7 +171,14 @@ impl App {
         if self.completion_req.is_some() {
             return;
         }
+        // Not before clangd has built the file: until then it answers from
+        // its fallback (every identifier in the file, no headers), so `p.`
+        // would offer `main`. The wanted request waits for the first
+        // diagnostics instead.
         let Some((doc, trigger)) = self.docs.values_mut().find_map(|d| {
+            if !d.built && d.is_c_like() {
+                return None;
+            }
             let trigger = d.completion_wanted.take()?;
             Some((d, trigger))
         }) else {

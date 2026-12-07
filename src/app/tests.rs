@@ -97,6 +97,36 @@ fn type_text(harness: &mut Harness<'_, App>, text: &str) {
 }
 
 /// Does the open completion list contain `name`?
+/// Press `key` (no modifiers) and let two frames pass.
+fn press(harness: &mut Harness<'_, App>, key: Key) {
+    harness.key_press(key);
+    harness.run_steps(2);
+}
+
+/// Replace the (only) document's text, as an edit.
+fn set_text(harness: &mut Harness<'_, App>, text: &str) {
+    let doc = harness.state_mut().docs.values_mut().next().unwrap();
+    doc.text = text.to_owned();
+    doc.mark_edited();
+}
+
+/// Select chars `a..b` in the active editor (as a jump would).
+fn select(harness: &mut Harness<'_, App>, a: usize, b: usize) {
+    let id = harness.state_mut().active_doc().unwrap();
+    harness.state_mut().docs.get_mut(&id).unwrap().jump = Some(Jump {
+        cursor: b,
+        anchor: Some(a),
+        scroll: None,
+        focus: true,
+    });
+    harness.run_steps(2);
+}
+
+/// Put the active editor's cursor at char index `at`.
+fn place_cursor(harness: &mut Harness<'_, App>, at: usize) {
+    select(harness, at, at);
+}
+
 fn suggests(app: &App, name: &str) -> bool {
     the_doc(app)
         .completion
@@ -158,11 +188,8 @@ fn open_edit_save_and_diagnose() {
             .any(|d| d.is_include_error())
     };
     assert!(step_until(&mut harness, 20, has_include_error));
-    {
-        let doc = harness.state_mut().docs.values_mut().next().unwrap();
-        doc.text = doc.text.replace("#include \"nope.h\"", "");
-        doc.mark_edited();
-    }
+    let fixed = text(&harness).replace("#include \"nope.h\"", "");
+    set_text(&mut harness, &fixed);
     assert!(
         step_until(&mut harness, 20, |h| !has_include_error(h)),
         "include error clears after didChange"
@@ -303,11 +330,7 @@ fn smart_indent_and_reindent() {
         Modifiers::COMMAND,
         Modifiers::COMMAND.plus(Modifiers::SHIFT),
     ] {
-        {
-            let doc = harness.state_mut().docs.values_mut().next().unwrap();
-            doc.text = messy.to_string();
-            doc.mark_edited();
-        }
+        set_text(&mut harness, messy);
         harness.run_steps(1);
         harness.key_press_modifiers(shortcut, Key::L);
         harness.run_steps(2);
@@ -315,11 +338,7 @@ fn smart_indent_and_reindent() {
     }
     // Ctrl+/ comments the line and uncomments it again; extra Shift is
     // allowed (`/` is Shift+7 on Nordic layouts).
-    {
-        let doc = harness.state_mut().docs.values_mut().next().unwrap();
-        doc.text = "  x();".to_string();
-        doc.mark_edited();
-    }
+    set_text(&mut harness, "  x();");
     harness.run_steps(1);
     harness.key_press_modifiers(Modifiers::COMMAND, Key::Slash);
     harness.run_steps(2);
@@ -410,8 +429,7 @@ fn theme_and_recent_projects_persist() {
     harness.run_steps(2);
     harness.get_by_label("Light mode").click();
     harness.run_steps(2);
-    harness.key_press(Key::Escape);
-    harness.run_steps(2);
+    press(&mut harness, Key::Escape);
     assert!(!harness.state().theme.dark);
     assert_eq!(
         std::fs::read_to_string(&cfg).unwrap(),
@@ -424,8 +442,7 @@ fn theme_and_recent_projects_persist() {
     for label in ["Open Folder… Ctrl+O", "Save Ctrl+S", "Close Tab Ctrl+W"] {
         harness.get_by_label(label);
     }
-    harness.key_press(Key::Escape);
-    harness.run_steps(2);
+    press(&mut harness, Key::Escape);
 
     // Open Recent lists the newest first and opens a project.
     harness.state_mut().open_project(b.to_path_buf(), true);
@@ -498,8 +515,7 @@ fn completion_suggests_and_tab_accepts() {
     );
 
     // Tab accepts: `clamp_i32(|)`.
-    harness.key_press(Key::Tab);
-    harness.run_steps(2);
+    press(&mut harness, Key::Tab);
     let doc = the_doc(harness.state());
     assert!(doc.text.ends_with("  clamp_i32()"), "{:?}", doc.text);
     assert_eq!(
@@ -520,11 +536,9 @@ fn completion_suggests_and_tab_accepts() {
         "clamp_i32"
     )));
     harness.run_steps(2);
-    harness.key_press(Key::Escape);
-    harness.run_steps(2);
+    press(&mut harness, Key::Escape);
     assert!(the_doc(harness.state()).completion.is_none());
-    harness.key_press(Key::Tab);
-    harness.run_steps(2);
+    press(&mut harness, Key::Tab);
     // Column 7 -> the next 2-space tab stop is one space away.
     assert!(
         text(&harness).ends_with("  clamp_i32();\n  clamp "),
@@ -549,8 +563,7 @@ fn completion_members_and_include_paths() {
         "fields after `.`"
     );
     harness.run_steps(2);
-    harness.key_press(Key::Tab);
-    harness.run_steps(2);
+    press(&mut harness, Key::Tab);
     assert!(text(&harness).ends_with("  p.x"), "{:?}", text(&harness));
 
     // `#include "ut` offers util.h; accepting closes the quote.
@@ -562,8 +575,7 @@ fn completion_members_and_include_paths() {
         "include path completion"
     );
     harness.run_steps(2);
-    harness.key_press(Key::Tab);
-    harness.run_steps(2);
+    press(&mut harness, Key::Tab);
     assert!(
         text(&harness).ends_with("#include \"util.h\""),
         "{:?}",
@@ -640,8 +652,7 @@ fn signature_help_follows_the_call() {
     assert!(step_until(&mut harness, 10, |h| active(h) == Some(Some(1))));
 
     // Escape closes the hint but keeps the editor focused.
-    harness.key_press(Key::Escape);
-    harness.run_steps(2);
+    press(&mut harness, Key::Escape);
     assert!(the_doc(harness.state()).signature.is_none());
     type_text(&mut harness, "2");
     harness.run_steps(1);
@@ -745,18 +756,6 @@ fn wait_ready(harness: &mut Harness<'_, App>) {
         .is_some_and(|l| l.is_ready())));
 }
 
-/// Put the active editor's cursor at char index `at` (as a jump would).
-fn place_cursor(harness: &mut Harness<'_, App>, at: usize) {
-    let id = harness.state_mut().active_doc().unwrap();
-    harness.state_mut().docs.get_mut(&id).unwrap().jump = Some(Jump {
-        cursor: at,
-        anchor: None,
-        scroll: None,
-        focus: true,
-    });
-    harness.run_steps(2);
-}
-
 /// File name and cursor of the active editor.
 fn active(harness: &mut Harness<'_, App>) -> (String, usize) {
     let id = harness.state_mut().active_doc().unwrap();
@@ -791,8 +790,7 @@ fn ctrl_b_goes_to_a_header_and_back_and_forward() {
     harness.run_steps(2);
     let back_item = harness.get_by_label_contains("Back");
     assert!(back_item.accesskit_node().is_disabled());
-    harness.key_press(Key::Escape);
-    harness.run_steps(2);
+    press(&mut harness, Key::Escape);
     focus_editor(&mut harness);
     place_cursor(&mut harness, use_at);
 
@@ -967,8 +965,7 @@ fn find_bar_steps_through_matches_and_replaces() {
 
     // Enter: next; Shift+Enter: previous; wraps around.
     for want in [20, 24, 5] {
-        harness.key_press(Key::Enter);
-        harness.run_steps(2);
+        press(&mut harness, Key::Enter);
         assert_eq!(the_doc(harness.state()).cursor_char, want);
     }
     harness.key_press_modifiers(Modifiers::SHIFT, Key::Enter);
@@ -982,8 +979,7 @@ fn find_bar_steps_through_matches_and_replaces() {
 
     // Esc closes the bar and selects the current match in the editor;
     // Ctrl+F then takes the selection as the query.
-    harness.key_press(Key::Escape);
-    harness.run_steps(2);
+    press(&mut harness, Key::Escape);
     assert!(the_doc(harness.state()).find.is_none(), "bar closed");
     assert_eq!(selection(&mut harness), (23, 24));
     harness.key_press_modifiers(Modifiers::COMMAND, Key::F);
@@ -1054,18 +1050,6 @@ fn project_search_opens_hits_and_replaces_everywhere() {
 }
 
 // ------------------------------------------- undo / redo
-
-/// Select chars `a..b` in the active editor.
-fn select(harness: &mut Harness<'_, App>, a: usize, b: usize) {
-    let id = harness.state_mut().active_doc().unwrap();
-    harness.state_mut().docs.get_mut(&id).unwrap().jump = Some(Jump {
-        cursor: b,
-        anchor: Some(a),
-        scroll: None,
-        focus: true,
-    });
-    harness.run_steps(2);
-}
 
 #[test]
 fn selecting_after_undo_keeps_redo() {
@@ -1178,8 +1162,7 @@ fn new_file_and_folder_from_the_tree() {
     type_name(&mut harness, "util");
     assert!(harness.state().file_dialog.is_some());
     assert!(harness.query_by_label("util.h already exists").is_some());
-    harness.key_press(Key::Escape);
-    harness.run_steps(2);
+    press(&mut harness, Key::Escape);
     assert!(harness.state().file_dialog.is_none());
 
     // Other types from the dropdown.
@@ -1277,11 +1260,6 @@ fn tree_cursor(harness: &Harness<'_, App>) -> Option<String> {
     Some(path.file_name()?.to_string_lossy().into_owned())
 }
 
-fn press(harness: &mut Harness<'_, App>, key: Key) {
-    harness.key_press(key);
-    harness.run_steps(2);
-}
-
 fn shown(harness: &Harness<'_, App>, name: &str) -> bool {
     harness
         .query_by_role_and_label(Role::TreeItem, name)
@@ -1344,8 +1322,7 @@ fn file_tree_keyboard_navigation() {
         });
         h.run_steps(2);
     };
-    harness.key_press(Key::ArrowRight);
-    harness.run_steps(2);
+    press(&mut harness, Key::ArrowRight);
     left(&mut harness, true);
     assert!(
         editor_focused(&harness),
