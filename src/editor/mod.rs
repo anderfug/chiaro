@@ -206,6 +206,13 @@ pub fn show(
             };
             ui.ctx()
                 .options_mut(|o| o.input_options.surrender_focus_on = surrender);
+            // TextEdit extends the selection to the pointer every frame of a
+            // drag, so scrolling is enough for it to follow.
+            if ui.ctx().is_being_dragged(edit_id)
+                && let Some(p) = ui.input(|i| i.pointer.interact_pos())
+            {
+                drag_autoscroll(ui, p, theme.line_height);
+            }
             doc.text = text;
             changed |= undone || completed || indented || output.response.changed();
             // Names the text area for screen readers (egui_kittest requires it).
@@ -469,6 +476,34 @@ pub fn show(
     doc.undo
         .record(&doc.text, find::selection(ui.ctx(), edit_id), now);
     changed
+}
+
+/// While a selection drag holds the pointer within a row of the top or
+/// bottom of the scroll area (`ui` is its content), or past it, scroll that
+/// way, faster further out, and keep frames coming while the pointer rests.
+fn drag_autoscroll(ui: &Ui, pointer: Pos2, row_h: f32) {
+    let (clip, content) = (ui.clip_rect(), ui.min_rect());
+    let up = clip.top() + row_h - pointer.y;
+    let down = pointer.y - (clip.bottom() - row_h);
+    // Never past the ends: egui doesn't clamp scroll deltas at once, so
+    // asking for more piles up, and turning back stalls until it's used up.
+    let (dist, room, sign) = if up > 0.0 {
+        (up, clip.top() - content.top(), 1.0)
+    } else if down > 0.0 {
+        (down, content.bottom() - clip.bottom(), -1.0)
+    } else {
+        return;
+    };
+    let dt = ui.input(|i| i.stable_dt).min(0.1);
+    let delta = ((dist + row_h) * 10.0 * dt).min(room);
+    if delta <= 0.0 {
+        return;
+    }
+    ui.scroll_with_delta_animation(
+        Vec2::new(0.0, sign * delta),
+        egui::style::ScrollAnimation::none(),
+    );
+    ui.ctx().request_repaint();
 }
 
 /// Line `line`'s number (0-based in, 1-based shown) in the gutter, right

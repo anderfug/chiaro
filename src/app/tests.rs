@@ -1590,6 +1590,64 @@ fn big_files_open_read_only_in_the_viewer() {
     assert_eq!(the_doc(harness.state()).text, text);
 }
 
+/// Press at `from`, move to `rest` and hold the button there for 6 frames,
+/// then release: the scroll offset and selection end after each frame, and
+/// twice after the release.
+fn drag_and_rest(
+    harness: &mut Harness<'_, App>,
+    from: egui::Pos2,
+    rest: egui::Pos2,
+) -> Vec<(f32, usize)> {
+    let at = |h: &Harness<'_, App>| {
+        let doc = the_doc(h.state());
+        (doc.scroll.y, doc.cursor_char)
+    };
+    harness.hover_at(from);
+    harness.run_steps(1);
+    harness.event(button(from, true));
+    harness.run_steps(1);
+    harness.hover_at(rest);
+    let mut seen = Vec::new();
+    for _ in 0..6 {
+        harness.step();
+        seen.push(at(harness));
+    }
+    harness.event(button(rest, false));
+    for _ in 0..2 {
+        harness.run_steps(2);
+        seen.push(at(harness));
+    }
+    seen
+}
+
+#[test]
+fn selecting_past_the_bottom_keeps_scrolling() {
+    // Resting below the view scrolls on every frame, and the selection
+    // follows; releasing stops it.
+    let check = |seen: Vec<(f32, usize)>| {
+        // (The selection follows a frame behind the scroll.)
+        for w in seen[..6].windows(2) {
+            assert!(w[1].0 > w[0].0 && w[1].1 >= w[0].1, "{seen:?}");
+        }
+        assert!(seen[5].1 > seen[1].1, "{seen:?}");
+        assert_eq!(seen[7].0, seen[6].0, "stops on release: {seen:?}");
+    };
+    let below = |h: &Harness<'_, App>| egui::pos2(300.0, h.ctx.content_rect().bottom() - 2.0);
+
+    let (_dir, mut harness, _text) = big_app("autoscroll-viewer");
+    let from = viewer_pos(&harness, "big.c", 2, 5.0);
+    let rest = below(&harness);
+    check(drag_and_rest(&mut harness, from, rest));
+
+    let text: String = (0..300).map(|i| format!("int v{i:03};\n")).collect();
+    let dir = project("autoscroll-editor", &[("src/long.c", &text)]);
+    let mut harness = app_on(&dir, &["src/long.c"]);
+    let rect = harness.get_by_label("Editor: long.c").rect();
+    let from = rect.min + egui::vec2(80.0, 30.0);
+    let rest = below(&harness);
+    check(drag_and_rest(&mut harness, from, rest));
+}
+
 #[test]
 fn find_and_go_to_line_in_the_viewer() {
     let (_dir, mut harness, _text) = big_app("viewer-find");
@@ -1674,5 +1732,105 @@ fn binary_and_huge_files_show_a_placeholder() {
         harness
             .query_by_label("(file size 300 MB is above limit of 128 MB)")
             .is_some()
+    );
+}
+
+#[test]
+fn selection_drags_turn_back_at_the_top_at_once() {
+    // Holding the pointer above the top after reaching it must not pile up
+    // scrolling: turning back down scrolls on the next frames.
+    let text: String = (0..300).map(|i| format!("int v{i:03};\n")).collect();
+    let dir = project("autoscroll-turn", &[("src/long.c", &text)]);
+    for (big, label) in [(false, "Editor: long.c"), (true, "Viewer: long.c")] {
+        let mut cfg = Config::default();
+        if big {
+            cfg.big_file_mb = 0.001;
+        }
+        let mut harness = app(cfg, History::in_memory(), Some(&dir), &["src/long.c"]);
+        let from = harness.get_by_label(label).rect().min + egui::vec2(80.0, 300.0);
+        let screen = harness.ctx.content_rect();
+        harness.hover_at(from);
+        harness.run_steps(1);
+        harness.event(button(from, true));
+        harness.run_steps(1);
+        let mut rest = |y: f32, frames: usize| {
+            harness.hover_at(egui::pos2(300.0, y));
+            harness.run_steps(frames);
+            the_doc(harness.state()).scroll.y
+        };
+        assert!(rest(screen.bottom() - 2.0, 4) > 0.0, "{label}: down");
+        assert_eq!(rest(screen.top() + 2.0, 10), 0.0, "{label}: up to the top");
+        assert!(
+            rest(screen.bottom() - 2.0, 2) > 0.0,
+            "{label}: back down at once"
+        );
+    }
+}
+
+#[test]
+fn pointer_gone_is_held_back_during_a_drag() {
+    use egui::Event;
+    let gone = || Event::PointerGone;
+    let moved = || Event::PointerMoved(egui::pos2(1.0, 2.0));
+    let (press, release) = (
+        button(egui::Pos2::ZERO, true),
+        button(egui::Pos2::ZERO, false),
+    );
+    let run = |events: Vec<Event>, down: bool, left: &mut bool| {
+        let mut events = events;
+        super::hold_pointer_gone(&mut events, down, left);
+        events
+    };
+    let mut left = false;
+    // Not dragging: passed on.
+    assert_eq!(run(vec![gone()], false, &mut left), [gone()]);
+    // Pressed this frame, then gone: held until the release.
+    assert_eq!(
+        run(vec![press.clone(), gone()], false, &mut left),
+        std::slice::from_ref(&press)
+    );
+    assert!(left);
+    assert_eq!(run(vec![], true, &mut left), []);
+    assert_eq!(
+        run(vec![release.clone()], true, &mut left),
+        [release.clone(), gone()]
+    );
+    assert!(!left);
+    // Back inside before the release: nothing to send.
+    run(vec![gone()], true, &mut left);
+    assert_eq!(
+        run(vec![moved(), release.clone()], true, &mut left),
+        [moved(), release]
+    );
+}
+
+#[test]
+fn selection_drags_keep_scrolling_when_the_pointer_leaves_the_window() {
+    // winit reports leaving the window as PointerGone, even mid-drag; with
+    // it held back, egui keeps the last position and the drag goes on.
+    let text: String = (0..300).map(|i| format!("int v{i:03};\n")).collect();
+    let dir = project("autoscroll-gone", &[("src/long.c", &text)]);
+    let mut harness = app_on(&dir, &["src/long.c"]);
+    let from = harness.get_by_label("Editor: long.c").rect().min + egui::vec2(80.0, 30.0);
+    let edge = egui::pos2(300.0, harness.ctx.content_rect().bottom() - 1.0);
+    harness.hover_at(from);
+    harness.run_steps(1);
+    harness.event(button(from, true));
+    harness.run_steps(1);
+    harness.hover_at(edge);
+    harness.run_steps(1);
+    let mut events = vec![egui::Event::PointerGone];
+    let mut left = false;
+    super::hold_pointer_gone(&mut events, true, &mut left);
+    harness.input_mut().events.extend(events);
+    let scroll = |h: &Harness<'_, App>| the_doc(h.state()).scroll.y;
+    // (egui still has the position on the frame PointerGone arrives.)
+    harness.run_steps(2);
+    let (before, cursor) = (scroll(&harness), the_doc(harness.state()).cursor_char);
+    harness.run_steps(4);
+    assert!(scroll(&harness) > before + 100.0, "keeps scrolling");
+    assert!(
+        the_doc(harness.state()).cursor_char > cursor,
+        "and selecting"
     );
 }

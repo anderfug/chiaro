@@ -126,6 +126,9 @@ pub struct App {
     tree_rows: Vec<(PathBuf, bool)>,
     /// Scroll the cursor row into view on the next frame.
     tree_scroll: bool,
+    /// The pointer left the window during a drag; its `PointerGone` is held
+    /// back until the release (`hold_pointer_gone`).
+    pointer_left: bool,
     allow_quit: bool,
     /// The build compiles the project's own C++ sources: `.h` files are C++.
     cpp_project: bool,
@@ -220,6 +223,7 @@ impl App {
             tree_cursor: None,
             tree_rows: Vec::new(),
             tree_scroll: false,
+            pointer_left: false,
             cpp_project: false,
             allow_quit: false,
             history,
@@ -804,7 +808,40 @@ fn active_tab(dock: &mut DockState<DocId>) -> Option<DocId> {
     dock.main_surface_mut().find_active().map(|(_, id)| *id)
 }
 
+/// egui forgets the pointer when it leaves the window (winit's CursorLeft
+/// becomes `PointerGone`), even mid-drag: a selection drag then stops
+/// extending and auto-scrolling. While a button is `down`, hold
+/// `PointerGone` back, so egui keeps the last position (at the window edge,
+/// past the editor's); send it after the release unless the pointer came
+/// back. `left` remembers a held one across frames.
+fn hold_pointer_gone(events: &mut Vec<egui::Event>, mut down: bool, left: &mut bool) {
+    use egui::Event;
+    let mut out = Vec::with_capacity(events.len());
+    for e in events.drain(..) {
+        match &e {
+            Event::PointerGone if down => {
+                *left = true;
+                continue;
+            }
+            Event::PointerMoved(_) => *left = false,
+            Event::PointerButton { pressed, .. } => down = *pressed,
+            _ => {}
+        }
+        let released = matches!(e, Event::PointerButton { pressed: false, .. });
+        out.push(e);
+        if released && std::mem::take(left) {
+            out.push(Event::PointerGone);
+        }
+    }
+    *events = out;
+}
+
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        let down = ctx.input(|i| i.pointer.any_down());
+        hold_pointer_gone(&mut raw_input.events, down, &mut self.pointer_left);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
 

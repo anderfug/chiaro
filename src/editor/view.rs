@@ -297,16 +297,7 @@ pub fn show(ui: &mut Ui, doc: &mut Document, theme: &Theme, last_query: &mut Str
                     }
                     None => {}
                 }
-                // Past the top or bottom: scroll along.
-                let clip = ui.clip_rect();
-                if p.y < clip.top() || p.y > clip.bottom() {
-                    ui.scroll_to_rect_animation(
-                        Rect::from_center_size(p, Vec2::new(1.0, row_h)),
-                        None,
-                        egui::style::ScrollAnimation::none(),
-                    );
-                    ui.ctx().request_repaint();
-                }
+                super::drag_autoscroll(ui, p, row_h);
             }
             if response.double_clicked() && !in_gutter {
                 view.sel = word_at(text, byte_at(ui, &view, p));
