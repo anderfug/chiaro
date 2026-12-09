@@ -67,10 +67,21 @@ impl App {
         };
         ui.menu_button(branch, |ui| {
             let idle = self.git_job.is_none();
+            // Monospace, the current one bold (Hack Bold: the UI font has no
+            // bold).
+            let size = ui.text_style_height(&egui::TextStyle::Body) * 0.9;
+            let bold = egui::FontFamily::Name(crate::highlight::BOLD_FAMILY.into());
             for name in git::branches(&root) {
                 let current = name == branch;
-                let button = egui::Button::selectable(current, name.as_str());
-                if ui.add_enabled(idle && !current, button).clicked() {
+                let family = if current {
+                    bold.clone()
+                } else {
+                    egui::FontFamily::Monospace
+                };
+                let text = RichText::new(name.as_str()).font(egui::FontId::new(size, family));
+                let text = if current { text.strong() } else { text };
+                let button = egui::Button::new(text).frame_when_inactive(false);
+                if ui.add_enabled(idle, button).clicked() && !current {
                     self.switch_branch(name, false);
                     ui.close();
                 }
