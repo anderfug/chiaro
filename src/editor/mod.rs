@@ -44,7 +44,6 @@ pub fn severity_color(s: Severity, dark: bool) -> Color32 {
     }
 }
 
-/// The editor widget's id for `doc` (to give it keyboard focus).
 /// Gutter colour of a change against HEAD (VS Code's).
 pub fn change_color(kind: git::Kind, dark: bool) -> Color32 {
     let rgb = |c: u32| Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8);
@@ -58,6 +57,7 @@ pub fn change_color(kind: git::Kind, dark: bool) -> Color32 {
     }
 }
 
+/// The editor widget's id for `doc` (to give it keyboard focus).
 pub fn edit_id(doc: DocId) -> Id {
     Id::unique(("editor", doc))
 }
@@ -107,6 +107,7 @@ pub fn show(
             let popup_id = Id::unique(("completion", doc.id));
             let diag_popup_id = Id::unique(("diagnostic-popup", doc.id));
             let change_popup_id = Id::unique(("change-popup", doc.id));
+            let change_marks_id = Id::unique(("change-marks", doc.id));
             let mut change_popup: Option<ChangePopup> =
                 ui.data(|d| d.get_temp(change_popup_id)).flatten();
             let change_before = change_popup.clone();
@@ -191,16 +192,20 @@ pub fn show(
                 _ => false,
             };
 
-            // Clicking the completion list or the diagnostic popup must not
-            // take focus from the editor.
-            let layer_under_pointer = ui
-                .ctx()
-                .pointer_interact_pos()
-                .and_then(|p| ui.ctx().layer_id_at(p));
+            // Clicking the completion list, the diagnostic or change popup,
+            // or a change mark (last frame's hit boxes) must not take focus
+            // from the editor.
+            let pointer = ui.ctx().pointer_interact_pos();
+            let layer_under_pointer = pointer.and_then(|p| ui.ctx().layer_id_at(p));
+            let pointer_on_mark = pointer.is_some_and(|p| {
+                ui.data(|d| d.get_temp::<Vec<Rect>>(change_marks_id))
+                    .is_some_and(|marks| marks.iter().any(|r| r.contains(p)))
+            });
             let foreground = |id| Some(egui::LayerId::new(egui::Order::Foreground, id));
             let pointer_on_popup = (popup_open && layer_under_pointer == foreground(popup_id))
                 || layer_under_pointer == foreground(diag_popup_id)
-                || layer_under_pointer == foreground(change_popup_id);
+                || layer_under_pointer == foreground(change_popup_id)
+                || pointer_on_mark;
             let surrender = ui.ctx().options(|o| o.input_options.surrender_focus_on);
             if pointer_on_popup {
                 ui.ctx().options_mut(|o| {
@@ -569,7 +574,8 @@ pub fn show(
             }
             let pressed_at =
                 ui.input(|i| i.pointer.any_pressed().then(|| i.pointer.interact_pos()).flatten());
-            let on_mark = |p: Pos2| change_rects.iter().any(|r| r.expand2(CHANGE_HIT).contains(p));
+            let mark_hits: Vec<Rect> = change_rects.iter().map(|r| r.expand2(CHANGE_HIT)).collect();
+            let on_mark = |p: Pos2| mark_hits.iter().any(|r| r.contains(p));
             if let (Some(popup), Some(p)) = (&change_popup, pressed_at)
                 && !popup.rect.contains(p)
                 && !on_mark(p)
@@ -579,7 +585,8 @@ pub fn show(
             // A click on a mark, or the shortcut on a changed line (for a
             // deletion: the line below or above where it was), toggles it.
             let mut toggle = None;
-            if std::mem::take(&mut doc.pending_change)
+            let by_key = std::mem::take(&mut doc.pending_change);
+            if by_key
                 && let Some((line, _)) = doc.cursor
             {
                 let line = line - 1;
@@ -593,9 +600,13 @@ pub fn show(
                         })
                     });
             }
-            for (i, (hunk, rect)) in hunks.iter().zip(&change_rects).enumerate() {
+            for (i, (hunk, rect)) in hunks.iter().zip(&mark_hits).enumerate() {
+                // Also drag: egui's hit test picks the top click and the top
+                // drag widget separately, and the TextEdit under the mark
+                // (click and drag) would move the cursor on the press.
+                let id = Id::unique(("change", doc.id, i));
                 let response = ui
-                    .interact(rect.expand2(CHANGE_HIT), Id::unique(("change", doc.id, i)), egui::Sense::click())
+                    .interact(*rect, id, egui::Sense::click_and_drag())
                     .on_hover_cursor(egui::CursorIcon::PointingHand);
                 let _ = response
                     .clone()
@@ -607,6 +618,14 @@ pub fn show(
             if let Some(i) = toggle {
                 let (hunk, rect) = (&hunks[i], change_rects[i]);
                 let same = change_popup.as_ref().is_some_and(|p| p.hunk == *hunk);
+                // From the shortcut: the selection to go back to (kept from
+                // a popup it replaces, since the editor lost it meanwhile).
+                let restore = by_key.then(|| {
+                    change_popup
+                        .as_ref()
+                        .and_then(|p| p.restore)
+                        .unwrap_or_else(|| selection_of(ui, edit_id))
+                });
                 change_popup = (!same).then(|| ChangePopup {
                     hunk: hunk.clone(),
                     edits: doc.edits,
@@ -625,9 +644,11 @@ pub fn show(
                         },
                     ),
                     pad: 0.0,
-                    // The first button, so Enter clicks it.
-                    focus: Some(0),
+                    // From the shortcut: focus the first button, so Enter
+                    // clicks it. A click leaves the editor focused.
+                    focus: by_key.then_some(0),
                     focused: None,
+                    restore,
                     rect: Rect::NOTHING,
                 });
             }
@@ -649,15 +670,25 @@ pub fn show(
                 }
             }
             // Closed while one of its buttons had focus (Esc, the shortcut,
-            // Revert): back to the editor, unless something else took it.
+            // Revert): back to the editor, unless something else took it,
+            // with the selection it had (egui dropped it while unfocused;
+            // Revert sets its own cursor next frame).
             if let Some(before) = &change_before
                 && let Some(button) = before.focused
                 && change_popup.is_none()
                 && ui.memory(|m| m.focused().is_none_or(|f| f == button))
             {
+                if let Some(sel) = before.restore
+                    && doc.pending_revert.is_none()
+                {
+                    set_cursor(ui, edit_id, sel);
+                }
                 ui.memory_mut(|m| m.request_focus(edit_id));
             }
-            ui.data_mut(|d| d.insert_temp(change_popup_id, change_popup));
+            ui.data_mut(|d| {
+                d.insert_temp(change_popup_id, change_popup);
+                d.insert_temp(change_marks_id, mark_hits);
+            });
         });
     doc.scroll = scrolled.state.clamped_offset();
     let now = ui.input(|i| i.time);
@@ -694,8 +725,6 @@ fn drag_autoscroll(ui: &Ui, pointer: Pos2, row_h: f32) {
     ui.ctx().request_repaint();
 }
 
-/// Line `line`'s number (0-based in, 1-based shown) in the gutter, right
-/// edge at `right`, centred on `y` (the editor's and the viewer's).
 /// Paint the change marks of `hunks` in the gutter; the screen rect of each
 /// (the bar, or around the wedge).
 fn paint_changes(
@@ -751,6 +780,8 @@ fn paint_changes(
     rects
 }
 
+/// Line `line`'s number (0-based in, 1-based shown) in the gutter, right
+/// edge at `right`, centred on `y` (the editor's and the viewer's).
 fn paint_line_number(
     painter: &egui::Painter,
     right: f32,
@@ -926,6 +957,13 @@ fn cursor_of(ui: &Ui, edit_id: Id) -> usize {
     TextEditState::load(ui.ctx(), edit_id)
         .and_then(|s| s.cursor.char_range())
         .map_or(0, |r| r.primary.index.0)
+}
+
+/// The editor's selection as (anchor, cursor) char indices.
+fn selection_of(ui: &Ui, edit_id: Id) -> (usize, usize) {
+    TextEditState::load(ui.ctx(), edit_id)
+        .and_then(|s| s.cursor.char_range())
+        .map_or((0, 0), |r| (r.secondary.index.0, r.primary.index.0))
 }
 
 /// Write the editor's cursor/selection (char indices).

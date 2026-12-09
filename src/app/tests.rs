@@ -367,19 +367,38 @@ fn changes_against_head_show_and_revert() {
 
     // A modified line: the popup shows HEAD's text. → Enter is Copy (the
     // popup stays), ← Enter is Revert.
+    // A click leaves the editor focused.
+    let editor = editor::edit_id(the_doc(harness.state()).id);
+    let editor_focused = |harness: &Harness<'_, App>| harness.ctx.memory(|m| m.has_focus(editor));
     set_text(&mut harness, "int A;\nint b;\n");
     harness.run_steps(2);
+    place_cursor(&mut harness, 6);
     harness.get_by_label("Change at line 1").click();
     harness.run_steps(2);
     assert!(
         harness.query_by_label("int a;").is_some(),
         "HEAD's line shown"
     );
+    assert!(
+        editor_focused(&harness),
+        "the click keeps the editor focused"
+    );
     press(&mut harness, Key::Escape);
     assert!(
         harness.query_by_label("int a;").is_none(),
         "Escape closes it"
     );
+    harness.get_by_label("Change at line 1").click();
+    harness.run_steps(2);
+    type_text(&mut harness, "q");
+    harness.run_steps(1);
+    assert_eq!(text(&harness), "int A;q\nint b;\n");
+    assert!(
+        harness.query_by_label("Revert").is_none(),
+        "typing closes it"
+    );
+    set_text(&mut harness, "int A;\nint b;\n");
+    harness.run_steps(2);
     place_cursor(&mut harness, 2);
     show_change(&mut harness);
     press(&mut harness, Key::ArrowRight);
@@ -391,18 +410,20 @@ fn changes_against_head_show_and_revert() {
     harness.run_steps(1);
     assert_eq!(text(&harness), base, "← then Enter reverts");
 
-    // Escape from a focused button closes it and focuses the editor again.
+    // Escape from a focused button closes it and focuses the editor again,
+    // with the selection it had (egui drops it while unfocused).
     set_text(&mut harness, "int A;\nint b;\n");
     harness.run_steps(2);
+    select(&mut harness, 5, 1);
     show_change(&mut harness);
     assert!(harness.query_by_label("Revert").is_some());
+    assert!(!editor_focused(&harness), "Revert has focus");
+    press(&mut harness, Key::ArrowRight);
     press(&mut harness, Key::Escape);
     assert!(harness.query_by_label("Revert").is_none());
-    let editor = editor::edit_id(the_doc(harness.state()).id);
-    assert!(
-        harness.ctx.memory(|m| m.has_focus(editor)),
-        "editor focused"
-    );
+    assert!(editor_focused(&harness), "editor focused");
+    assert_eq!(selection(&mut harness), (1, 5), "selection back");
+    assert_eq!(text(&harness), "int A;\nint b;\n");
     // An unchanged line has nothing to show.
     place_cursor(&mut harness, 9);
     show_change(&mut harness);

@@ -104,6 +104,9 @@ pub(super) struct ChangePopup {
     pub(super) focus: Option<usize>,
     /// The button that had focus when last drawn.
     pub(super) focused: Option<Id>,
+    /// Opened with the shortcut: the editor's selection (anchor, cursor
+    /// chars) to put back when it closes.
+    pub(super) restore: Option<(usize, usize)>,
     /// Where it was drawn last frame.
     pub(super) rect: Rect,
 }
