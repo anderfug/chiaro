@@ -528,6 +528,58 @@ fn branch_switch_in_the_terminal_reloads_open_files() {
     );
 }
 
+#[test]
+fn commit_dialog_rolls_back_a_file() {
+    let dir = project("git-rollback-app", &[("src/a.c", "int a;\n")]);
+    let git = |args: &[&str]| testutil::git(&dir, args);
+    if !git(&["init", "-q", "-b", "main"]) {
+        return; // no git
+    }
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "init"]);
+    let mut harness = app_on(&dir, &["src/a.c"]);
+    // An edit not saved yet: Rollback saves it first, then undoes it.
+    set_text(&mut harness, "int edited;\n");
+    harness.run_steps(1);
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::K);
+    harness.run_steps(2);
+    assert!(step_until(&mut harness, 10, |h| h
+        .query_by_label_contains("src/a.c")
+        .is_some()));
+    harness.run_steps(2); // the dialog settles (centred, it grows)
+    harness.get_by_label("modified").click_secondary();
+    harness.run_steps(2);
+    harness.get_by_label("Rollback…").click();
+    harness.run_steps(2);
+    assert!(
+        harness
+            .query_by_label_contains("its changes are lost")
+            .is_some()
+    );
+    harness.get_by_label("Rollback").click();
+    harness.run_steps(2);
+    assert!(step_until(&mut harness, 10, |h| the_doc(h.state()).text == "int a;\n"));
+    assert!(!the_doc(harness.state()).dirty);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("src/a.c")).unwrap(),
+        "int a;\n"
+    );
+    assert!(harness.query_by_label("No changes.").is_some());
+}
+
+#[test]
+fn status_message_expires() {
+    let dir = project("status-expires", &[("src/a.c", "int a;\n")]);
+    let mut harness = app_on(&dir, &[]);
+    harness.state_mut().status = "hello".into();
+    harness.run_steps(1);
+    assert!(harness.query_by_label("hello").is_some());
+    harness.state_mut().status_since.1 -= STATUS_TIMEOUT;
+    harness.run_steps(2);
+    assert!(harness.query_by_label("hello").is_none());
+    assert!(harness.state().status.is_empty());
+}
+
 /// The project's current branch, as `git status` last said.
 fn branch(app: &App) -> Option<String> {
     app.project.as_ref().and_then(|p| p.git.branch.clone())
@@ -816,7 +868,15 @@ fn push_fetch_and_pull_with_a_remote() {
         return; // no git
     }
     git(&["init", "-q", "-b", "main"]);
+    git(&["config", "user.name", "t"]);
+    git(&["config", "user.email", "t@t"]);
     git(&["remote", "add", "origin", remote.to_str().unwrap()]);
+    // A slow remote, so the running push can be seen.
+    let hook = remote.join("hooks/pre-receive");
+    std::fs::write(&hook, "#!/bin/sh\nsleep 1\n").unwrap();
+    let mut perms = std::fs::metadata(&hook).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+    std::fs::set_permissions(&hook, perms).unwrap();
     git(&["add", "."]);
     git(&["commit", "-q", "-m", "one"]);
     let mut harness = app_on(&dir, &["src/a.c"]);
@@ -826,9 +886,12 @@ fn push_fetch_and_pull_with_a_remote() {
     };
     let job_done = |h: &Harness<'_, App>| h.state().git_job.is_none();
 
-    // The first push creates main on the remote and tracks it.
+    // The first push creates main on the remote and tracks it; while it
+    // runs, the status bar says so.
     git_menu(&mut harness, "Push");
+    assert!(harness.query_by_label("pushing…").is_some());
     assert!(step_until(&mut harness, 10, job_done));
+    std::fs::remove_file(&hook).unwrap();
     assert_eq!(git_status(&harness), (Some("origin/main".into()), 0, 0));
     assert!(testutil::git(
         &remote,
@@ -890,6 +953,13 @@ fn push_fetch_and_pull_with_a_remote() {
     let status = harness.state().status.clone();
     assert!(status.contains("fast-forward"), "{status}");
     assert_eq!(the_doc(harness.state()).text, "int two;\n");
+    // Merging origin/main instead: a pull that merges.
+    branch_action(&mut harness, "main", "origin/main", "Merge into main");
+    assert!(step_until(&mut harness, 10, job_done));
+    assert_eq!(harness.state().status, "merged origin/main");
+    assert!(step_until(&mut harness, 10, |h| the_doc(h.state()).text
+        == "int three;\n"));
+    assert_eq!(git_status(&harness), (Some("origin/main".into()), 2, 0));
 
     // A branch someone else pushed: listed after a fetch, checked out as a
     // local branch tracking it.

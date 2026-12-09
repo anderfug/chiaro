@@ -44,6 +44,9 @@ use crate::toolchain::Toolchain;
 const LOG_LIMIT: usize = 2000;
 /// Files are saved this long after the last edit.
 const AUTOSAVE: Duration = Duration::from_millis(1000);
+/// How long a status bar message stays (it's in the Output log too, when
+/// it matters).
+const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
 
 const SAVE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::S);
 const CLOSE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::W);
@@ -150,7 +153,10 @@ pub struct App {
     cpp_project: bool,
     /// Recently opened projects (`history.toml`).
     history: History,
+    /// The status bar's message, cleared `STATUS_TIMEOUT` after it was set.
     status: String,
+    /// The message the timeout runs for, and since when.
+    status_since: (String, std::time::Instant),
     /// Dev aid: `CHIARO_SCREENSHOT=out.ppm` saves a screenshot after
     /// `CHIARO_SCREENSHOT_DELAY_MS` (default 3000) and quits.
     screenshot: Option<(PathBuf, std::time::Instant, Duration)>,
@@ -250,6 +256,7 @@ impl App {
             allow_quit: false,
             history,
             status: String::new(),
+            status_since: (String::new(), std::time::Instant::now()),
             screenshot: std::env::var_os("CHIARO_SCREENSHOT").map(|p| {
                 let delay = std::env::var("CHIARO_SCREENSHOT_DELAY_MS")
                     .ok()

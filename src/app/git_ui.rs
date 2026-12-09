@@ -19,6 +19,19 @@ pub(super) enum GitJob {
 }
 
 impl GitJob {
+    /// What it's doing, for the status bar while it runs.
+    fn doing(&self) -> String {
+        match self {
+            Self::Switch(name) => format!("switching to {name}…"),
+            Self::NewBranch(name) => format!("creating {name}…"),
+            Self::Commit => "committing…".into(),
+            Self::Merge(name) => format!("merging {name}…"),
+            Self::Fetch => "fetching…".into(),
+            Self::Pull => "pulling…".into(),
+            Self::Push => "pushing…".into(),
+        }
+    }
+
     /// Talks to a remote: run without login prompts (`git::run_remote`).
     fn remote(&self) -> bool {
         matches!(self, Self::Fetch | Self::Pull | Self::Push)
@@ -41,6 +54,8 @@ const LOGIN_ERRORS: [&str; 6] = [
 pub(super) struct CommitDialog {
     /// Why the last commit failed (hook output, nothing staged...).
     error: Option<String>,
+    /// Asking whether to roll this change back.
+    rollback: Option<git::Change>,
     /// Focus the message on the next frame (just opened).
     focus: bool,
 }
@@ -137,6 +152,11 @@ impl App {
                             .clicked()
                         {
                             self.checkout_remote(name, &locals);
+                        }
+                        // A pull that merges, when --ff-only can't.
+                        let merge = egui::Button::new(format!("Merge into {branch}"));
+                        if ui.add_enabled(idle && !detached, merge).clicked() {
+                            self.merge_branch(name.clone());
                         }
                     });
                 }
@@ -277,6 +297,7 @@ impl App {
                 .to_string()
         };
         let (mut stage, mut unstage): (Vec<PathBuf>, Vec<PathBuf>) = Default::default();
+        let mut rollback_asked = None;
         let mut commit = false;
         let mut cancel = false;
         let message = &mut self.commit_message;
@@ -301,7 +322,7 @@ impl App {
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         for change in &changes {
-                            ui.horizontal(|ui| {
+                            let row = ui.horizontal(|ui| {
                                 let mut staged = change.staged();
                                 let color = change
                                     .status()
@@ -320,6 +341,15 @@ impl App {
                                     to.extend(paths_of(change));
                                 }
                                 ui.weak(change.describe());
+                            });
+                            // Right-click anywhere on the row.
+                            row.response.container_context_menu(|ui| {
+                                // Untracked files have nothing to go back to.
+                                let can = !change.conflict() && change.x != '?';
+                                let item = egui::Button::new("Rollback…");
+                                if ui.add_enabled(can, item).clicked() {
+                                    rollback_asked = Some(change.clone());
+                                }
                             });
                         }
                     });
@@ -349,6 +379,36 @@ impl App {
                 }
             });
         });
+        if rollback_asked.is_some() {
+            dialog.rollback = rollback_asked;
+        }
+        let mut rollback = false;
+        if let Some(change) = &dialog.rollback {
+            let name = show(&change.path);
+            let what = match &change.from {
+                Some(from) => format!("{name} goes back to {}, as in the last commit.", show(from)),
+                None if change.x == 'A' => {
+                    format!("{name} is unstaged; it stays on disk, untracked.")
+                }
+                None if change.deleted() => format!("{name} comes back as in the last commit."),
+                None => format!("{name} goes back to the last commit; its changes are lost."),
+            };
+            let mut cancel = false;
+            let confirm = egui::Modal::new(egui::Id::unique("rollback")).show(ctx, |ui| {
+                ui.heading("Roll Back Changes");
+                ui.label(what);
+                ui.horizontal(|ui| {
+                    rollback = ui.button("Rollback").clicked();
+                    cancel = ui.button("Cancel").clicked();
+                });
+            });
+            if cancel || confirm.should_close() {
+                dialog.rollback = None;
+            }
+        }
+        if rollback && let Some(change) = dialog.rollback.take() {
+            self.rollback(&root, &change);
+        }
         for result in [
             (!stage.is_empty()).then(|| git::stage(&root, &stage)),
             (!unstage.is_empty()).then(|| git::unstage(&root, &unstage)),
@@ -368,6 +428,27 @@ impl App {
         if !(cancel || modal.should_close()) {
             self.commit = Some(dialog);
         }
+    }
+
+    /// Roll `change` back (`git::rollback`). Edited files are saved first,
+    /// so the rolled-back file's tab takes the old text.
+    fn rollback(&mut self, root: &Path, change: &git::Change) {
+        if !self.save_before_closing_all() {
+            self.status = format!("not rolling back: unsaved {}", self.unsaved_names());
+            return;
+        }
+        let name = change
+            .path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy();
+        self.status = match git::rollback(root, change) {
+            Ok(_) => format!("rolled back {name}"),
+            Err(e) => format!("git: {}", summary(&e)),
+        };
+        let status = self.status.clone();
+        self.log_line(status);
+        self.after_git_change();
     }
 
     /// Commit what's staged, with `commit_message`. The staged files are
@@ -514,6 +595,11 @@ impl App {
         self.start_git_job(job, args, None);
     }
 
+    /// The running git job's "pushing…", for the status bar.
+    pub(super) fn git_job_doing(&self) -> Option<String> {
+        self.git_job.as_ref().map(|(job, _)| job.doing())
+    }
+
     /// The New Branch / Rename Branch dialog.
     pub(super) fn branch_dialog_modal(&mut self, ctx: &egui::Context) {
         let Some(root) = self.git_root() else {
@@ -655,6 +741,7 @@ impl App {
             return;
         };
         self.log_line(format!("git {}", args.join(" ")));
+        self.status.clear();
         let (tx, rx) = channel();
         let wake = self.wake();
         let remote = job.remote();

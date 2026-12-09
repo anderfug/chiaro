@@ -402,6 +402,32 @@ pub fn unstage(root: &Path, paths: &[PathBuf]) -> Result<String, String> {
     run(root, &args, None)
 }
 
+/// Undo `change`: the file as in HEAD again, staged and on disk (a deleted
+/// one comes back). A renamed file goes back to its old name; an added one
+/// is only unstaged (it stays on disk, untracked).
+pub fn rollback(root: &Path, change: &Change) -> Result<String, String> {
+    let path = change.path.to_str().unwrap_or_default();
+    let restore = |p: &str| {
+        let args = [
+            "restore",
+            "--source=HEAD",
+            "--staged",
+            "--worktree",
+            "--",
+            p,
+        ];
+        run(root, &args, None)
+    };
+    match &change.from {
+        Some(from) => {
+            restore(from.to_str().unwrap_or_default())?;
+            run(root, &["rm", "-q", "-f", "--", path], None)
+        }
+        None if change.x == 'A' => run(root, &["rm", "--cached", "-q", "--", path], None),
+        None => restore(path),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Added,
@@ -723,6 +749,38 @@ mod tests {
         }
         let subjects: Vec<_> = super::log(&dir, 2).into_iter().map(|e| e.subject).collect();
         assert_eq!(subjects, ["three", "two"]);
+    }
+
+    #[test]
+    fn rollback_changes() {
+        let dir = TempDir::new("git-rollback");
+        let git = |args: &[&str]| testutil::git(&dir, args);
+        if !git(&["init", "-q", "-b", "main"]) {
+            return; // no git
+        }
+        for (name, text) in [("m.c", "m"), ("d.c", "d"), ("r.c", "r")] {
+            dir.write(name, text);
+        }
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+        dir.write("m.c", "edited");
+        git(&["add", "m.c"]);
+        dir.write("m.c", "edited again");
+        std::fs::remove_file(dir.join("d.c")).unwrap();
+        git(&["mv", "r.c", "moved.c"]);
+        dir.write("new.c", "new");
+        git(&["add", "new.c"]);
+        for change in status(&dir).changes {
+            rollback(&dir, &change).unwrap();
+        }
+        let read = |n: &str| std::fs::read_to_string(dir.join(n)).ok();
+        assert_eq!(read("m.c").as_deref(), Some("m"));
+        assert_eq!(read("d.c").as_deref(), Some("d"));
+        assert_eq!(read("r.c").as_deref(), Some("r"));
+        assert_eq!(read("moved.c"), None);
+        assert_eq!(read("new.c").as_deref(), Some("new"), "kept, untracked");
+        let left: Vec<_> = status(&dir).changes.iter().map(|c| c.x).collect();
+        assert_eq!(left, ['?']);
     }
 
     #[test]

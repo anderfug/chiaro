@@ -274,6 +274,22 @@ impl App {
         }
     }
 
+    /// Clear the status message `STATUS_TIMEOUT` after it was set.
+    fn expire_status(&mut self, ctx: &egui::Context) {
+        if self.status != self.status_since.0 {
+            self.status_since = (self.status.clone(), std::time::Instant::now());
+        }
+        if self.status.is_empty() {
+            return;
+        }
+        let age = self.status_since.1.elapsed();
+        if age >= STATUS_TIMEOUT {
+            self.status.clear();
+        } else {
+            ctx.request_repaint_after(STATUS_TIMEOUT - age);
+        }
+    }
+
     pub(super) fn status_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             match self.root() {
@@ -287,6 +303,12 @@ impl App {
             }
             ui.separator();
             ui.label(&self.lsp_status);
+            if let Some(doing) = self.git_job_doing() {
+                ui.separator();
+                ui.spinner();
+                ui.label(doing);
+            }
+            self.expire_status(ui.ctx());
             if !self.status.is_empty() {
                 ui.separator();
                 ui.label(&self.status);
