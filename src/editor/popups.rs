@@ -120,7 +120,7 @@ pub(super) fn change_popup_ui(
             egui::Frame::popup(ui.style()).show(ui, |ui| {
                 ui.set_max_width(800.0);
                 if old.is_empty() {
-                    ui.weak("Added lines (nothing in HEAD)");
+                    ui.weak("Added");
                 } else {
                     let row_h = theme.line_height;
                     egui::ScrollArea::both()
