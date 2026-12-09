@@ -1,5 +1,6 @@
-//! Git commands from the UI: the Git menu, the branch menu (status bar),
-//! New Branch, the Commit dialog, and the background job that runs git's
+//! Git commands from the UI: the Git menu, the branch menu (status bar)
+//! with each branch's actions, the New/Rename Branch and Delete Branch
+//! dialogs, the Commit dialog, and the background job that runs git's
 //! changing commands.
 
 use super::*;
@@ -11,6 +12,7 @@ pub(super) enum GitJob {
     Switch(String),
     NewBranch(String),
     Commit,
+    Merge(String),
     Fetch,
     Pull,
     Push,
@@ -43,11 +45,23 @@ pub(super) struct CommitDialog {
     focus: bool,
 }
 
-/// The New Branch dialog's input.
+/// What a merge job returns when it stopped on conflicts (and was
+/// aborted).
+const MERGE_ABORTED: &str = "merge aborted";
+
+/// The New Branch dialog, or Rename Branch (`rename`: the old name).
 #[derive(Default)]
-pub(super) struct NewBranch {
+pub(super) struct BranchDialog {
+    rename: Option<String>,
     name: String,
     error: Option<String>,
+}
+
+/// The Delete Branch confirmation.
+pub(super) struct DeleteBranch {
+    name: String,
+    /// It has commits the current branch doesn't: deleting loses them.
+    unmerged: bool,
 }
 
 impl App {
@@ -59,31 +73,72 @@ impl App {
             .map(|p| p.root.clone())
     }
 
-    /// The status bar's branch name, a menu: switch to another local
-    /// branch, or make a new one.
+    /// The status bar's branch name, a menu: local and remote branches,
+    /// each with a submenu of what can be done with it, and New Branch.
     pub(super) fn branch_menu(&mut self, ui: &mut egui::Ui, branch: &str) {
         let Some(root) = self.git_root() else {
             return;
         };
         ui.menu_button(branch, |ui| {
             let idle = self.git_job.is_none();
+            let detached = branch == git::DETACHED;
             // Monospace, the current one bold (Hack Bold: the UI font has no
             // bold).
             let size = ui.text_style_height(&egui::TextStyle::Body) * 0.9;
-            let bold = egui::FontFamily::Name(crate::highlight::BOLD_FAMILY.into());
-            for name in git::branches(&root) {
-                let current = name == branch;
+            let font = |current: bool| {
                 let family = if current {
-                    bold.clone()
+                    egui::FontFamily::Name(crate::highlight::BOLD_FAMILY.into())
                 } else {
                     egui::FontFamily::Monospace
                 };
-                let text = RichText::new(name.as_str()).font(egui::FontId::new(size, family));
-                let text = if current { text.strong() } else { text };
-                let button = egui::Button::new(text).frame_when_inactive(false);
-                if ui.add_enabled(idle, button).clicked() && !current {
-                    self.switch_branch(name, false);
-                    ui.close();
+                egui::FontId::new(size, family)
+            };
+            let locals = git::branches(&root);
+            let remotes = git::remote_branches(&root);
+            ui.weak("Local");
+            for name in &locals {
+                let current = name == branch;
+                ui.menu_button(RichText::new(name).font(font(current)), |ui| {
+                    if !current {
+                        if ui
+                            .add_enabled(idle, egui::Button::new("Checkout"))
+                            .clicked()
+                        {
+                            self.switch_branch(name.clone(), false);
+                        }
+                        let merge = egui::Button::new(format!("Merge into {branch}"));
+                        if ui.add_enabled(idle && !detached, merge).clicked() {
+                            self.merge_branch(name.clone());
+                        }
+                    }
+                    if ui.add_enabled(idle, egui::Button::new("Rename…")).clicked() {
+                        self.branch_dialog = Some(BranchDialog {
+                            rename: Some(name.clone()),
+                            name: name.clone(),
+                            error: None,
+                        });
+                    }
+                    if !current && ui.add_enabled(idle, egui::Button::new("Delete…")).clicked() {
+                        let merged =
+                            git::run(&root, &["merge-base", "--is-ancestor", name, "HEAD"], None);
+                        self.delete_branch = Some(DeleteBranch {
+                            name: name.clone(),
+                            unmerged: merged.is_err(),
+                        });
+                    }
+                });
+            }
+            if !remotes.is_empty() {
+                ui.weak("Remote");
+                for name in &remotes {
+                    ui.menu_button(RichText::new(name).font(font(false)), |ui| {
+                        if ui
+                            .add_enabled(idle, egui::Button::new("Checkout"))
+                            .clicked()
+                        {
+                            self.checkout_remote(name, &locals);
+                        }
+                    });
                 }
             }
             ui.separator();
@@ -91,8 +146,7 @@ impl App {
                 .add_enabled(idle, egui::Button::new("New Branch…"))
                 .clicked()
             {
-                self.new_branch = Some(NewBranch::default());
-                ui.close();
+                self.branch_dialog = Some(BranchDialog::default());
             }
         });
     }
@@ -142,12 +196,10 @@ impl App {
         let has_remote = self
             .git_root()
             .is_some_and(|root| !git::remotes(&root).is_empty());
-        let on_branch = self.project.as_ref().is_some_and(|p| {
-            p.git
-                .branch
-                .as_ref()
-                .is_some_and(|b| b != "HEAD (detached)")
-        });
+        let on_branch = self
+            .project
+            .as_ref()
+            .is_some_and(|p| p.git.branch.as_ref().is_some_and(|b| b != git::DETACHED));
         let remote_ok = repo && idle && has_remote;
         if ui
             .add_enabled(remote_ok, egui::Button::new("Pull"))
@@ -165,14 +217,15 @@ impl App {
             .add_enabled(remote_ok, egui::Button::new("Fetch"))
             .clicked()
         {
-            self.start_git_job(GitJob::Fetch, vec!["fetch".into()], None);
+            let args = vec!["fetch".into(), "--prune".into()];
+            self.start_git_job(GitJob::Fetch, args, None);
         }
         ui.separator();
         if ui
             .add_enabled(repo && idle, egui::Button::new("New Branch…"))
             .clicked()
         {
-            self.new_branch = Some(NewBranch::default());
+            self.branch_dialog = Some(BranchDialog::default());
         }
         if ui.add_enabled(repo, egui::Button::new("Git Log")).clicked() {
             self.show_panel(LogTab::Git);
@@ -393,12 +446,8 @@ impl App {
     /// Save every edited file, then `git pull --ff-only` (never merges:
     /// diverged branches are left to the terminal).
     pub(super) fn pull(&mut self) {
-        if !self.save_before_closing_all() {
-            self.status = format!("not pulling: unsaved {}", self.unsaved_names());
-            return;
-        }
-        let args = vec!["pull".into(), "--ff-only".into()];
-        self.start_git_job(GitJob::Pull, args, None);
+        let args = vec!["pull".into(), "--ff-only".into(), "--prune".into()];
+        self.start_after_saving(GitJob::Pull, args, "pulling");
     }
 
     /// `git push`; a branch's first push creates it on the remote (`origin`,
@@ -423,10 +472,6 @@ impl App {
     /// Save every edited file, then switch to the branch (`new`: make it
     /// first, from the current commit).
     fn switch_branch(&mut self, name: String, new: bool) {
-        if !self.save_before_closing_all() {
-            self.status = format!("not switching: unsaved {}", self.unsaved_names());
-            return;
-        }
         let mut args = vec!["switch".to_string()];
         if new {
             args.push("-c".into());
@@ -437,21 +482,56 @@ impl App {
         } else {
             GitJob::Switch(name)
         };
+        self.start_after_saving(job, args, "switching");
+    }
+
+    /// Check out remote branch `origin/x`: switch to the local `x`, or make
+    /// it, tracking `origin/x`.
+    fn checkout_remote(&mut self, name: &str, locals: &[String]) {
+        let local = name.split_once('/').map_or(name, |(_, b)| b).to_string();
+        if locals.contains(&local) {
+            self.switch_branch(local, false);
+        } else {
+            let args = vec!["switch".into(), "--track".into(), name.into()];
+            self.start_after_saving(GitJob::Switch(local), args, "switching");
+        }
+    }
+
+    /// Merge `name` into the current branch. On conflicts the merge is
+    /// aborted (nothing changes): those are for the terminal.
+    fn merge_branch(&mut self, name: String) {
+        let args = vec!["merge".into(), "--no-edit".into(), name.clone()];
+        self.start_after_saving(GitJob::Merge(name), args, "merging");
+    }
+
+    /// Save every edited file, then start a job that changes files in the
+    /// working tree (`doing`: for the message when a save fails).
+    fn start_after_saving(&mut self, job: GitJob, args: Vec<String>, doing: &str) {
+        if !self.save_before_closing_all() {
+            self.status = format!("not {doing}: unsaved {}", self.unsaved_names());
+            return;
+        }
         self.start_git_job(job, args, None);
     }
 
-    pub(super) fn new_branch_modal(&mut self, ctx: &egui::Context) {
+    /// The New Branch / Rename Branch dialog.
+    pub(super) fn branch_dialog_modal(&mut self, ctx: &egui::Context) {
         let Some(root) = self.git_root() else {
-            self.new_branch = None;
+            self.branch_dialog = None;
             return;
         };
-        let Some(dialog) = self.new_branch.as_mut() else {
+        let Some(dialog) = self.branch_dialog.as_mut() else {
             return;
         };
-        let (mut create, mut cancel) = (false, false);
-        let modal = egui::Modal::new(egui::Id::unique("new-branch")).show(ctx, |ui| {
-            ui.heading("New Branch");
-            ui.weak("From the current commit; switches to it.");
+        let (mut ok, mut cancel) = (false, false);
+        let modal = egui::Modal::new(egui::Id::unique("branch-dialog")).show(ctx, |ui| {
+            match &dialog.rename {
+                Some(old) => ui.heading(format!("Rename Branch {old}")),
+                None => {
+                    ui.heading("New Branch");
+                    ui.weak("From the current commit; switches to it.")
+                }
+            };
             let resp = ui.add(
                 egui::TextEdit::singleline(&mut dialog.name)
                     .hint_text("Branch name")
@@ -461,7 +541,7 @@ impl App {
                 dialog.error = None;
             }
             if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                create = true;
+                ok = true;
             } else {
                 resp.request_focus();
             }
@@ -469,19 +549,102 @@ impl App {
                 ui.colored_label(ui.visuals().error_fg_color, error);
             }
             ui.horizontal(|ui| {
-                create |= ui.button("Create").clicked();
+                let label = if dialog.rename.is_some() {
+                    "Rename"
+                } else {
+                    "Create"
+                };
+                ok |= ui.button(label).clicked();
                 cancel = ui.button("Cancel").clicked();
             });
         });
-        if create {
+        if ok {
             let name = dialog.name.trim().to_string();
             dialog.error = git::branch_name_error(&root, &name);
             if dialog.error.is_none() {
-                self.new_branch = None;
-                self.switch_branch(name, true);
+                let dialog = self.branch_dialog.take().expect("open");
+                match dialog.rename {
+                    Some(old) => self.rename_branch(&root, &old, &name),
+                    None => self.switch_branch(name, true),
+                }
             }
         } else if cancel || modal.should_close() {
-            self.new_branch = None;
+            self.branch_dialog = None;
+        }
+    }
+
+    /// `git branch -m`. A renamed branch no longer tracks the old remote
+    /// branch, so its next Push creates one under the new name.
+    fn rename_branch(&mut self, root: &Path, old: &str, new: &str) {
+        let upstream = format!("{old}@{{upstream}}");
+        let tracked = git::run(root, &["rev-parse", "-q", "--verify", &upstream], None).is_ok();
+        match git::run(root, &["branch", "-m", old, new], None) {
+            Ok(_) => {
+                if tracked {
+                    let _ = git::run(root, &["branch", "--unset-upstream", new], None);
+                }
+                self.status = format!("renamed {old} to {new}");
+            }
+            Err(e) => self.status = format!("git: {}", summary(&e)),
+        }
+        let status = self.status.clone();
+        self.log_line(status);
+        self.after_git_change();
+    }
+
+    /// The Delete Branch confirmation; a warning if the branch has commits
+    /// the current one doesn't.
+    pub(super) fn delete_branch_modal(&mut self, ctx: &egui::Context) {
+        let Some(root) = self.git_root() else {
+            self.delete_branch = None;
+            return;
+        };
+        let Some(dialog) = self.delete_branch.as_ref() else {
+            return;
+        };
+        let name = dialog.name.clone();
+        let current = self
+            .project
+            .as_ref()
+            .and_then(|p| p.git.branch.clone())
+            .unwrap_or_default();
+        let (mut delete, mut cancel) = (false, false);
+        let modal = egui::Modal::new(egui::Id::unique("delete-branch")).show(ctx, |ui| {
+            ui.heading("Delete Branch");
+            if dialog.unmerged {
+                let warn = ui.visuals().warn_fg_color;
+                ui.colored_label(
+                    warn,
+                    format!(
+                        "{name} has commits that aren't in {current}. \
+                         Deleting it loses them, unless they were pushed."
+                    ),
+                );
+            } else {
+                ui.label(format!("Delete branch {name}?"));
+            }
+            ui.horizontal(|ui| {
+                let label = if dialog.unmerged {
+                    "Delete Anyway"
+                } else {
+                    "Delete"
+                };
+                delete = ui.button(label).clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
+        });
+        if delete {
+            self.delete_branch = None;
+            // -D: unmerged commits were warned about above.
+            self.status = match git::run(&root, &["branch", "-D", &name], None) {
+                Ok(_) => format!("deleted branch {name}"),
+                Err(e) => format!("git: {}", summary(&e)),
+            };
+            let status = self.status.clone();
+            self.log_line(status);
+            self.after_git_change();
+        } else if cancel || modal.should_close() {
+            self.delete_branch = None;
         }
     }
 
@@ -495,13 +658,28 @@ impl App {
         let (tx, rx) = channel();
         let wake = self.wake();
         let remote = job.remote();
+        let merge = matches!(job, GitJob::Merge(_));
         std::thread::spawn(move || {
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
-            let result = if remote {
+            let mut result = if remote {
                 git::run_remote(&root, &args)
             } else {
                 git::run(&root, &args, stdin.as_deref())
             };
+            // A merge that stopped on conflicts: undo it, leave nothing
+            // half-done.
+            let merging = || {
+                let head = ["rev-parse", "-q", "--verify", "MERGE_HEAD"];
+                git::run(&root, &head, None).is_ok()
+            };
+            if let Err(err) = &result
+                && merge
+                && merging()
+            {
+                let abort = git::run(&root, &["merge", "--abort"], None);
+                let abort = abort.err().unwrap_or_default();
+                result = Err(format!("{MERGE_ABORTED}\n{err}\n{abort}"));
+            }
             let _ = tx.send(result);
             wake();
         });
@@ -530,6 +708,7 @@ impl App {
                         let head = git::run(&root, &["log", "-1", "--format=%h %s"], None);
                         format!("committed {}", head.unwrap_or_default())
                     }
+                    GitJob::Merge(name) => format!("merged {name}"),
                     GitJob::Fetch => "fetched".into(),
                     GitJob::Pull => "pulled".into(),
                     GitJob::Push => "pushed".into(),
@@ -541,13 +720,16 @@ impl App {
                 for line in err.lines() {
                     self.log_line(line.to_string());
                 }
-                self.status = if LOGIN_ERRORS.iter().any(|e| err.contains(e)) {
-                    "git: login needed: run the command once in a terminal \
+                self.status =
+                    if let (GitJob::Merge(name), true) = (&job, err.starts_with(MERGE_ABORTED)) {
+                        format!("conflicts merging {name}: nothing changed; merge it in a terminal")
+                    } else if LOGIN_ERRORS.iter().any(|e| err.contains(e)) {
+                        "git: login needed: run the command once in a terminal \
                      (or add the key to ssh-agent)"
-                        .into()
-                } else {
-                    format!("git: {}", summary(&err))
-                };
+                            .into()
+                    } else {
+                        format!("git: {}", summary(&err))
+                    };
                 if let (GitJob::Commit, Some(dialog)) = (job, self.commit.as_mut()) {
                     dialog.error = Some(err);
                 }

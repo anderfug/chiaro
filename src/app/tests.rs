@@ -575,9 +575,7 @@ fn branch_menu_creates_and_switches_branches() {
     git(&["commit", "-q", "-am", "feature"]);
 
     // Back to main from the menu: the open file shows main's text again.
-    harness.get_by_label("feature").click();
-    harness.run_steps(2);
-    harness.get_by_label("main").click();
+    branch_action(&mut harness, "feature", "main", "Checkout");
     assert!(step_until(&mut harness, 10, |h| branch(h.state())
         .as_deref()
         == Some("main")));
@@ -693,6 +691,113 @@ fn commit_dialog_stages_and_commits() {
     assert_eq!(log.len(), 3);
 }
 
+/// In the status bar's branch menu (on `current`), pick `action` in
+/// `branch`'s submenu.
+fn branch_action(harness: &mut Harness<'_, App>, current: &str, branch: &str, action: &str) {
+    harness.get_by_label(current).click();
+    harness.run_steps(2);
+    // The current branch is in the menu too: its item comes after the button.
+    harness.get_all_by_label(branch).last().unwrap().hover();
+    harness.run_steps(3);
+    harness.get_by_label(action).click();
+    harness.run_steps(2);
+}
+
+/// The repository's local branches.
+fn local_branches(dir: &Path) -> Vec<String> {
+    crate::git::branches(dir)
+}
+
+#[test]
+fn branch_submenus_merge_rename_and_delete() {
+    let dir = project("git-branch-actions", &[("src/a.c", "int a;\n")]);
+    let git = |args: &[&str]| testutil::git(&dir, args);
+    if !git(&["init", "-q", "-b", "main"]) {
+        return; // no git
+    }
+    let commit = |file: &str, text: &str| {
+        dir.write(file, text);
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", text]);
+    };
+    commit("src/a.c", "int a;\n");
+    git(&["branch", "dev"]);
+    git(&["switch", "-q", "-c", "feature"]);
+    commit("src/a.c", "int a_feature;\n");
+    commit("src/feat.c", "int feat;\n");
+    git(&["switch", "-q", "-c", "clash", "main"]);
+    commit("src/a.c", "int a_clash;\n");
+    git(&["switch", "-q", "-c", "unmerged", "main"]);
+    commit("src/u.c", "int u;\n");
+    git(&["switch", "-q", "main"]);
+    let mut harness = app_on(&dir, &["src/a.c"]);
+    let job_done = |h: &Harness<'_, App>| h.state().git_job.is_none();
+
+    // Merge feature into main: the open file follows.
+    branch_action(&mut harness, "main", "feature", "Merge into main");
+    assert!(step_until(&mut harness, 10, job_done));
+    assert_eq!(harness.state().status, "merged feature");
+    assert!(dir.join("src/feat.c").exists());
+    assert!(step_until(&mut harness, 10, |h| the_doc(h.state()).text
+        == "int a_feature;\n"));
+
+    // A merge with conflicts is aborted: nothing changes.
+    branch_action(&mut harness, "main", "clash", "Merge into main");
+    assert!(step_until(&mut harness, 10, job_done));
+    let status = harness.state().status.clone();
+    assert!(status.starts_with("conflicts merging clash"), "{status}");
+    let merge_head = ["rev-parse", "-q", "--verify", "MERGE_HEAD"];
+    assert!(
+        crate::git::run(&dir, &merge_head, None).is_err(),
+        "no merge going on"
+    );
+    let porcelain = crate::git::run(&dir, &["status", "--porcelain"], None).unwrap();
+    assert_eq!(porcelain, "", "clean working tree");
+    assert_eq!(the_doc(harness.state()).text, "int a_feature;\n");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("src/a.c")).unwrap(),
+        "int a_feature;\n"
+    );
+
+    // Rename dev: an invalid name is refused, then dev2.
+    branch_action(&mut harness, "main", "dev", "Rename…");
+    type_in_field(&mut harness, 0, "..");
+    press(&mut harness, Key::Enter);
+    assert!(harness.query_by_label_contains("not a valid").is_some());
+    harness.get_by_role(Role::TextInput).focus();
+    harness.run_steps(1);
+    harness.key_press(Key::Backspace);
+    harness.key_press(Key::Backspace);
+    type_in_field(&mut harness, 0, "2");
+    press(&mut harness, Key::Enter);
+    let branches = local_branches(&dir);
+    assert!(branches.contains(&"dev2".into()) && !branches.contains(&"dev".into()));
+    // The current branch too.
+    branch_action(&mut harness, "main", "main", "Rename…");
+    harness.get_by_role(Role::TextInput).focus();
+    harness.run_steps(1);
+    for _ in 0.."main".len() {
+        harness.key_press(Key::Backspace);
+    }
+    type_in_field(&mut harness, 0, "trunk");
+    press(&mut harness, Key::Enter);
+    assert_eq!(branch(harness.state()).as_deref(), Some("trunk"));
+
+    // Delete a merged branch: a plain question.
+    branch_action(&mut harness, "trunk", "dev2", "Delete…");
+    assert!(harness.query_by_label("Delete branch dev2?").is_some());
+    harness.get_by_label("Delete").click();
+    harness.run_steps(2);
+    assert!(!local_branches(&dir).contains(&"dev2".into()));
+    // An unmerged one: a warning first.
+    branch_action(&mut harness, "trunk", "unmerged", "Delete…");
+    assert!(harness.query_by_label_contains("has commits").is_some());
+    harness.get_by_label("Delete Anyway").click();
+    harness.run_steps(2);
+    assert!(!local_branches(&dir).contains(&"unmerged".into()));
+    assert_eq!(harness.state().status, "deleted branch unmerged");
+}
+
 /// Pick `item` in the Git menu.
 fn git_menu(harness: &mut Harness<'_, App>, item: &str) {
     harness.get_by_label("Git").click();
@@ -785,6 +890,17 @@ fn push_fetch_and_pull_with_a_remote() {
     let status = harness.state().status.clone();
     assert!(status.contains("fast-forward"), "{status}");
     assert_eq!(the_doc(harness.state()).text, "int two;\n");
+
+    // A branch someone else pushed: listed after a fetch, checked out as a
+    // local branch tracking it.
+    testutil::git(&to, &["switch", "-q", "-c", "theirs"]);
+    testutil::git(&to, &["push", "-q", "-u", "origin", "theirs"]);
+    git_menu(&mut harness, "Fetch");
+    assert!(step_until(&mut harness, 10, job_done));
+    branch_action(&mut harness, "main", "origin/theirs", "Checkout");
+    assert!(step_until(&mut harness, 10, job_done));
+    assert_eq!(branch(harness.state()).as_deref(), Some("theirs"));
+    assert_eq!(git_status(&harness).0.as_deref(), Some("origin/theirs"));
 }
 
 #[test]

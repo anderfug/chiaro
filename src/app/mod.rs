@@ -128,7 +128,8 @@ pub struct App {
     /// The git command running in the background, and its result.
     git_job: Option<(git_ui::GitJob, Receiver<Result<String, String>>)>,
     /// The New Branch dialog, while open.
-    new_branch: Option<git_ui::NewBranch>,
+    branch_dialog: Option<git_ui::BranchDialog>,
+    delete_branch: Option<git_ui::DeleteBranch>,
     /// The Commit dialog, while open, and its message (kept while closed).
     commit: Option<git_ui::CommitDialog>,
     commit_message: String,
@@ -236,7 +237,8 @@ impl App {
             file_dialog: None,
             goto_line: None,
             git_job: None,
-            new_branch: None,
+            branch_dialog: None,
+            delete_branch: None,
             commit: None,
             commit_message: String::new(),
             reveal: None,
@@ -1056,7 +1058,8 @@ impl eframe::App for App {
         self.request_signature();
         self.project_search_modal(&ctx);
         self.file_dialog_modal(&ctx);
-        self.new_branch_modal(&ctx);
+        self.branch_dialog_modal(&ctx);
+        self.delete_branch_modal(&ctx);
         self.commit_modal(&ctx);
         self.dialogs(&ctx);
         self.maybe_screenshot(&ctx);

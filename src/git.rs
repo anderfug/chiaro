@@ -197,6 +197,24 @@ pub fn run_remote(root: &Path, args: &[&str]) -> Result<String, String> {
     finish(git, None)
 }
 
+/// The remote branches git knows of (`origin/dev`), as of the last fetch,
+/// without the `origin/HEAD` pointers.
+pub fn remote_branches(root: &Path) -> Vec<String> {
+    let args = [
+        "for-each-ref",
+        "--format=%(refname:lstrip=2)",
+        "refs/remotes",
+    ];
+    run(root, &args, None)
+        .map(|out| {
+            out.lines()
+                .filter(|l| !l.ends_with("/HEAD"))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// The repository's remotes (`origin`...).
 pub fn remotes(root: &Path) -> Vec<String> {
     run(root, &["remote"], None)
@@ -330,12 +348,15 @@ fn parse_log(out: &str) -> Vec<LogEntry> {
         .collect()
 }
 
+/// `Status::branch` on a detached HEAD.
+pub const DETACHED: &str = "HEAD (detached)";
+
 /// The `## ` header of `git status -b`: `main...origin/main [ahead 1,
 /// behind 2]`, `No commits yet on main`, `HEAD (no branch)`.
 fn parse_head(head: &str, status: &mut Status) {
     let head = head.strip_prefix("No commits yet on ").unwrap_or(head);
     if head.starts_with("HEAD (no branch)") {
-        status.branch = Some("HEAD (detached)".into());
+        status.branch = Some(DETACHED.into());
         return;
     }
     let (refs, counts) = head.split_once(" [").unwrap_or((head, ""));
@@ -768,6 +789,8 @@ mod tests {
         // Another clone: behind after a fetch, then a fast-forward pull.
         let to = b.to_str().unwrap();
         testutil::git(&dir, &["clone", "-q", remote.to_str().unwrap(), to]);
+        // A clone has origin/HEAD too; it's left out.
+        assert_eq!(remote_branches(&b), ["origin/main"]);
         commit(&a, "three");
         run_remote(&a, &["push"]).unwrap();
         run_remote(&b, &["fetch"]).unwrap();
