@@ -3,6 +3,7 @@
 use super::files_ui::TreeAction;
 use super::icons::{self, Icon};
 use super::*;
+use crate::git;
 
 impl App {
     pub(super) fn menu_bar(&mut self, ui: &mut egui::Ui) {
@@ -267,6 +268,10 @@ impl App {
                 Some(root) => ui.label(root.display().to_string()),
                 None => ui.weak("no project"),
             };
+            if let Some(branch) = self.project.as_ref().and_then(|p| p.git.branch.as_ref()) {
+                ui.separator();
+                ui.label(branch);
+            }
             ui.separator();
             ui.label(&self.lsp_status);
             if !self.status.is_empty() {
@@ -349,6 +354,8 @@ impl App {
             errors: &errors,
             filter: &project.filter,
             ignored: self.theme.ignored,
+            git: &project.git.files,
+            theme: &self.theme,
             reveal: reveal.as_deref(),
             cursor: cursor.as_deref(),
             scroll_to_cursor: std::mem::take(&mut self.tree_scroll),
@@ -805,6 +812,10 @@ struct Tree<'a> {
     filter: &'a Filter,
     /// Name colour of ignored items.
     ignored: egui::Color32,
+    /// Files by `git status`, named in `Theme::git_color` (before the
+    /// ignored and the selected colour, except untracked ignored ones).
+    git: &'a HashMap<PathBuf, git::FileStatus>,
+    theme: &'a Theme,
     /// Open the folders down to this path, and scroll to it.
     reveal: Option<&'a Path>,
     /// The keyboard cursor's row, while the tree has focus.
@@ -925,7 +936,15 @@ impl Tree<'_> {
     ) -> egui::Response {
         let visuals = ui.visuals().clone();
         let font = egui::TextStyle::Body.resolve(ui.style());
-        let text_color = if node.ignored {
+        // Files only. Untracked build output (in an ignored place) stays in
+        // the ignored colour.
+        let git = (!node.is_dir)
+            .then(|| self.git.get(&node.path))
+            .flatten()
+            .filter(|s| !(node.ignored && **s == git::FileStatus::Untracked));
+        let text_color = if let Some(&status) = git {
+            self.theme.git_color(status)
+        } else if node.ignored {
             self.ignored
         } else if selected {
             visuals.strong_text_color()
@@ -1013,6 +1032,8 @@ pub(super) struct Viewer<'a> {
     /// Dirty tabs whose close button was clicked: `App` saves, then closes.
     pub(super) close_requests: Vec<DocId>,
     pub(super) last_query: &'a mut String,
+    /// Files by `git status`, for the tab names' colours.
+    pub(super) git: Option<&'a HashMap<PathBuf, git::FileStatus>>,
 }
 
 impl TabViewer for Viewer<'_> {
@@ -1035,12 +1056,16 @@ impl TabViewer for Viewer<'_> {
                 }
                 let text = RichText::new(title);
                 // The viewer draws no diagnostics, so the tab doesn't either.
+                // Errors first, then the tree's git colour.
+                let git = self.git.and_then(|g| g.get(&doc.canonical));
                 if errors > 0 && doc.view.is_none() {
                     text.color(editor::severity_color(
                         crate::diagnostics::Severity::Error,
                         self.theme.dark,
                     ))
                     .into()
+                } else if let Some(&status) = git {
+                    text.color(self.theme.git_color(status)).into()
                 } else {
                     text.into()
                 }

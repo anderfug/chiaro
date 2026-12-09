@@ -63,8 +63,9 @@ src/
   navigation.rs    pure: NavPos, Back/Forward History, parse_location (definition reply)
   signature.rs     pure: parse signature help (UTF-16 label offsets → bytes, active param),
                    doxygen \brief summary + \param texts; Trigger
-  git.rs           head_text (the file in HEAD via the git CLI); pure: hunks (similar line
-                   diff), Hunk/Kind, old_text, revert
+  git.rs           git CLI: head_text (the file in HEAD), status (branch + FileStatus per
+                   file); pure: parse_status, hunks (similar line diff), Hunk/Kind, old_text,
+                   revert
   search.rs        pure text search: find_all, next_match, replace_all; search_project (no index),
                    replace in files on disk
   symbols.rs       names declared in the project's C/C++ files (tree-sitter); background scan
@@ -77,7 +78,7 @@ src/
   diagnostics.rs   Diagnostic, LineIndex (LSP UTF-16 ↔ byte), char/byte helpers
   document.rs      open file: text, dirty (hash), LSP version, layout cache, editor state
   project.rs       lazy file tree, notify watcher (files + `.git` activity), walker; Filter
-                   (config hidden/ignored)
+                   (config hidden/ignored); `Project::git` (git status)
   makedb.rs        `make -n` dry run → <root>/compile_commands.json; compilers_in_db()
   toolchain.rs     find clangd/cmake/make/arm-none-eabi-gcc (--version check), query-driver
                    globs, macOS login-shell env import
@@ -118,6 +119,7 @@ testproject/        the user's own projects for real-world checks (git-ignored; 
 | Go to definition (Ctrl+B), Back/Forward, read-only external files | ✅ verified on `testproject/pico2-blink` (`gpio_put` → pico-sdk `gpio.h`) |
 | Theme in `config.toml`, Open Recent, last project reopens, tabs and positions restored | ✅ |
 | Git: change marks against HEAD in the gutter (live), click one (or ⌘/Ctrl+Shift+D) for HEAD's lines with Revert/Copy | ✅ tests; marks seen in the real app, popup not yet tried by hand |
+| Git status colours on file tree and tab names (changed, added, untracked, conflict), branch in the status bar | ✅ checked in the real app (dark and light) |
 | Intel macOS build | ⏳ cfg-gated; not yet built on a real Mac |
 
 ## Roadmap
@@ -144,11 +146,10 @@ Grouped by theme; sizes: small = an afternoon, medium = a day or two, large = se
 - **Other refactors** (large): whatever clangd offers at the cursor (extract function/variable, inline, swap if branches, …) from a small menu (e.g. Alt+Enter), on top of quick fixes.
 
 ### Git
-Done: change marks in the gutter and the change popup (see Conventions > Git). The plumbing is the `git` CLI (not `gix`; avoid `git2`, since libgit2 complicates the macOS build), and the watcher reports `.git` activity (`Changes::git`).
+Done: change marks in the gutter and the change popup; status colours in the tree and tabs, and the branch in the status bar (see Conventions > Git). The plumbing is the `git` CLI (not `gix`; avoid `git2`, since libgit2 complicates the macOS build), and the watcher reports `.git` activity (`Changes::git`).
 
 Items:
-- **Status in the file tree + branch in the status bar** (small): modified blue, new/untracked green, deleted shown somehow; git-ignored items already get the ignored colour (`TreeNode::ignored`); folders tinted when something inside changed; the current branch in the status bar.
-  - `git status --porcelain=v1 -b` on startup, on save and on `.git` changes.
+- **Maybe:** folders tinted when something inside changed (the user chose files only for now); VS Code-style letter badges (M/A/U) after names, which would share the spot with the error dot.
 - **More around changes** (medium each): previous/next change navigation; blame on hover; a side-by-side diff of the current file. Inline phantom deleted lines were rejected: egui's `TextEdit` can't show rows that aren't in the text (a tall-row trick makes the cursor and selection N rows tall).
 - **Git operations panel** (large): changed files with stage/unstage and add to `.gitignore`; a commit message box with the staged list; push and pull; show, create, switch and merge branches.
   - Merge conflicts and push/pull errors (authentication, rejected pushes) are where the time goes.
@@ -314,6 +315,9 @@ Dev hooks for scripted checks:
 - **Hunks** (`Document::git_hunks`): `similar` line diff of the buffer against `git_base`, cached by `Document::edits`; adjacent delete + insert merge into one Modified hunk. Line ranges, and rows == lines (no wrap).
 - **Marks** (`paint_changes`): a 3 px bar at the gutter's right edge, green/blue (VS Code colours, `change_color`) along added/modified lines; for deleted lines a grey one (the file tree arrows' colour), half a row tall, centred on the boundary where they were. The diagnostic gutter hover box stops 8 px short of them.
 - **Change popup:** each mark is a click target (`ui.interact` after `TextEdit::show`, so it wins) named "Change at line N". It senses drags too: egui's hit test picks the top click and the top drag widget separately, and the `TextEdit` under it (click and drag) would otherwise move the cursor on the press. `ChangePopup` (egui temp data) lies over the lines below the change (its top on the row edge right below the change, or at a deletion's boundary; the same for every kind), with Revert and Copy on top and HEAD's lines (selectable) under them, lined up with the editor's text column (`CHANGE_TEXT_MARGIN` + the frame's margin and stroke) and rows: they're laid out with `highlight::layout_job` (the editor's font and row height), and the space between the buttons and the lines (`ChangePopup::pad`) is grown from where the first line landed last frame until it sits on a row edge (settles on the second frame); typing, scrolling, Esc or a click elsewhere closes it. A click on a mark leaves the editor focused (typing goes on): last frame's mark hit boxes (egui temp data, `change-marks`) count as popup area for `surrender_focus_on = Never`, like the other popups. Revert sets `Document::pending_revert`, applied next frame before `TextEdit` (one undo step).
+- **Status** (`git::status`): `git -C <root> --no-optional-locks status --porcelain=v1 -z -b --untracked-files=all`, paths joined to `rev-parse --show-toplevel` (the repo may be above the root). `--no-optional-locks` is required: a plain `git status` refreshes the index (`index.lock` → `index`), the watcher reports that as `.git` activity, which would run it again, forever. Synchronous (~2 ms) into `Project::git` on project open, on watcher `scanned || git` changes, after every save (`App::write_doc`: the watcher reports only creates, removes and renames, not writes) and after Replace in closed files. A repo above the root still refreshes on saves, not on commits (only a `.git` inside the root is watched).
+- **`FileStatus`** (`parse_status`): any `U`, `AA` or `DD` → Conflict; `??` → Untracked; other `D` → left out (deleted files aren't shown); `A` in X → Added; anything else (`M`, `R`, `T`, …) → Modified. Rename/copy entries are followed by the old path, skipped. Branch from the `## …` header (`main...origin/main` → `main`, `No commits yet on main` → `main`, detached → `HEAD (detached)`), shown after the root in the status bar.
+- **Colours** (`Theme::git_color`, IntelliJ's scheme): modified blue, added green, untracked red-brown, conflict the error red. File names only (folders aren't tinted). In the tree the git colour comes before the ignored and the selected colour, except untracked files in an ignored place, which keep the ignored colour (a build folder not in `.gitignore` would turn all red). Tab titles: clangd's error red first, then the git colour (by `Document::canonical`).
 - **Change popup keys:** ⌘/Ctrl+Shift+D (`SHOW_CHANGE`, also in the Edit menu) sets `Document::pending_change`; the editor opens the hunk on the cursor's line (for a deletion, the line below or above where it was) like a click. Only this open focuses Revert (`ChangePopup::focus`), so Enter/Space click it (egui's own); `button_keys` locks the arrows and Tab on the focused button (`set_focus_lock_filter`, else egui moves focus out of the popup) and moves between the buttons, wrapping. When the popup closes while one of its buttons had focus (Esc, the shortcut, Revert), the editor gets focus back unless something else took it, and, except after Revert, the selection saved at open (`ChangePopup::restore`, anchor and cursor): egui's unfocused `TextEdit` collapses a selection to its cursor.
 
 ### Build system / toolchain

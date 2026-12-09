@@ -1,8 +1,9 @@
 //! Changes against git's HEAD: the committed text comes from the `git` CLI,
 //! the line diff (`similar`) is computed in-process as you type.
 
+use std::collections::HashMap;
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::diagnostics::char_index;
@@ -26,6 +27,96 @@ pub fn head_text(path: &Path) -> Option<String> {
             .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
     };
     show(format!("HEAD:./{name}")).or_else(|| show(format!(":./{name}")).map(|_| String::new()))
+}
+
+/// A file's state in `git status` (deleted files aren't listed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FileStatus {
+    /// Tracked, changed against HEAD (staged or not).
+    Modified,
+    /// New and staged, not committed yet.
+    Added,
+    /// New, not added to git.
+    Untracked,
+    /// Unresolved merge conflict.
+    Conflict,
+}
+
+/// The current branch and the files with a [`FileStatus`].
+#[derive(Debug, Default, PartialEq)]
+pub struct Status {
+    pub branch: Option<String>,
+    /// By absolute path.
+    pub files: HashMap<PathBuf, FileStatus>,
+}
+
+/// `git status` of the repository `root` is in (empty outside one, or
+/// without git). `--no-optional-locks`: a plain `git status` refreshes the
+/// index (`index.lock`), which the watcher reports as git activity, which
+/// would run this again, forever.
+pub fn status(root: &Path) -> Status {
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .arg("--no-optional-locks")
+            .args(args)
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    // Paths are relative to the repository's top, which may be above `root`.
+    let Some(top) = git(&["rev-parse", "--show-toplevel"]) else {
+        return Status::default();
+    };
+    git(&[
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "-b",
+        "--untracked-files=all",
+    ])
+    .map(|out| parse_status(&out, Path::new(top.trim_end())))
+    .unwrap_or_default()
+}
+
+/// Parse `git status --porcelain=v1 -z -b`: a `## branch...upstream` header,
+/// then `XY path` entries (a rename or copy is followed by its old path).
+fn parse_status(out: &str, top: &Path) -> Status {
+    let mut status = Status::default();
+    let mut fields = out.split('\0');
+    while let Some(entry) = fields.next() {
+        if let Some(head) = entry.strip_prefix("## ") {
+            let name = head.strip_prefix("No commits yet on ").unwrap_or(head);
+            status.branch = Some(if name.starts_with("HEAD (no branch)") {
+                "HEAD (detached)".to_string()
+            } else {
+                name.split("...").next().unwrap_or(name).to_string()
+            });
+            continue;
+        }
+        let (Some(xy), Some(path)) = (entry.get(..2), entry.get(3..)) else {
+            continue;
+        };
+        if xy.starts_with(['R', 'C']) {
+            fields.next(); // the old path
+        }
+        let file = if xy.contains('U') || xy == "AA" || xy == "DD" {
+            FileStatus::Conflict
+        } else if xy == "??" {
+            FileStatus::Untracked
+        } else if xy.contains('D') {
+            continue;
+        } else if xy.starts_with('A') {
+            FileStatus::Added
+        } else {
+            FileStatus::Modified
+        };
+        status.files.insert(top.join(path), file);
+    }
+    status
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -171,6 +262,81 @@ mod tests {
         let e = revert("a\nB\nc\n", "a\nb\nc\n", &h(1..2, 1..2));
         assert_eq!((e.text.as_str(), e.cursor), ("a\nb\nc\n", (2, 2)));
         assert_eq!(old_text("a\nb\nc\n", &h(1..3, 1..1)), "b\nc\n");
+    }
+
+    #[test]
+    fn status_entries() {
+        use FileStatus::*;
+        let top = Path::new("/r");
+        let out = "## main...origin/main [ahead 1]\0 M a.c\0M  b.c\0MM c.c\0?? new/x.c\0\
+                   A  s.c\0AM t.c\0 D gone.c\0D  rm.c\0R  new.c\0old.c\0UU u.c\0AA aa.c\0\
+                   DU du.c\0";
+        let status = parse_status(out, top);
+        assert_eq!(status.branch.as_deref(), Some("main"));
+        let mut got: Vec<_> = status.files.into_iter().collect();
+        got.sort();
+        let want = [
+            ("/r/a.c", Modified),
+            ("/r/aa.c", Conflict),
+            ("/r/b.c", Modified),
+            ("/r/c.c", Modified),
+            ("/r/du.c", Conflict),
+            ("/r/new/x.c", Untracked),
+            ("/r/new.c", Modified),
+            ("/r/s.c", Added),
+            ("/r/t.c", Added),
+            ("/r/u.c", Conflict),
+        ];
+        let want: Vec<_> = want.iter().map(|(p, s)| (PathBuf::from(p), *s)).collect();
+        assert_eq!(got, want);
+        // Other headers; nothing at all.
+        let branch = |out: &str| parse_status(out, top).branch;
+        assert_eq!(branch("## dev\0").as_deref(), Some("dev"));
+        assert_eq!(
+            branch("## No commits yet on main\0").as_deref(),
+            Some("main")
+        );
+        assert_eq!(
+            branch("## HEAD (no branch)\0").as_deref(),
+            Some("HEAD (detached)")
+        );
+        assert_eq!(parse_status("", top), Status::default());
+    }
+
+    #[test]
+    fn status_from_git() {
+        let dir = TempDir::new("git-status");
+        let git = |args: &[&str]| testutil::git(&dir, args);
+        assert_eq!(status(&dir), Status::default(), "not a repository");
+        if !git(&["init", "-q", "-b", "trunk"]) {
+            return; // no git
+        }
+        let changed = dir.write("app/src/a.c", "int a;\n");
+        dir.write("app/src/same.c", "int s;\n");
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+        std::fs::write(&changed, "int b;\n").unwrap();
+        let staged = dir.write("app/src/staged.c", "int n;\n");
+        git(&["add", "app/src/staged.c"]);
+        let untracked = dir.write("app/new/u.c", "int u;\n");
+        // From the repository's top, and from a project inside it.
+        let top = std::fs::canonicalize(&*dir).unwrap();
+        let abs = |p: &Path| top.join(p.strip_prefix(&*dir).unwrap());
+        for root in [top.clone(), top.join("app")] {
+            let status = status(&root);
+            assert_eq!(status.branch.as_deref(), Some("trunk"));
+            let mut got: Vec<_> = status.files.into_iter().collect();
+            got.sort();
+            assert_eq!(
+                got,
+                [
+                    (abs(&untracked), FileStatus::Untracked),
+                    (abs(&changed), FileStatus::Modified),
+                    (abs(&staged), FileStatus::Added),
+                ],
+                "from {root:?}"
+            );
+        }
     }
 
     #[test]

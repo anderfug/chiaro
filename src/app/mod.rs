@@ -558,6 +558,14 @@ impl App {
         active_tab(&mut self.dock)
     }
 
+    /// Re-run `git status` for the tree and tabs. The watcher reports only
+    /// created, removed and renamed files, so writes call this themselves.
+    fn read_git_status(&mut self) {
+        if let Some(project) = self.project.as_mut() {
+            project.read_git_status();
+        }
+    }
+
     fn save_doc(&mut self, id: DocId) -> bool {
         self.write_doc(id, true)
     }
@@ -590,6 +598,7 @@ impl App {
                     self.log_line("Makefile saved; regenerating compile_commands.json");
                     self.run_configure();
                 }
+                self.read_git_status();
                 true
             }
             Err(e) => {
@@ -900,6 +909,11 @@ impl eframe::App for App {
         if changes.git {
             self.docs.values_mut().for_each(Document::read_git_base);
         }
+        // New, renamed or deleted files (not build output), and commits,
+        // `git add`, checkouts... (saves: `write_doc`)
+        if changes.scanned || changes.git {
+            self.read_git_status();
+        }
         self.flush_changes();
         self.release_held_diagnostics();
         self.shortcuts(&ctx);
@@ -960,6 +974,7 @@ impl eframe::App for App {
                     closed: Vec::new(),
                     close_requests: Vec::new(),
                     last_query: &mut self.last_query,
+                    git: self.project.as_ref().map(|p| &p.git.files),
                 };
                 // The editor fills the tab body: no margin, border or rounding.
                 let mut style = egui_dock::Style::from_egui(ui.style());

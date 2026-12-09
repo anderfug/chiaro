@@ -176,6 +176,9 @@ pub struct Project {
     pub root: PathBuf,
     pub tree: TreeNode,
     pub filter: Filter,
+    /// `git status`: the branch, and files for the tree's and tabs' name
+    /// colours.
+    pub git: crate::git::Status,
     _watcher: Option<notify::RecommendedWatcher>,
     changes: Receiver<Change>,
 }
@@ -240,12 +243,18 @@ impl Project {
         .map_err(|e| log::warn!("file watcher unavailable: {e}"))
         .ok();
         Self {
+            git: crate::git::status(&root),
             root,
             tree,
             filter,
             _watcher: watcher,
             changes: rx,
         }
+    }
+
+    /// Re-run `git status` (after saves and git activity).
+    pub fn read_git_status(&mut self) {
+        self.git = crate::git::status(&self.root);
     }
 
     /// Re-read the tree if the watcher reported file changes.

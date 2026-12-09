@@ -292,6 +292,7 @@ impl App {
                         {
                             self.status = format!("replace failed: {e}");
                         }
+                        self.read_git_status();
                     }
                 }
                 self.start_project_search();
@@ -336,6 +337,7 @@ impl App {
                     search::count(changed, "file")
                 );
                 self.scan_symbols();
+                self.read_git_status();
                 self.start_project_search();
             }
             Action::Close => self.project_search = None,

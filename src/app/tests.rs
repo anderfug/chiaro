@@ -441,6 +441,60 @@ fn changes_against_head_show_and_revert() {
 }
 
 #[test]
+fn git_status_follows_saves_and_git() {
+    use git::FileStatus::*;
+    let dir = project("git-status-app", &[("src/a.c", "int a;\n")]);
+    if !testutil::git(&dir, &["init", "-q", "-b", "trunk"]) {
+        return; // no git
+    }
+    testutil::git(&dir, &["add", "."]);
+    testutil::git(&dir, &["commit", "-q", "-m", "init"]);
+    dir.write("src/a.c", "int b;\n");
+    dir.write("src/staged.c", "int s;\n");
+    testutil::git(&dir, &["add", "src/staged.c"]);
+    dir.write("src/u.c", "int u;\n");
+    let mut harness = app_on(&dir, &["src/a.c"]);
+    let top = std::fs::canonicalize(&*dir).unwrap();
+    let status_of = move |h: &Harness<'_, App>, rel: &str| {
+        h.state()
+            .project
+            .as_ref()
+            .unwrap()
+            .git
+            .files
+            .get(&top.join(rel))
+            .copied()
+    };
+    assert_eq!(status_of(&harness, "src/a.c"), Some(Modified));
+    assert_eq!(status_of(&harness, "src/staged.c"), Some(Added));
+    assert_eq!(status_of(&harness, "src/u.c"), Some(Untracked));
+    assert_eq!(status_of(&harness, "src/main.c"), None, "unchanged");
+    assert!(
+        harness.query_by_label("trunk").is_some(),
+        "branch in the status bar"
+    );
+
+    // `git add` and a commit in the terminal (the watcher sees `.git`).
+    testutil::git(&dir, &["add", "src/u.c"]);
+    assert!(step_until(&mut harness, 10, |h| status_of(h, "src/u.c") == Some(Added)));
+    testutil::git(&dir, &["commit", "-q", "-am", "second"]);
+    assert!(step_until(&mut harness, 10, |h| h
+        .state()
+        .project
+        .as_ref()
+        .unwrap()
+        .git
+        .files
+        .is_empty()));
+    // A save marks the file changed again (the watcher doesn't report
+    // writes; the save itself re-reads the status).
+    set_text(&mut harness, "int c;\n");
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::S);
+    assert!(step_until(&mut harness, 10, |h| status_of(h, "src/a.c")
+        == Some(Modified)));
+}
+
+#[test]
 fn smart_indent_and_reindent() {
     let dir = project("indent", &[("src/demo.c", "")]);
     let mut harness = app_on(&dir, &["src/demo.c"]);
