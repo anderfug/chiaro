@@ -59,7 +59,7 @@ src/
                    line index, selection, copy
   editor/popups.rs diagnostic popup, completion list, parameter hint
   completion.rs    pure: parse clangd completion replies, project-first ranking, fuzzy
-                   refilter, accept (`()` for functions), ghost suffix; Session/Trigger
+                   refilter, accept (`()` for functions, cursor after it without params), ghost suffix; Session/Trigger
   navigation.rs    pure: NavPos, Back/Forward History, parse_location (definition reply)
   signature.rs     pure: parse signature help (UTF-16 label offsets → bytes, active param),
                    doxygen \brief summary + \param texts; Trigger
@@ -109,7 +109,7 @@ testproject/        the user's own projects for real-world checks (git-ignored; 
 | clangd: diagnostics (squiggles, gutter dots, selectable popup), include-error tint, held new diagnostics | ✅ verified with clangd 21 + pico-sdk + arm-none-eabi-gcc 14 |
 | CMake configure banner; Makefile → compile database (regenerated on Makefile save) | ✅ verified on a real Makefile project |
 | Smart indentation, `{`+Enter auto-close, Backspace in indentation goes to the previous tab stop, reindent (⌘/Ctrl+L), toggle comment (⌘/Ctrl+/), matching brackets (bold, faint box) | ✅ |
-| Completion: ghost text + list, Tab accepts, Ctrl+Space, `.`/`->`/`#include` paths; project symbols first | ✅ verified on `testproject/pico2-blink` |
+| Completion: ghost text + list, Tab or Enter accepts, Ctrl+Space, `.`/`->`/`#include` paths; project symbols first | ✅ verified on `testproject/pico2-blink` |
 | C++: highlighting, symbol scan, clangd, New File types, `public:` reindent | ✅ |
 | Signature help: parameter hint popup with doxygen docs | ✅ verified on `testproject/pico2-blink` |
 | Go to definition (Ctrl+B), Back/Forward, read-only external files | ✅ verified on `testproject/pico2-blink` (`gpio_put` → pico-sdk `gpio.h`) |

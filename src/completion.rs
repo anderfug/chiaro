@@ -73,6 +73,17 @@ pub struct Item {
     pub detail: String,
 }
 
+impl Item {
+    /// A function without parameters: its label's parentheses hold nothing
+    /// (or `void`), like `stdio_init_all()`.
+    pub fn no_params(&self) -> bool {
+        let (Some(open), Some(close)) = (self.label.find('('), self.label.rfind(')')) else {
+            return false;
+        };
+        open < close && matches!(self.label[open + 1..close].trim(), "" | "void")
+    }
+}
+
 /// A completion list attached to a document while the user types a word.
 #[derive(Clone, Debug, Default)]
 pub struct Session {
@@ -260,7 +271,8 @@ fn adds_parens(text: &str, end_byte: usize, item: &Item) -> bool {
 }
 
 /// Replace `start..cursor` and the rest of the identifier under the cursor
-/// with `item`. Functions get `()` with the cursor inside.
+/// with `item`. Functions get `()` with the cursor inside, or after it when
+/// they take no parameters.
 pub fn accept(text: &str, start: usize, cursor: usize, item: &Item) -> Edit {
     let a = byte_index(text, start.min(cursor));
     let mut b = ident_end(text, byte_index(text, cursor));
@@ -281,8 +293,11 @@ pub fn accept(text: &str, start: usize, cursor: usize, item: &Item) -> Edit {
     if parens {
         out.push('(');
     }
+    if parens && item.no_params() {
+        out.push(')');
+    }
     let cursor = char_index(&out, out.len());
-    if parens {
+    if parens && !item.no_params() {
         out.push(')');
     }
     out.push_str(&text[b..]);
@@ -419,6 +434,19 @@ mod tests {
             render(&accept("gpio_pxyz = 1", 0, 6, &func("gpio_put"))),
             "gpio_put(|) = 1"
         );
+        // No parameters: `name()|`.
+        for label in ["stdio_init_all()", "stdio_init_all(void)"] {
+            let none = Item {
+                label: label.into(),
+                ..func("stdio_init_all")
+            };
+            assert!(none.no_params());
+            assert_eq!(
+                render(&accept("stdio_in;", 0, 8, &none)),
+                "stdio_init_all()|;"
+            );
+        }
+        assert!(!func("gpio_put").no_params());
         // Not a function: just the name.
         let ty = Item {
             kind: Kind::Type,

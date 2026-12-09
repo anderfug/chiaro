@@ -790,7 +790,7 @@ fn handle_completion_keys(
                 return true;
             }
             match key {
-                Key::Tab => accept |= *pressed,
+                Key::Tab | Key::Enter => accept |= *pressed,
                 Key::ArrowDown => down += usize::from(*pressed),
                 Key::ArrowUp => up += usize::from(*pressed),
                 Key::Escape => close |= *pressed,

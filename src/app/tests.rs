@@ -523,8 +523,12 @@ fn switching_project_saves_first() {
 
 #[test]
 fn completion_suggests_and_tab_accepts() {
-    let demo = "#include \"util.h\"\n\nint main(void) {\n  ";
-    let Some((_dir, mut harness)) = clangd_app("complete", &[("src/demo.c", demo)]) else {
+    let demo = "#include \"util.h\"\n#include \"ticks.h\"\n\nint main(void) {\n  ";
+    let files = [
+        ("src/demo.c", demo),
+        ("src/ticks.h", "int ticks_now(void);\n"),
+    ];
+    let Some((_dir, mut harness)) = clangd_app("complete", &files) else {
         return;
     };
     type_text(&mut harness, "clamp_");
@@ -570,6 +574,24 @@ fn completion_suggests_and_tab_accepts() {
         text(&harness).ends_with("  clamp_i32();\n  clamp "),
         "{:?}",
         text(&harness)
+    );
+
+    // Enter accepts too; a function without parameters gets `()` with the
+    // cursor after it.
+    harness.key_press(Key::Enter);
+    type_text(&mut harness, "ticks_");
+    assert!(step_until(&mut harness, 20, |h| suggests(
+        h.state(),
+        "ticks_now"
+    )));
+    harness.run_steps(2);
+    press(&mut harness, Key::Enter);
+    let doc = the_doc(harness.state());
+    assert!(doc.text.ends_with("\n  ticks_now()"), "{:?}", doc.text);
+    assert_eq!(
+        doc.cursor_char,
+        doc.text.chars().count(),
+        "cursor after `()`"
     );
 }
 
