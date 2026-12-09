@@ -271,8 +271,9 @@ pub fn show(
             {
                 doc.jump = Some(j);
             }
-            // Matching brackets: both drawn bold over the text (Hack Bold has
-            // the same advance), so the layout cache is untouched.
+            // Matching brackets: a faint box and the bracket again in bold over
+            // the text (Hack Bold has the same advance), so the layout cache
+            // is untouched.
             if output.response.response.has_focus()
                 && output.cursor_range.is_some_and(|r| r.is_empty())
                 && let Some((a, b)) = indent::matching_bracket(&doc.text, byte_index(&doc.text, cursor))
@@ -282,10 +283,20 @@ pub fn show(
                     theme.font.size,
                     egui::FontFamily::Name(highlight::BOLD_FAMILY.into()),
                 );
+                let box_color = if theme.dark {
+                    Color32::from_white_alpha(0x28)
+                } else {
+                    Color32::from_black_alpha(0x18)
+                };
                 for at in [a, b] {
-                    let rect = galley
-                        .pos_from_cursor(CCursor::new(char_index(&doc.text, at)))
-                        .translate(origin.to_vec2());
+                    let pos = |byte| {
+                        galley
+                            .pos_from_cursor(CCursor::new(char_index(&doc.text, byte)))
+                            .translate(origin.to_vec2())
+                    };
+                    let rect = pos(at);
+                    let right = pos(at + 1).left();
+                    painter.rect_filled(rect.with_max_x(right).shrink2(Vec2::new(0.0, 1.0)), 2.0, box_color);
                     painter.text(
                         rect.left_center(),
                         Align2::LEFT_CENTER,
