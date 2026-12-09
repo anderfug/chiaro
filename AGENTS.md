@@ -108,7 +108,7 @@ testproject/        the user's own projects for real-world checks (git-ignored; 
 | tree-sitter highlighting, line-number gutter, dark/light theme | ✅ |
 | clangd: diagnostics (squiggles, gutter dots, selectable popup), include-error tint, held new diagnostics | ✅ verified with clangd 21 + pico-sdk + arm-none-eabi-gcc 14 |
 | CMake configure banner; Makefile → compile database (regenerated on Makefile save) | ✅ verified on a real Makefile project |
-| Smart indentation, `{`+Enter auto-close, Backspace at the block indent removes the blank line, reindent (⌘/Ctrl+L), toggle comment (⌘/Ctrl+/) | ✅ |
+| Smart indentation, `{`+Enter auto-close, Backspace in indentation goes to the previous tab stop, reindent (⌘/Ctrl+L), toggle comment (⌘/Ctrl+/) | ✅ |
 | Completion: ghost text + list, Tab accepts, Ctrl+Space, `.`/`->`/`#include` paths; project symbols first | ✅ verified on `testproject/pico2-blink` |
 | C++: highlighting, symbol scan, clangd, New File types, `public:` reindent | ✅ |
 | Signature help: parameter hint popup with doxygen docs | ✅ verified on `testproject/pico2-blink` |
@@ -292,7 +292,7 @@ Dev hooks for scripted checks:
 - Keep `reindent(reindent(x)) == reindent(x)`.
 - **Auto-close on Enter** adds `}` only when the `{` ends the line, is a code brace (per `scan`), and the file's brace balance is > 0.
 - `close_brace` steps over a lone `}` on the next line when the balance is ≤ 0, so a habitual `}` isn't doubled.
-- **Backspace** (`indent::backspace`) on a blank line whose whitespace before the cursor is exactly what Enter would give there (the previous non-blank line's indent, one level more after `{`) removes the whitespace and the line break, so Enter + Backspace undoes the Enter. Anything else is egui's ordinary Backspace: the editor only takes the key when the rule applies, and only as the frame's first input (it's decided on the frame's starting text).
+- **Backspace** (`indent::backspace`) with only spaces before the cursor deletes back to the previous tab stop (one level, the mirror of Tab). Anything else (column 0, a selection, text or a tab before the cursor) is egui's ordinary Backspace: the editor only takes the key when the rule applies, and only as the frame's first input (it's decided on the frame's starting text).
 
 ### Config, history, theme
 - **Theme:**
