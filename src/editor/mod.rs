@@ -271,6 +271,30 @@ pub fn show(
             {
                 doc.jump = Some(j);
             }
+            // Matching brackets: both drawn bold over the text (Hack Bold has
+            // the same advance), so the layout cache is untouched.
+            if output.response.response.has_focus()
+                && output.cursor_range.is_some_and(|r| r.is_empty())
+                && let Some((a, b)) = indent::matching_bracket(&doc.text, byte_index(&doc.text, cursor))
+            {
+                let painter = ui.painter_at(output.text_clip_rect.intersect(ui.clip_rect()));
+                let bold = egui::FontId::new(
+                    theme.font.size,
+                    egui::FontFamily::Name(highlight::BOLD_FAMILY.into()),
+                );
+                for at in [a, b] {
+                    let rect = galley
+                        .pos_from_cursor(CCursor::new(char_index(&doc.text, at)))
+                        .translate(origin.to_vec2());
+                    painter.text(
+                        rect.left_center(),
+                        Align2::LEFT_CENTER,
+                        &doc.text[at..=at],
+                        bold.clone(),
+                        theme.color(highlight::Kind::Delimiter),
+                    );
+                }
+            }
             let cursor_in_view = output
                 .text_clip_rect
                 .intersect(ui.clip_rect())

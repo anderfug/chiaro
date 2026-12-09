@@ -375,6 +375,8 @@ struct Scan {
     /// Code braces `{`/`}` with their byte positions (not in strings,
     /// comments or preprocessor lines).
     braces: Vec<(usize, char)>,
+    /// Every `()[]{}` outside strings and comments (preprocessor lines too).
+    brackets: Vec<(usize, u8)>,
 }
 
 struct Brace {
@@ -393,6 +395,7 @@ fn scan(text: &str) -> Scan {
     }
     let mut lines = Vec::new();
     let mut braces = Vec::new();
+    let mut brackets = Vec::new();
     let mut stack: Vec<Brace> = Vec::new();
     let mut paren = 0usize;
     let mut st = St::Code;
@@ -465,6 +468,9 @@ fn scan(text: &str) -> Scan {
                         if !c.is_ascii_whitespace() {
                             last_sig = Some(c as char);
                         }
+                        if b"()[]{}".contains(&c) {
+                            brackets.push((start + i, c));
+                        }
                         if !preproc {
                             match c {
                                 b'{' => {
@@ -529,7 +535,59 @@ fn scan(text: &str) -> Scan {
         preproc_cont = preproc && line.trim_end().ends_with('\\');
         lines[info_index].last_sig = last_sig;
     }
-    Scan { lines, braces }
+    Scan {
+        lines,
+        braces,
+        brackets,
+    }
+}
+
+/// The bracket right before the cursor (else right after it) and its match,
+/// as byte positions, skipping strings and comments. `None` when there's no
+/// bracket there, or no match (unbalanced or crossed with another kind).
+pub fn matching_bracket(text: &str, cursor: usize) -> Option<(usize, usize)> {
+    let is_bracket = |b: Option<&u8>| b.is_some_and(|b| b"()[]{}".contains(b));
+    let bytes = text.as_bytes();
+    let before = cursor > 0 && is_bracket(bytes.get(cursor - 1));
+    if !before && !is_bracket(bytes.get(cursor)) {
+        return None;
+    }
+    let brackets = scan(text).brackets;
+    let at = |pos| brackets.iter().position(|&(p, _)| p == pos);
+    let i = before
+        .then(|| at(cursor - 1))
+        .flatten()
+        .or_else(|| at(cursor))?;
+    let partner = |c: u8| match c {
+        b'(' => b')',
+        b'[' => b']',
+        b'{' => b'}',
+        b')' => b'(',
+        b']' => b'[',
+        _ => b'{',
+    };
+    let (pos, c) = brackets[i];
+    let opens = b"([{".contains(&c);
+    let rest: Box<dyn Iterator<Item = &(usize, u8)>> = if opens {
+        Box::new(brackets[i + 1..].iter())
+    } else {
+        Box::new(brackets[..i].iter().rev())
+    };
+    // Brackets facing the same way as `c` nest; the first unmatched one
+    // facing back is the match if it's the right kind.
+    let mut stack = Vec::new();
+    for &(p, b) in rest {
+        if b"([{".contains(&b) == opens {
+            stack.push(b);
+        } else if let Some(top) = stack.pop() {
+            if partner(top) != b {
+                return None;
+            }
+        } else {
+            return (b == partner(c)).then_some((pos, p));
+        }
+    }
+    None
 }
 
 fn first_word(line: &str) -> &str {
@@ -743,6 +801,28 @@ mod tests {
         assert_eq!(bs("  a |"), None);
         assert_eq!(bs("\t|"), None);
         assert_eq!(bs("[    ]"), None);
+    }
+
+    #[test]
+    fn matching_brackets() {
+        let m = |marked: &str| {
+            let at = marked.find('|').unwrap();
+            let text = marked.replace('|', "");
+            matching_bracket(&text, at)
+        };
+        // Before the cursor wins; then after it.
+        assert_eq!(m("f(a)|"), Some((3, 1)));
+        assert_eq!(m("f|(a)"), Some((1, 3)));
+        assert_eq!(m("f(|)"), Some((1, 2)));
+        // Nesting, mixed kinds, strings and comments skipped.
+        assert_eq!(m("{ a[(1)] |}"), Some((9, 0)));
+        assert_eq!(m("|( \")\" /* ) */ ')' )"), Some((0, 18)));
+        assert_eq!(m("#define M(x) ((x)|)"), Some((16, 14)));
+        // No match: unbalanced, crossed, inside a string, not a bracket.
+        assert_eq!(m("f(|"), None);
+        assert_eq!(m("([)|]"), None);
+        assert_eq!(m("\"(|\" )"), None);
+        assert_eq!(m("a|b"), None);
     }
 
     #[test]
