@@ -290,7 +290,9 @@ fn parse_status(out: &str, top: &Path) -> Status {
         let (Some(x), Some(y), Some(path)) = (xy.next(), xy.next(), entry.get(3..)) else {
             continue;
         };
-        let from = matches!(x, 'R' | 'C')
+        // A rename or copy, staged (X) or not (Y, after `git add -N`), is
+        // followed by its old path.
+        let from = (matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C'))
             .then(|| fields.next())
             .flatten()
             .map(|old| top.join(old));
@@ -419,6 +421,10 @@ pub fn rollback(root: &Path, change: &Change) -> Result<String, String> {
         run(root, &args, None)
     };
     match &change.from {
+        // A copy's source stays as it is.
+        Some(_) if change.x == 'C' || change.y == 'C' => {
+            run(root, &["rm", "-q", "-f", "--", path], None)
+        }
         Some(from) => {
             restore(from.to_str().unwrap_or_default())?;
             run(root, &["rm", "-q", "-f", "--", path], None)
@@ -579,7 +585,7 @@ mod tests {
         let top = Path::new("/r");
         let out = "## main...origin/main [ahead 1]\0 M a.c\0M  b.c\0MM c.c\0?? new/x.c\0\
                    A  s.c\0AM t.c\0 D gone.c\0D  rm.c\0R  new.c\0old.c\0UU u.c\0AA aa.c\0\
-                   DU du.c\0";
+                   DU du.c\0 R wt.c\0wt-old.c\0";
         let status = parse_status(out, top);
         assert_eq!(status.branch.as_deref(), Some("main"));
         assert_eq!(status.top, top);
@@ -608,7 +614,13 @@ mod tests {
                 ("u.c", false, "conflict"),
                 ("aa.c", false, "conflict"),
                 ("du.c", false, "conflict"),
+                // A rename in the work tree (after `git add -N`).
+                ("wt.c", false, "renamed"),
             ]
+        );
+        assert_eq!(
+            status.changes[12].from.as_deref(),
+            Some(Path::new("/r/wt-old.c"))
         );
         assert_eq!(
             status.changes[8].from.as_deref(),
@@ -627,6 +639,7 @@ mod tests {
             ("/r/s.c", Added),
             ("/r/t.c", Added),
             ("/r/u.c", Conflict),
+            ("/r/wt.c", Modified),
         ];
         let want: Vec<_> = want.iter().map(|(p, s)| (PathBuf::from(p), *s)).collect();
         assert_eq!(got, want);
@@ -781,6 +794,29 @@ mod tests {
         assert_eq!(read("new.c").as_deref(), Some("new"), "kept, untracked");
         let left: Vec<_> = status(&dir).changes.iter().map(|c| c.x).collect();
         assert_eq!(left, ['?']);
+    }
+
+    #[test]
+    fn rollback_a_copy_keeps_its_source() {
+        let dir = TempDir::new("git-rollback-copy");
+        let git = |args: &[&str]| testutil::git(&dir, args);
+        if !git(&["init", "-q", "-b", "main"]) {
+            return; // no git
+        }
+        git(&["config", "status.renames", "copies"]);
+        dir.write("a.c", "int a;\nint b;\nint c;\nint d;\n");
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+        // (git looks for copies among the changed files: a.c is edited too.)
+        std::fs::copy(dir.join("a.c"), dir.join("b.c")).unwrap();
+        dir.write("a.c", "int a;\nint b;\nint c;\nint edited;\n");
+        git(&["add", "."]);
+        let changes = status(&dir).changes;
+        let copy = changes.iter().find(|c| c.x == 'C').expect("a copy");
+        rollback(&dir, copy).unwrap();
+        assert!(!dir.join("b.c").exists());
+        let a = std::fs::read_to_string(dir.join("a.c")).unwrap();
+        assert!(a.contains("edited"), "the source keeps its edits");
     }
 
     #[test]

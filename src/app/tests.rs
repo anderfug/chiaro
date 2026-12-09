@@ -494,6 +494,120 @@ fn git_status_follows_saves_and_git() {
         == Some(Modified)));
 }
 
+/// A repository in `dir` with everything committed on `main`; false
+/// without git.
+fn git_repo(dir: &Path) -> bool {
+    let git = |args: &[&str]| testutil::git(dir, args);
+    if !git(&["init", "-q", "-b", "main"]) {
+        return false;
+    }
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "init"]);
+    true
+}
+
+#[test]
+fn edits_never_overwrite_a_file_changed_on_disk() {
+    let dir = project("disk-conflict", &[("src/a.c", "int a;\n")]);
+    let mut harness = app_on(&dir, &["src/a.c"]);
+    let disk = || std::fs::read_to_string(dir.join("src/a.c")).unwrap();
+    // Another program (or git) writes the file while it has unsaved edits:
+    // autosave doesn't write over it, a dialog asks.
+    set_text(&mut harness, "int mine;\n");
+    dir.write("src/a.c", "int theirs;\n");
+    assert!(step_until(&mut harness, 10, |h| h
+        .query_by_label("Changed on disk")
+        .is_some()));
+    assert_eq!(disk(), "int theirs;\n");
+    harness.get_by_label("Load from disk").click();
+    harness.run_steps(2);
+    assert_eq!(the_doc(harness.state()).text, "int theirs;\n");
+    assert!(!the_doc(harness.state()).dirty);
+    assert!(harness.query_by_label("Changed on disk").is_none());
+    // Again, keeping the buffer this time.
+    set_text(&mut harness, "int mine;\n");
+    dir.write("src/a.c", "int theirs again;\n");
+    assert!(step_until(&mut harness, 10, |h| h
+        .query_by_label("Changed on disk")
+        .is_some()));
+    harness.get_by_label("Keep my version").click();
+    harness.run_steps(2);
+    assert_eq!(disk(), "int mine;\n");
+    assert!(!the_doc(harness.state()).dirty);
+}
+
+#[test]
+fn files_wait_for_a_running_git_command() {
+    let dir = project("git-wait", &[("src/a.c", "int a;\n")]);
+    if !git_repo(&dir) {
+        return;
+    }
+    let mut harness = app_on(&dir, &["src/a.c"]);
+    // While a git command runs (a pull, say), a file it deleted for a
+    // moment isn't taken for gone.
+    let (tx, rx) = std::sync::mpsc::channel();
+    harness.state_mut().git_job = Some((git_ui::GitJob::Pull, rx));
+    std::fs::remove_file(dir.join("src/a.c")).unwrap();
+    testutil::git(&dir, &["update-ref", "refs/heads/activity", "HEAD"]);
+    let later = Instant::now() + Duration::from_millis(1500);
+    while Instant::now() < later {
+        harness.step();
+    }
+    assert_eq!(harness.state().docs.len(), 1, "the tab stays open");
+    // git writes the new version and finishes: the tab shows it.
+    dir.write("src/a.c", "int pulled;\n");
+    tx.send(Ok(String::new())).unwrap();
+    assert!(step_until(&mut harness, 10, |h| the_doc(h.state()).text
+        == "int pulled;\n"));
+}
+
+#[test]
+fn files_turning_binary_or_big_reopen_in_the_viewer() {
+    let small = "x".repeat(100);
+    let dir = project(
+        "git-reopen",
+        &[("src/a.c", "int a;\n"), ("big.txt", &"b".repeat(3000))],
+    );
+    let git = |args: &[&str]| testutil::git(&dir, args);
+    if !git_repo(&dir) {
+        return;
+    }
+    git(&["switch", "-q", "-c", "other"]);
+    std::fs::write(dir.join("src/a.c"), b"\x7fELF\0\0binary").unwrap();
+    dir.write("big.txt", &"c".repeat(3000));
+    dir.write("small.txt", &small);
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "other"]);
+    git(&["switch", "-q", "main"]);
+    let mut cfg = Config::default();
+    cfg.big_file_mb = 0.001; // about 1 KB
+    let mut harness = app(
+        cfg,
+        History::in_memory(),
+        Some(&dir),
+        &["src/a.c", "big.txt"],
+    );
+    let doc = |h: &Harness<'_, App>, name: &str| {
+        let docs = &h.state().docs;
+        docs.values().find(|d| d.path.ends_with(name)).map(|d| {
+            (
+                d.view.is_some(),
+                d.placeholder.clone(),
+                d.text.chars().next(),
+            )
+        })
+    };
+    assert_eq!(doc(&harness, "big.txt"), Some((true, None, Some('b'))));
+    git(&["switch", "-q", "other"]);
+    // a.c is binary now: the viewer's placeholder, not lossy text.
+    assert!(step_until(&mut harness, 10, |h| doc(h, "a.c").is_some_and(
+        |(view, p, _)| view && p.is_some_and(|p| p.starts_with("binary"))
+    )));
+    // The big file (in the viewer) shows the new version.
+    assert!(step_until(&mut harness, 10, |h| doc(h, "big.txt")
+        .is_some_and(|(_, _, c)| c == Some('c'))));
+}
+
 #[test]
 fn branch_switch_in_the_terminal_reloads_open_files() {
     let dir = project("git-reload", &[("src/a.c", "int main_a;\n")]);
@@ -568,13 +682,73 @@ fn commit_dialog_rolls_back_a_file() {
 }
 
 #[test]
+fn commit_takes_latest_edits_with_a_staged_deletion() {
+    let dir = project(
+        "git-commit-latest",
+        &[("src/a.c", "int a;\n"), ("src/b.c", "int b;\n")],
+    );
+    let git = |args: &[&str]| testutil::git(&dir, args);
+    if !git_repo(&dir) {
+        return;
+    }
+    git(&["config", "user.name", "t"]);
+    git(&["config", "user.email", "t@t"]);
+    git(&["rm", "-q", "src/b.c"]);
+    dir.write("src/a.c", "int staged;\n");
+    git(&["add", "src/a.c"]);
+    dir.write("src/a.c", "int latest;\n"); // edited after staging
+    let mut harness = app_on(&dir, &[]);
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::K);
+    harness.run_steps(2);
+    harness.get_by_role(Role::MultilineTextInput).focus();
+    harness.run_steps(1);
+    harness
+        .get_by_role(Role::MultilineTextInput)
+        .type_text("both");
+    harness.run_steps(1);
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::Enter);
+    assert!(step_until(&mut harness, 10, |h| h
+        .state()
+        .git_job
+        .is_none()
+        && h.state().commit.is_none()));
+    let committed = git::run(&dir, &["show", "HEAD:src/a.c"], None).unwrap();
+    assert_eq!(committed, "int latest;");
+    assert!(git::run(&dir, &["show", "HEAD:src/b.c"], None).is_err());
+}
+
+#[test]
+fn commit_dialog_waits_for_a_running_git_command() {
+    let dir = project("git-commit-busy", &[("src/a.c", "int a;\n")]);
+    if !git_repo(&dir) {
+        return;
+    }
+    dir.write("src/a.c", "int edited;\n");
+    let mut harness = app_on(&dir, &[]);
+    let (_tx, rx) = std::sync::mpsc::channel();
+    harness.state_mut().git_job = Some((git_ui::GitJob::Pull, rx));
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::K);
+    harness.run_steps(4);
+    harness.get_by_label_contains("src/a.c").click();
+    harness.run_steps(2);
+    let changes = &harness.state().project.as_ref().unwrap().git.changes;
+    assert!(!changes[0].staged(), "no staging while git runs");
+}
+
+#[test]
 fn status_message_expires() {
     let dir = project("status-expires", &[("src/a.c", "int a;\n")]);
     let mut harness = app_on(&dir, &[]);
-    harness.state_mut().status = "hello".into();
+    harness.state_mut().set_status("hello");
     harness.run_steps(1);
     assert!(harness.query_by_label("hello").is_some());
-    harness.state_mut().status_since.1 -= STATUS_TIMEOUT;
+    // Set again near the end of its time: it stays another full timeout.
+    harness.state_mut().status_since -= STATUS_TIMEOUT - Duration::from_millis(500);
+    harness.state_mut().set_status("hello");
+    std::thread::sleep(Duration::from_millis(600));
+    harness.run_steps(1);
+    assert!(harness.query_by_label("hello").is_some(), "timer restarted");
+    harness.state_mut().status_since -= STATUS_TIMEOUT;
     harness.run_steps(2);
     assert!(harness.query_by_label("hello").is_none());
     assert!(harness.state().status.is_empty());

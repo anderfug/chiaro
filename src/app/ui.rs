@@ -227,7 +227,7 @@ impl App {
                 if pref != before {
                     ui.ctx().set_theme(pref);
                     if let Err(e) = self.cfg.save_theme(pref.into()) {
-                        self.status = format!("cannot save theme: {e}");
+                        self.set_status(format!("cannot save theme: {e}"));
                     }
                 }
             });
@@ -276,13 +276,10 @@ impl App {
 
     /// Clear the status message `STATUS_TIMEOUT` after it was set.
     fn expire_status(&mut self, ctx: &egui::Context) {
-        if self.status != self.status_since.0 {
-            self.status_since = (self.status.clone(), std::time::Instant::now());
-        }
         if self.status.is_empty() {
             return;
         }
-        let age = self.status_since.1.elapsed();
+        let age = self.status_since.elapsed();
         if age >= STATUS_TIMEOUT {
             self.status.clear();
         } else {
@@ -528,6 +525,7 @@ impl App {
 
     pub(super) fn dialogs(&mut self, ctx: &egui::Context) {
         self.go_to_line_modal(ctx);
+        self.disk_conflict_modal(ctx);
         if let Some(id) = self.confirm_close {
             let name = self
                 .docs
@@ -699,6 +697,45 @@ enum Choice {
     Save,
     Discard,
     Cancel,
+}
+
+impl App {
+    /// A file changed on disk (git, another program) while it had unsaved
+    /// edits: load the disk's version, or keep the buffer's (and save it).
+    fn disk_conflict_modal(&mut self, ctx: &egui::Context) {
+        let Some(doc) = self.docs.values().find(|d| d.disk_conflict) else {
+            return;
+        };
+        let (id, name) = (doc.id, doc.file_name());
+        let what = if doc.path.exists() {
+            "changed on disk"
+        } else {
+            "was deleted on disk"
+        };
+        let (mut load, mut keep) = (false, false);
+        egui::Modal::new(egui::Id::unique("disk-conflict")).show(ctx, |ui| {
+            ui.heading("Changed on disk");
+            ui.label(format!(
+                "{name} {what} (by git or another program) while it had unsaved edits."
+            ));
+            ui.horizontal(|ui| {
+                load = ui.button("Load from disk").clicked();
+                keep = ui.button("Keep my version").clicked();
+            });
+        });
+        if load && let Some(doc) = self.docs.get_mut(&id) {
+            if doc.path.exists() {
+                // The disk's text, or the viewer for a now big or binary file.
+                doc.discard_edits();
+                self.reload_doc(id);
+            } else {
+                self.close_doc(id);
+            }
+        } else if keep && let Some(doc) = self.docs.get_mut(&id) {
+            doc.keep_mine();
+            self.save_doc(id);
+        }
+    }
 }
 
 /// The "Unsaved changes" modal; returns the button clicked this frame.

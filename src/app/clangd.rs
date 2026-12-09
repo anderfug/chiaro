@@ -143,7 +143,7 @@ impl App {
                     {
                         match result.as_ref().and_then(navigation::parse_location) {
                             Some((path, pos)) => self.go_to_definition(from, &path, pos),
-                            None => self.status = "No definition found".into(),
+                            None => self.set_status("No definition found"),
                         }
                     }
                 }
@@ -213,11 +213,11 @@ impl App {
         };
         let doc = self.docs.get_mut(&id).expect("found above");
         if doc.big {
-            self.status = "big files aren't sent to clangd".into();
+            self.set_status("big files aren't sent to clangd");
             return;
         }
         let Some(lsp) = self.lsp.as_mut().filter(|l| l.is_ready()) else {
-            self.status = "clangd is not ready".into();
+            self.set_status("clangd is not ready");
             return;
         };
         if self.definition_req.is_some() || !doc.is_c_like() {

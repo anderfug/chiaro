@@ -47,6 +47,10 @@ const AUTOSAVE: Duration = Duration::from_millis(1000);
 /// How long a status bar message stays (it's in the Output log too, when
 /// it matters).
 const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
+/// Open files are reloaded after git activity once `.git` has been quiet
+/// this long: git takes `index.lock` before it rewrites the work tree, and
+/// a file caught mid-checkout would look deleted or cut off.
+const GIT_SETTLE: Duration = Duration::from_millis(300);
 
 const SAVE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::S);
 const CLOSE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::W);
@@ -117,6 +121,8 @@ pub struct App {
     /// What the bottom panel shows.
     log_tab: LogTab,
     confirm_close: Option<DocId>,
+    /// When to reload open files after git activity (`GIT_SETTLE`).
+    git_settle: Option<std::time::Instant>,
     confirm_quit: bool,
     /// The last text searched for (find bars and project search).
     last_query: String,
@@ -155,8 +161,8 @@ pub struct App {
     history: History,
     /// The status bar's message, cleared `STATUS_TIMEOUT` after it was set.
     status: String,
-    /// The message the timeout runs for, and since when.
-    status_since: (String, std::time::Instant),
+    /// When `status` was last set (`set_status`).
+    status_since: std::time::Instant,
     /// Dev aid: `CHIARO_SCREENSHOT=out.ppm` saves a screenshot after
     /// `CHIARO_SCREENSHOT_DELAY_MS` (default 3000) and quits.
     screenshot: Option<(PathBuf, std::time::Instant, Duration)>,
@@ -236,6 +242,7 @@ impl App {
             show_log: false,
             log_tab: LogTab::Output,
             confirm_close: None,
+            git_settle: None,
             confirm_quit: false,
             last_query: String::new(),
             project_search: None,
@@ -256,7 +263,7 @@ impl App {
             allow_quit: false,
             history,
             status: String::new(),
-            status_since: (String::new(), std::time::Instant::now()),
+            status_since: std::time::Instant::now(),
             screenshot: std::env::var_os("CHIARO_SCREENSHOT").map(|p| {
                 let delay = std::env::var("CHIARO_SCREENSHOT_DELAY_MS")
                     .ok()
@@ -309,7 +316,7 @@ impl App {
     fn open_project(&mut self, root: PathBuf, restore: bool) {
         let root = std::fs::canonicalize(&root).unwrap_or(root);
         if !root.is_dir() {
-            self.status = format!("not a directory: {}", root.display());
+            self.set_status(format!("not a directory: {}", root.display()));
             return;
         }
         self.save_session();
@@ -454,7 +461,7 @@ impl App {
         };
         let spawned = std::env::current_exe().and_then(|exe| Command::new(exe).arg(&dir).spawn());
         if let Err(e) = spawned {
-            self.status = format!("cannot start a new window: {e}");
+            self.set_status(format!("cannot start a new window: {e}"));
         }
     }
 
@@ -518,7 +525,7 @@ impl App {
                 Some(id)
             }
             Err(e) => {
-                self.status = format!("cannot open {}: {e}", path.display());
+                self.set_status(format!("cannot open {}: {e}", path.display()));
                 None
             }
         }
@@ -602,11 +609,17 @@ impl App {
         let Some(doc) = self.docs.get_mut(&id) else {
             return false;
         };
+        // Never over a file that changed on disk since it was read: the
+        // user picks a version first.
+        if doc.changed_on_disk() {
+            doc.disk_conflict = true;
+            let name = doc.file_name();
+            self.set_status(format!("{name} changed on disk; not saved"));
+            return false;
+        }
         match doc.save() {
             Ok(()) => {
-                if announce {
-                    self.status = format!("saved {}", doc.path.display());
-                }
+                let saved = format!("saved {}", doc.path.display());
                 if doc.is_c_like()
                     && let Some(lsp) = self.lsp.as_mut()
                 {
@@ -624,11 +637,14 @@ impl App {
                     self.log_line("Makefile saved; regenerating compile_commands.json");
                     self.run_configure();
                 }
+                if announce {
+                    self.set_status(saved);
+                }
                 self.read_git_status();
                 true
             }
             Err(e) => {
-                self.status = format!("save failed: {e}");
+                self.set_status(format!("save failed: {e}"));
                 false
             }
         }
@@ -644,25 +660,80 @@ impl App {
         }
     }
 
-    /// Remove the tab and the document.
     /// After git activity: open files that changed on disk show the new
-    /// text, and tabs of files that are gone close (unedited ones only).
+    /// text, and tabs of files that are gone close. Edited ones ask
+    /// (`disk_conflict_modal`).
     fn reload_changed_docs(&mut self) {
-        let mut gone = Vec::new();
-        for doc in self.docs.values_mut() {
-            match doc.reload_from_disk() {
-                Reload::Gone => gone.push(doc.id),
-                Reload::Reloaded => {
-                    self.log.push(format!("reloaded {}", doc.path.display()));
-                }
-                Reload::Unchanged => {}
-            }
-        }
-        for id in gone {
-            self.close_doc(id);
+        let ids: Vec<DocId> = self.docs.keys().copied().collect();
+        for id in ids {
+            self.reload_doc(id);
         }
     }
 
+    /// Take `id`'s file from disk if it changed there (see
+    /// `Document::reload_from_disk`).
+    fn reload_doc(&mut self, id: DocId) {
+        let big_limit = self.cfg.big_limit();
+        let Some(doc) = self.docs.get_mut(&id) else {
+            return;
+        };
+        match doc.reload_from_disk(big_limit) {
+            Reload::Reloaded => {
+                let line = format!("reloaded {}", doc.path.display());
+                self.log_line(line);
+            }
+            Reload::Gone => self.close_doc(id),
+            Reload::Reopen => self.reopen_doc(id),
+            Reload::Unchanged | Reload::Conflict => {}
+        }
+    }
+
+    /// Close `id` and open its file again (the viewer or the editor, as
+    /// for any open), keeping which tab is active.
+    fn reopen_doc(&mut self, id: DocId) {
+        let Some(path) = self.docs.get(&id).map(|d| d.path.clone()) else {
+            return;
+        };
+        let active = self.active_doc();
+        self.close_doc(id);
+        let new = self.open_file(&path);
+        if active != Some(id)
+            && let Some(tab) = active.and_then(|a| self.dock.find_tab(&a))
+        {
+            let _ = self.dock.set_active_tab(tab);
+        }
+        self.log_line(format!("reopened {}", path.display()));
+        if new.is_none() {
+            self.log_line(format!("cannot reopen {}", path.display()));
+        }
+    }
+
+    /// Reload open files `GIT_SETTLE` after the last git activity, unless
+    /// Chiaro's own git command is still running (its end reloads them).
+    fn settle_git(&mut self) {
+        let Some(at) = self.git_settle else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        if self.git_job.is_some() {
+            return; // its end wakes us
+        }
+        if now < at {
+            self.ctx.request_repaint_after(at - now);
+            return;
+        }
+        self.git_settle = None;
+        self.reload_changed_docs();
+        self.docs.values_mut().for_each(Document::read_git_base);
+    }
+
+    /// Show `text` in the status bar for `STATUS_TIMEOUT`.
+    fn set_status(&mut self, text: impl Into<String>) {
+        self.status = text.into();
+        self.status_since = std::time::Instant::now();
+    }
+
+    /// Remove the tab and the document.
     fn close_doc(&mut self, id: DocId) {
         if let Some(tab) = self.dock.find_tab(&id) {
             self.dock.remove_tab(tab);
@@ -679,7 +750,7 @@ impl App {
         for doc in self
             .docs
             .values()
-            .filter(|d| d.dirty && !d.read_only() && !d.big)
+            .filter(|d| d.dirty && !d.read_only() && !d.big && !d.disk_conflict)
         {
             match AUTOSAVE.checked_sub(doc.last_edit.elapsed()) {
                 Some(left) if !left.is_zero() => wait = Some(wait.map_or(left, |w| w.min(left))),
@@ -964,12 +1035,12 @@ impl eframe::App for App {
             self.scan_symbols();
         }
         if changes.git {
-            self.reload_changed_docs();
-            self.docs.values_mut().for_each(Document::read_git_base);
+            self.git_settle = Some(std::time::Instant::now() + GIT_SETTLE);
             if let Some(project) = self.project.as_mut() {
                 project.read_git_log();
             }
         }
+        self.settle_git();
         // New, renamed or deleted files (not build output), and commits,
         // `git add`, checkouts... (saves: `write_doc`)
         if changes.scanned || changes.git {

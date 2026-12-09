@@ -309,7 +309,11 @@ impl App {
                 ui.weak("No changes.");
             } else {
                 let mut all = changes.iter().all(git::Change::staged);
-                if ui.checkbox(&mut all, "All files").changed() {
+                // Nothing changes the index while a git command runs.
+                if ui
+                    .add_enabled(idle, egui::Checkbox::new(&mut all, "All files"))
+                    .changed()
+                {
                     let to = if all { &mut stage } else { &mut unstage };
                     let flip = changes
                         .iter()
@@ -333,7 +337,7 @@ impl App {
                                 }
                                 let label = RichText::new(name).color(color);
                                 let box_ = ui.add_enabled(
-                                    !change.conflict(),
+                                    idle && !change.conflict(),
                                     egui::Checkbox::new(&mut staged, label),
                                 );
                                 if box_.changed() {
@@ -345,7 +349,7 @@ impl App {
                             // Right-click anywhere on the row.
                             row.response.container_context_menu(|ui| {
                                 // Untracked files have nothing to go back to.
-                                let can = !change.conflict() && change.x != '?';
+                                let can = idle && !change.conflict() && change.x != '?';
                                 let item = egui::Button::new("Rollback…");
                                 if ui.add_enabled(can, item).clicked() {
                                     rollback_asked = Some(change.clone());
@@ -386,6 +390,9 @@ impl App {
         if let Some(change) = &dialog.rollback {
             let name = show(&change.path);
             let what = match &change.from {
+                Some(_) if change.x == 'C' || change.y == 'C' => {
+                    format!("The copy {name} is removed.")
+                }
                 Some(from) => format!("{name} goes back to {}, as in the last commit.", show(from)),
                 None if change.x == 'A' => {
                     format!("{name} is unstaged; it stays on disk, untracked.")
@@ -422,8 +429,7 @@ impl App {
             self.read_git_status();
         }
         if commit {
-            dialog.error = None;
-            self.start_commit(&root);
+            dialog.error = self.start_commit(&root).err();
         }
         if !(cancel || modal.should_close()) {
             self.commit = Some(dialog);
@@ -434,7 +440,10 @@ impl App {
     /// so the rolled-back file's tab takes the old text.
     fn rollback(&mut self, root: &Path, change: &git::Change) {
         if !self.save_before_closing_all() {
-            self.status = format!("not rolling back: unsaved {}", self.unsaved_names());
+            self.set_status(format!(
+                "not rolling back: unsaved {}",
+                self.unsaved_names()
+            ));
             return;
         }
         let name = change
@@ -442,10 +451,11 @@ impl App {
             .file_name()
             .unwrap_or_default()
             .to_string_lossy();
-        self.status = match git::rollback(root, change) {
+        let status = match git::rollback(root, change) {
             Ok(_) => format!("rolled back {name}"),
             Err(e) => format!("git: {}", summary(&e)),
         };
+        self.set_status(status);
         let status = self.status.clone();
         self.log_line(status);
         self.after_git_change();
@@ -454,7 +464,10 @@ impl App {
     /// Commit what's staged, with `commit_message`. The staged files are
     /// staged again first, so edits made since (autosaved) go in too: a
     /// checked file is committed as it is now.
-    fn start_commit(&mut self, root: &Path) {
+    /// Only files still on disk: a staged deletion or a rename's old path
+    /// is in neither the index nor the work tree, and one such path fails
+    /// the whole `git add`. A failure stops the commit.
+    fn start_commit(&mut self, root: &Path) -> Result<(), String> {
         let staged: Vec<PathBuf> = self
             .project
             .as_ref()
@@ -462,20 +475,22 @@ impl App {
                 p.git
                     .changes
                     .iter()
-                    .filter(|c| c.staged())
-                    .flat_map(paths_of)
+                    .filter(|c| c.staged() && c.path.exists())
+                    .map(|c| c.path.clone())
                     .collect()
             })
             .unwrap_or_default();
-        if let Err(e) = git::stage(root, &staged) {
+        git::stage(root, &staged).map_err(|e| {
             self.log_line(format!("git add: {e}"));
-        }
+            e
+        })?;
         let message = self.commit_message.clone();
         self.start_git_job(
             GitJob::Commit,
             vec!["commit".into(), "-q".into(), "-F".into(), "-".into()],
             Some(message),
         );
+        Ok(())
     }
 
     /// `git init` in the project root.
@@ -486,9 +501,9 @@ impl App {
         match git::run(&root, &["init"], None) {
             Ok(out) => {
                 self.log_line(out);
-                self.status = "created a git repository".into();
+                self.set_status("created a git repository");
             }
-            Err(e) => self.status = format!("git init: {e}"),
+            Err(e) => self.set_status(format!("git init: {e}")),
         }
         self.after_git_change();
     }
@@ -541,7 +556,7 @@ impl App {
         if project.git.upstream.is_none() {
             let remotes = git::remotes(&root);
             let Some(remote) = remotes.iter().find(|r| *r == "origin").or(remotes.first()) else {
-                self.status = "no remote to push to (git remote add …)".into();
+                self.set_status("no remote to push to (git remote add …)");
                 return;
             };
             let branch = project.git.branch.clone().unwrap_or_default();
@@ -589,7 +604,7 @@ impl App {
     /// working tree (`doing`: for the message when a save fails).
     fn start_after_saving(&mut self, job: GitJob, args: Vec<String>, doing: &str) {
         if !self.save_before_closing_all() {
-            self.status = format!("not {doing}: unsaved {}", self.unsaved_names());
+            self.set_status(format!("not {doing}: unsaved {}", self.unsaved_names()));
             return;
         }
         self.start_git_job(job, args, None);
@@ -669,9 +684,9 @@ impl App {
                 if tracked {
                     let _ = git::run(root, &["branch", "--unset-upstream", new], None);
                 }
-                self.status = format!("renamed {old} to {new}");
+                self.set_status(format!("renamed {old} to {new}"));
             }
-            Err(e) => self.status = format!("git: {}", summary(&e)),
+            Err(e) => self.set_status(format!("git: {}", summary(&e))),
         }
         let status = self.status.clone();
         self.log_line(status);
@@ -722,10 +737,11 @@ impl App {
         if delete {
             self.delete_branch = None;
             // -D: unmerged commits were warned about above.
-            self.status = match git::run(&root, &["branch", "-D", &name], None) {
+            let status = match git::run(&root, &["branch", "-D", &name], None) {
                 Ok(_) => format!("deleted branch {name}"),
                 Err(e) => format!("git: {}", summary(&e)),
             };
+            self.set_status(status);
             let status = self.status.clone();
             self.log_line(status);
             self.after_git_change();
@@ -785,7 +801,7 @@ impl App {
                 for line in out.lines() {
                     self.log_line(line.to_string());
                 }
-                self.status = match job {
+                let status = match job {
                     GitJob::Switch(name) => format!("switched to {name}"),
                     GitJob::NewBranch(name) => format!("created and switched to {name}"),
                     GitJob::Commit => {
@@ -800,6 +816,7 @@ impl App {
                     GitJob::Pull => "pulled".into(),
                     GitJob::Push => "pushed".into(),
                 };
+                self.set_status(status);
                 let status = self.status.clone();
                 self.log_line(status);
             }

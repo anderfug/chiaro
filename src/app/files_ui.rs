@@ -199,9 +199,9 @@ impl App {
                 }
                 let to = to_dir.join(name);
                 if to.exists() {
-                    self.status = format!("{} already exists", rel(&root, &to));
+                    self.set_status(format!("{} already exists", rel(&root, &to)));
                 } else if let Err(e) = self.move_path(&from, &to) {
-                    self.status = format!("move failed: {e}");
+                    self.set_status(format!("move failed: {e}"));
                 }
             }
         }
@@ -468,7 +468,7 @@ impl App {
         };
         if let Err(e) = result {
             if matches!(dialog.kind, Kind::Delete { .. }) {
-                self.status = format!("delete failed: {e}");
+                self.set_status(format!("delete failed: {e}"));
             } else {
                 dialog.error = e;
                 self.file_dialog = Some(dialog);

@@ -285,12 +285,12 @@ impl App {
                         doc.text.replace_range(hit.range.clone(), &with);
                         doc.mark_edited();
                     }
-                    Some(_) => self.status = "the file changed since the search".to_owned(),
+                    Some(_) => self.set_status("the file changed since the search".to_owned()),
                     None => {
                         if let Err(e) =
                             search::replace_in_file(&hit.path, &hit.range, &query, &with)
                         {
-                            self.status = format!("replace failed: {e}");
+                            self.set_status(format!("replace failed: {e}"));
                         }
                         self.read_git_status();
                     }
@@ -331,11 +331,11 @@ impl App {
                         Err(e) => self.log_line(format!("replace in {}: {e}", path.display())),
                     }
                 }
-                self.status = format!(
+                self.set_status(format!(
                     "replaced {} in {}",
                     search::count(count, "match"),
                     search::count(changed, "file")
-                );
+                ));
                 self.scan_symbols();
                 self.read_git_status();
                 self.start_project_search();
