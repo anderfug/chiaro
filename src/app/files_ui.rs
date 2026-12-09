@@ -260,6 +260,7 @@ impl App {
         for (path, (_, text)) in paths.iter().zip(&files) {
             project::create_file(path, text).map_err(|e| e.to_string())?;
         }
+        self.stage_new(&paths);
         self.files_changed(paths.first().map(PathBuf::as_path));
         let mut first = None;
         for path in paths.iter().rev() {
@@ -295,7 +296,11 @@ impl App {
                 return Err(format!("cannot save {}", self.docs[&id].file_name()));
             }
         }
+        let tracked = self.tracked(from);
         project::rename(from, to).map_err(|e| e.to_string())?;
+        if tracked {
+            self.stage_rename(from, to);
+        }
         let to_c = std::fs::canonicalize(to).unwrap_or_else(|_| to.to_path_buf());
         for id in ids {
             let doc = self.docs.get_mut(&id).expect("listed above");

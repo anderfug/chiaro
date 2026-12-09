@@ -202,6 +202,7 @@ impl App {
                     p.refresh();
                 }
             });
+            ui.menu_button("Git", |ui| self.git_menu(ui));
             ui.menu_button("View", |ui| {
                 ui.checkbox(&mut self.show_log, "Output log");
             });

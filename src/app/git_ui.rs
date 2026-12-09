@@ -54,6 +54,77 @@ impl App {
         });
     }
 
+    /// The Git menu.
+    pub(super) fn git_menu(&mut self, ui: &mut egui::Ui) {
+        let repo = self.git_root().is_some();
+        let idle = self.git_job.is_none();
+        if ui
+            .add_enabled(repo && idle, egui::Button::new("New Branch…"))
+            .clicked()
+        {
+            self.new_branch = Some(NewBranch::default());
+        }
+        ui.separator();
+        if ui
+            .add_enabled(
+                self.project.is_some() && !repo,
+                egui::Button::new("Create Repository"),
+            )
+            .clicked()
+        {
+            self.create_repository();
+        }
+    }
+
+    /// `git init` in the project root.
+    fn create_repository(&mut self) {
+        let Some(root) = self.root().map(Path::to_path_buf) else {
+            return;
+        };
+        match git::run(&root, &["init"], None) {
+            Ok(out) => {
+                self.log_line(out);
+                self.status = "created a git repository".into();
+            }
+            Err(e) => self.status = format!("git init: {e}"),
+        }
+        self.after_git_change();
+    }
+
+    /// Stage files Chiaro just created (New File), when in a repository.
+    pub(super) fn stage_new(&mut self, paths: &[PathBuf]) {
+        let Some(root) = self.git_root() else {
+            return;
+        };
+        let mut args = vec!["add", "--"];
+        args.extend(paths.iter().filter_map(|p| p.to_str()));
+        if let Err(e) = git::run(&root, &args, None) {
+            self.log_line(format!("git add: {e}"));
+        }
+        self.read_git_status();
+    }
+
+    /// Whether git tracks `path` (a file, or files in a folder).
+    pub(super) fn tracked(&self, path: &Path) -> bool {
+        let (Some(root), Some(path)) = (self.git_root(), path.to_str()) else {
+            return false;
+        };
+        git::run(&root, &["ls-files", "--", path], None).is_ok_and(|out| !out.is_empty())
+    }
+
+    /// After renaming tracked `from` to `to`: stage both sides, so git sees
+    /// a rename (not a deleted and an untracked file).
+    pub(super) fn stage_rename(&mut self, from: &Path, to: &Path) {
+        let (Some(root), Some(from), Some(to)) = (self.git_root(), from.to_str(), to.to_str())
+        else {
+            return;
+        };
+        if let Err(e) = git::run(&root, &["add", "-A", "--", from, to], None) {
+            self.log_line(format!("git add: {e}"));
+        }
+        self.read_git_status();
+    }
+
     /// Save every edited file, then switch (or make and switch to) the branch.
     fn switch_branch(&mut self, job: GitJob) {
         if !self.save_before_closing_all() {

@@ -1487,6 +1487,71 @@ fn new_file_and_folder_from_the_tree() {
 }
 
 #[test]
+fn new_and_renamed_files_are_staged() {
+    use git::FileStatus::*;
+    let dir = project("git-stage", &[]);
+    let mut harness = app_on(&dir, &[]);
+    // Not a repository yet: Git > Create Repository.
+    assert!(!harness.state().project.as_ref().unwrap().git.repo);
+    harness.get_by_label("Git").click();
+    harness.run_steps(2);
+    harness.get_by_label("Create Repository").click();
+    harness.run_steps(2);
+    if !harness.state().project.as_ref().unwrap().git.repo {
+        return; // no git
+    }
+    let git = |args: &[&str]| testutil::git(&dir, args);
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "init"]);
+    let top = canonical(&dir);
+    let status_of = move |h: &Harness<'_, App>, rel: &str| {
+        h.state()
+            .project
+            .as_ref()
+            .unwrap()
+            .git
+            .files
+            .get(&top.join(rel))
+            .copied()
+    };
+    let porcelain = || {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&*dir)
+            .args(["status", "--porcelain"])
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    // New File: staged at once (green, not red).
+    harness.get_by_label("src").click();
+    harness.run_steps(2);
+    tree_menu(&mut harness, "src", "New File…");
+    choose_type(&mut harness, "C file");
+    type_name(&mut harness, "pins.c");
+    assert_eq!(status_of(&harness, "src/pins.c"), Some(Added));
+
+    // Renaming a tracked file stages the rename.
+    tree_menu(&mut harness, "main.c", "Rename…");
+    type_name(&mut harness, "app");
+    assert!(
+        porcelain().contains("R  src/main.c -> src/app.c"),
+        "{}",
+        porcelain()
+    );
+    assert_eq!(status_of(&harness, "src/app.c"), Some(Modified));
+
+    // An untracked file (made in the terminal) stays untracked when renamed.
+    dir.write("src/scratch.c", "");
+    harness.state_mut().read_git_status();
+    harness.run_steps(2);
+    tree_menu(&mut harness, "scratch.c", "Rename…");
+    type_name(&mut harness, "scratch2");
+    assert_eq!(status_of(&harness, "src/scratch2.c"), Some(Untracked));
+}
+
+#[test]
 fn rename_moves_the_open_file_with_its_edits() {
     let dir = project("rename", &[]);
     let mut harness = app_on(&dir, &["src/main.c"]);
