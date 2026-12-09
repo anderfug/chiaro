@@ -1,5 +1,6 @@
-//! Git commands from the UI: the branch menu (status bar), New Branch, and
-//! the background job that runs git's changing commands.
+//! Git commands from the UI: the Git menu, the branch menu (status bar),
+//! New Branch, the Commit dialog, and the background job that runs git's
+//! changing commands.
 
 use super::*;
 use crate::git;
@@ -9,6 +10,17 @@ use crate::git;
 pub(super) enum GitJob {
     Switch(String),
     NewBranch(String),
+    Commit,
+}
+
+/// The Commit dialog, while open (its message lives in `App`, kept when
+/// the dialog closes).
+#[derive(Default)]
+pub(super) struct CommitDialog {
+    /// Why the last commit failed (hook output, nothing staged...).
+    error: Option<String>,
+    /// Focus the message on the next frame (just opened).
+    focus: bool,
 }
 
 /// The New Branch dialog's input.
@@ -39,7 +51,7 @@ impl App {
                 let current = name == branch;
                 let button = egui::Button::selectable(current, name.as_str());
                 if ui.add_enabled(idle && !current, button).clicked() {
-                    self.switch_branch(GitJob::Switch(name));
+                    self.switch_branch(name, false);
                     ui.close();
                 }
             }
@@ -59,6 +71,15 @@ impl App {
         let repo = self.git_root().is_some();
         let idle = self.git_job.is_none();
         if ui
+            .add_enabled(
+                repo,
+                egui::Button::new("Commit…").shortcut_text(ui.ctx().format_shortcut(&COMMIT)),
+            )
+            .clicked()
+        {
+            self.open_commit();
+        }
+        if ui
             .add_enabled(repo && idle, egui::Button::new("New Branch…"))
             .clicked()
         {
@@ -74,6 +95,161 @@ impl App {
         {
             self.create_repository();
         }
+    }
+
+    /// Open the Commit dialog (in a repository).
+    pub(super) fn open_commit(&mut self) {
+        if self.git_root().is_some() {
+            self.read_git_status();
+            self.commit = Some(CommitDialog {
+                focus: true,
+                ..Default::default()
+            });
+        }
+    }
+
+    /// The Commit dialog: every changed file with a checkbox (checked:
+    /// staged, so in the commit), the message, Commit.
+    pub(super) fn commit_modal(&mut self, ctx: &egui::Context) {
+        let Some(root) = self.git_root() else {
+            self.commit = None;
+            return;
+        };
+        let Some(mut dialog) = self.commit.take() else {
+            return;
+        };
+        let status = &self.project.as_ref().expect("in a repo").git;
+        let changes = status.changes.clone();
+        let branch = status.branch.clone().unwrap_or_default();
+        let top = status.top.clone();
+        let idle = self.git_job.is_none();
+        // Paths are shown from the project root (or the repo's top above it).
+        let show = |p: &Path| {
+            p.strip_prefix(&root)
+                .or_else(|_| p.strip_prefix(&top))
+                .unwrap_or(p)
+                .display()
+                .to_string()
+        };
+        let (mut stage, mut unstage): (Vec<PathBuf>, Vec<PathBuf>) = Default::default();
+        let mut commit = false;
+        let mut cancel = false;
+        let message = &mut self.commit_message;
+        let theme = &self.theme;
+        let modal = egui::Modal::new(egui::Id::unique("commit")).show(ctx, |ui| {
+            ui.set_width(560.0);
+            ui.heading(format!("Commit to {branch}"));
+            if changes.is_empty() {
+                ui.weak("No changes.");
+            } else {
+                let mut all = changes.iter().all(git::Change::staged);
+                if ui.checkbox(&mut all, "All files").changed() {
+                    let to = if all { &mut stage } else { &mut unstage };
+                    let flip = changes
+                        .iter()
+                        .filter(|c| c.staged() != all && !c.conflict());
+                    to.extend(flip.flat_map(paths_of));
+                }
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .max_height(260.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        for change in &changes {
+                            ui.horizontal(|ui| {
+                                let mut staged = change.staged();
+                                let color = change
+                                    .status()
+                                    .map_or(ui.visuals().weak_text_color(), |s| theme.git_color(s));
+                                let mut name = show(&change.path);
+                                if let Some(from) = &change.from {
+                                    name = format!("{name} (from {})", show(from));
+                                }
+                                let label = RichText::new(name).color(color);
+                                let box_ = ui.add_enabled(
+                                    !change.conflict(),
+                                    egui::Checkbox::new(&mut staged, label),
+                                );
+                                if box_.changed() {
+                                    let to = if staged { &mut stage } else { &mut unstage };
+                                    to.extend(paths_of(change));
+                                }
+                                ui.weak(change.describe());
+                            });
+                        }
+                    });
+            }
+            ui.separator();
+            let resp = ui.add(
+                egui::TextEdit::multiline(message)
+                    .hint_text("Commit message")
+                    .desired_rows(4)
+                    .desired_width(f32::INFINITY),
+            );
+            if std::mem::take(&mut dialog.focus) {
+                resp.request_focus();
+            }
+            let ready =
+                idle && !message.trim().is_empty() && changes.iter().any(git::Change::staged);
+            let enter = ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter));
+            if let Some(error) = &dialog.error {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+            ui.horizontal(|ui| {
+                commit = ui.add_enabled(ready, egui::Button::new("Commit")).clicked()
+                    || (ready && enter);
+                cancel = ui.button("Cancel").clicked();
+                if !idle {
+                    ui.spinner();
+                }
+            });
+        });
+        for result in [
+            (!stage.is_empty()).then(|| git::stage(&root, &stage)),
+            (!unstage.is_empty()).then(|| git::unstage(&root, &unstage)),
+        ] {
+            if let Some(Err(e)) = result {
+                self.log_line(format!("git: {e}"));
+                dialog.error = Some(e);
+            }
+        }
+        if !stage.is_empty() || !unstage.is_empty() {
+            self.read_git_status();
+        }
+        if commit {
+            dialog.error = None;
+            self.start_commit(&root);
+        }
+        if !(cancel || modal.should_close()) {
+            self.commit = Some(dialog);
+        }
+    }
+
+    /// Commit what's staged, with `commit_message`. The staged files are
+    /// staged again first, so edits made since (autosaved) go in too: a
+    /// checked file is committed as it is now.
+    fn start_commit(&mut self, root: &Path) {
+        let staged: Vec<PathBuf> = self
+            .project
+            .as_ref()
+            .map(|p| {
+                p.git
+                    .changes
+                    .iter()
+                    .filter(|c| c.staged())
+                    .flat_map(paths_of)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Err(e) = git::stage(root, &staged) {
+            self.log_line(format!("git add: {e}"));
+        }
+        let message = self.commit_message.clone();
+        self.start_git_job(
+            GitJob::Commit,
+            vec!["commit".into(), "-q".into(), "-F".into(), "-".into()],
+            Some(message),
+        );
     }
 
     /// `git init` in the project root.
@@ -96,9 +272,7 @@ impl App {
         let Some(root) = self.git_root() else {
             return;
         };
-        let mut args = vec!["add", "--"];
-        args.extend(paths.iter().filter_map(|p| p.to_str()));
-        if let Err(e) = git::run(&root, &args, None) {
+        if let Err(e) = git::stage(&root, paths) {
             self.log_line(format!("git add: {e}"));
         }
         self.read_git_status();
@@ -115,25 +289,31 @@ impl App {
     /// After renaming tracked `from` to `to`: stage both sides, so git sees
     /// a rename (not a deleted and an untracked file).
     pub(super) fn stage_rename(&mut self, from: &Path, to: &Path) {
-        let (Some(root), Some(from), Some(to)) = (self.git_root(), from.to_str(), to.to_str())
-        else {
+        let Some(root) = self.git_root() else {
             return;
         };
-        if let Err(e) = git::run(&root, &["add", "-A", "--", from, to], None) {
+        if let Err(e) = git::stage(&root, &[from.to_path_buf(), to.to_path_buf()]) {
             self.log_line(format!("git add: {e}"));
         }
         self.read_git_status();
     }
 
-    /// Save every edited file, then switch (or make and switch to) the branch.
-    fn switch_branch(&mut self, job: GitJob) {
+    /// Save every edited file, then switch to the branch (`new`: make it
+    /// first, from the current commit).
+    fn switch_branch(&mut self, name: String, new: bool) {
         if !self.save_before_closing_all() {
             self.status = format!("not switching: unsaved {}", self.unsaved_names());
             return;
         }
-        let args = match &job {
-            GitJob::Switch(name) => vec!["switch".to_string(), name.clone()],
-            GitJob::NewBranch(name) => vec!["switch".into(), "-c".into(), name.clone()],
+        let mut args = vec!["switch".to_string()];
+        if new {
+            args.push("-c".into());
+        }
+        args.push(name.clone());
+        let job = if new {
+            GitJob::NewBranch(name)
+        } else {
+            GitJob::Switch(name)
         };
         self.start_git_job(job, args, None);
     }
@@ -176,7 +356,7 @@ impl App {
             dialog.error = git::branch_name_error(&root, &name);
             if dialog.error.is_none() {
                 self.new_branch = None;
-                self.switch_branch(GitJob::NewBranch(name));
+                self.switch_branch(name, true);
             }
         } else if cancel || modal.should_close() {
             self.new_branch = None;
@@ -215,7 +395,16 @@ impl App {
                 self.status = match job {
                     GitJob::Switch(name) => format!("switched to {name}"),
                     GitJob::NewBranch(name) => format!("created and switched to {name}"),
+                    GitJob::Commit => {
+                        self.commit = None;
+                        self.commit_message.clear();
+                        let root = self.git_root().unwrap_or_default();
+                        let head = git::run(&root, &["log", "-1", "--format=%h %s"], None);
+                        format!("committed {}", head.unwrap_or_default())
+                    }
                 };
+                let status = self.status.clone();
+                self.log_line(status);
             }
             Err(err) => {
                 for line in err.lines() {
@@ -223,6 +412,9 @@ impl App {
                 }
                 let first = err.lines().next().unwrap_or("failed");
                 self.status = format!("git: {first}");
+                if let (GitJob::Commit, Some(dialog)) = (job, self.commit.as_mut()) {
+                    dialog.error = Some(err);
+                }
             }
         }
         self.after_git_change();
@@ -234,4 +426,11 @@ impl App {
         self.reload_changed_docs();
         self.docs.values_mut().for_each(Document::read_git_base);
     }
+}
+
+/// The paths staging or unstaging `change` touches (a rename: both).
+fn paths_of(change: &git::Change) -> Vec<PathBuf> {
+    std::iter::once(change.path.clone())
+        .chain(change.from.clone())
+        .collect()
 }

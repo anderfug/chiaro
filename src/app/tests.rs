@@ -587,6 +587,96 @@ fn branch_menu_creates_and_switches_branches() {
 }
 
 #[test]
+fn commit_dialog_stages_and_commits() {
+    let dir = project("git-commit", &[("src/a.c", "int a;\n")]);
+    let git = |args: &[&str]| testutil::git(&dir, args);
+    if !git(&["init", "-q", "-b", "main"]) {
+        return; // no git
+    }
+    git(&["config", "user.name", "t"]);
+    git(&["config", "user.email", "t@t"]);
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "init"]);
+    dir.write("src/a.c", "int b;\n");
+    dir.write("src/n.c", "int n;\n");
+    git(&["add", "src/n.c"]);
+    dir.write("src/u.c", "int u;\n");
+    let mut harness = app_on(&dir, &[]);
+    let staged = |h: &Harness<'_, App>, rel: &str| {
+        let git = &h.state().project.as_ref().unwrap().git;
+        git.changes
+            .iter()
+            .any(|c| c.path.ends_with(rel) && c.staged())
+    };
+    let last_subject = || {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&*dir)
+            .args(["log", "-1", "--format=%s"])
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+
+    // Ctrl+K: every change listed, the staged new file checked.
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::K);
+    harness.run_steps(2);
+    assert!(harness.state().commit.is_some());
+    for name in ["src/a.c", "src/n.c", "src/u.c"] {
+        assert!(harness.query_by_label(name).is_some(), "{name} listed");
+    }
+    assert!(staged(&harness, "src/n.c") && !staged(&harness, "src/a.c"));
+    // Checking the modified file stages it.
+    harness.get_by_label("src/a.c").click();
+    harness.run_steps(2);
+    assert!(staged(&harness, "src/a.c"));
+    assert!(!staged(&harness, "src/u.c"));
+
+    // A hook that says no: its words in the dialog, which stays open.
+    let hook = dir.join(".git/hooks/pre-commit");
+    std::fs::write(&hook, "#!/bin/sh\necho 'hook says no' >&2\nexit 1\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    harness.get_by_role(Role::MultilineTextInput).focus();
+    harness.run_steps(1);
+    harness
+        .get_by_role(Role::MultilineTextInput)
+        .type_text("Change a, add n");
+    harness.run_steps(1);
+    harness.get_by_label("Commit").click();
+    // (In the dialog and the status bar.)
+    assert!(step_until(&mut harness, 10, |h| h
+        .query_all_by_label_contains("hook says no")
+        .count()
+        == 2));
+    assert!(harness.state().commit.is_some());
+    assert_eq!(last_subject(), "init");
+
+    // Without it, Ctrl+Enter commits: the dialog closes, the message is
+    // cleared, the untracked file stays out.
+    // (Also: a checked file goes in as it is now, edits since included.)
+    std::fs::remove_file(&hook).unwrap();
+    dir.write("src/a.c", "int c;\n");
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::Enter);
+    assert!(step_until(&mut harness, 10, |h| h.state().commit.is_none()));
+    assert_eq!(last_subject(), "Change a, add n");
+    let committed = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&*dir)
+        .args(["show", "HEAD:src/a.c"])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&committed.stdout), "int c;\n");
+    assert!(harness.state().commit_message.is_empty());
+    let changes = &harness.state().project.as_ref().unwrap().git.changes;
+    assert_eq!(changes.len(), 1);
+    assert!(changes[0].path.ends_with("src/u.c"));
+}
+
+#[test]
 fn smart_indent_and_reindent() {
     let dir = project("indent", &[("src/demo.c", "")]);
     let mut harness = app_on(&dir, &["src/demo.c"]);

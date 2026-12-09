@@ -61,6 +61,8 @@ const REPLACE_IN_PROJECT: KeyboardShortcut =
 /// Open the change popup of the cursor's line (D for diff).
 const SHOW_CHANGE: KeyboardShortcut =
     KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::D);
+/// The Commit dialog (as in IntelliJ).
+const COMMIT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::K);
 const GOTO_DEFINITION: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::B);
 /// Ctrl+G on macOS too (⌘G is Find Next there), as in VS Code.
 const GO_TO_LINE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::CTRL, Key::G);
@@ -125,6 +127,9 @@ pub struct App {
     git_job: Option<(git_ui::GitJob, Receiver<Result<String, String>>)>,
     /// The New Branch dialog, while open.
     new_branch: Option<git_ui::NewBranch>,
+    /// The Commit dialog, while open, and its message (kept while closed).
+    commit: Option<git_ui::CommitDialog>,
+    commit_message: String,
     /// Expand the file tree down to this path next frame (a new or moved item).
     reveal: Option<PathBuf>,
     /// The file tree's keyboard cursor (shown while the tree has focus).
@@ -229,6 +234,8 @@ impl App {
             goto_line: None,
             git_job: None,
             new_branch: None,
+            commit: None,
+            commit_message: String::new(),
             reveal: None,
             tree_cursor: None,
             tree_rows: Vec::new(),
@@ -719,6 +726,9 @@ impl App {
         if ctx.input_mut(|i| i.consume_shortcut(&SHOW_CHANGE)) {
             self.request_show_change();
         }
+        if ctx.input_mut(|i| i.consume_shortcut(&COMMIT)) {
+            self.open_commit();
+        }
         // The Shift variants first: `consume_shortcut` allows extra Shift.
         if ctx.input_mut(|i| i.consume_shortcut(&FIND_IN_PROJECT)) {
             self.open_project_search(false);
@@ -1032,6 +1042,7 @@ impl eframe::App for App {
         self.project_search_modal(&ctx);
         self.file_dialog_modal(&ctx);
         self.new_branch_modal(&ctx);
+        self.commit_modal(&ctx);
         self.dialogs(&ctx);
         self.maybe_screenshot(&ctx);
     }

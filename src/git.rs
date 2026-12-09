@@ -48,8 +48,71 @@ pub struct Status {
     /// The root is inside a git repository (and git runs).
     pub repo: bool,
     pub branch: Option<String>,
-    /// By absolute path.
+    /// The repository's top folder.
+    pub top: PathBuf,
+    /// By absolute path (deleted files left out).
     pub files: HashMap<PathBuf, FileStatus>,
+    /// Every changed file, deleted ones too, in git's order (the Commit
+    /// dialog's list).
+    pub changes: Vec<Change>,
+}
+
+/// One entry of `git status`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Change {
+    /// Absolute.
+    pub path: PathBuf,
+    /// A rename's or copy's old path.
+    pub from: Option<PathBuf>,
+    /// git's XY: the index's and the work tree's state (`' '`, `M`, `A`,
+    /// `D`, `R`, `?`, `U`...).
+    pub x: char,
+    pub y: char,
+}
+
+impl Change {
+    pub fn conflict(&self) -> bool {
+        self.x == 'U'
+            || self.y == 'U'
+            || (self.x, self.y) == ('A', 'A')
+            || (self.x, self.y) == ('D', 'D')
+    }
+
+    /// Something of it is staged.
+    pub fn staged(&self) -> bool {
+        !self.conflict() && !matches!(self.x, ' ' | '?')
+    }
+
+    pub fn deleted(&self) -> bool {
+        !self.conflict() && (self.x == 'D' || self.y == 'D')
+    }
+
+    /// Its colour in the tree and tabs (`None`: deleted).
+    pub fn status(&self) -> Option<FileStatus> {
+        Some(if self.conflict() {
+            FileStatus::Conflict
+        } else if self.x == '?' {
+            FileStatus::Untracked
+        } else if self.deleted() {
+            return None;
+        } else if self.x == 'A' {
+            FileStatus::Added
+        } else {
+            FileStatus::Modified
+        })
+    }
+
+    /// In words, for the Commit dialog.
+    pub fn describe(&self) -> &'static str {
+        match self.status() {
+            None => "deleted",
+            Some(FileStatus::Conflict) => "conflict",
+            Some(FileStatus::Untracked) => "untracked",
+            Some(FileStatus::Added) => "new",
+            Some(FileStatus::Modified) if self.from.is_some() => "renamed",
+            Some(FileStatus::Modified) => "modified",
+        }
+    }
 }
 
 /// `git status` of the repository `root` is in (empty outside one, or
@@ -147,7 +210,10 @@ pub fn branch_name_error(root: &Path, name: &str) -> Option<String> {
 /// Parse `git status --porcelain=v1 -z -b`: a `## branch...upstream` header,
 /// then `XY path` entries (a rename or copy is followed by its old path).
 fn parse_status(out: &str, top: &Path) -> Status {
-    let mut status = Status::default();
+    let mut status = Status {
+        top: top.to_path_buf(),
+        ..Status::default()
+    };
     let mut fields = out.split('\0');
     while let Some(entry) = fields.next() {
         if let Some(head) = entry.strip_prefix("## ") {
@@ -159,26 +225,52 @@ fn parse_status(out: &str, top: &Path) -> Status {
             });
             continue;
         }
-        let (Some(xy), Some(path)) = (entry.get(..2), entry.get(3..)) else {
+        let mut xy = entry.chars();
+        let (Some(x), Some(y), Some(path)) = (xy.next(), xy.next(), entry.get(3..)) else {
             continue;
         };
-        if xy.starts_with(['R', 'C']) {
-            fields.next(); // the old path
+        let from = matches!(x, 'R' | 'C')
+            .then(|| fields.next())
+            .flatten()
+            .map(|old| top.join(old));
+        let change = Change {
+            path: top.join(path),
+            from,
+            x,
+            y,
+        };
+        if let Some(file) = change.status() {
+            status.files.insert(change.path.clone(), file);
         }
-        let file = if xy.contains('U') || xy == "AA" || xy == "DD" {
-            FileStatus::Conflict
-        } else if xy == "??" {
-            FileStatus::Untracked
-        } else if xy.contains('D') {
-            continue;
-        } else if xy.starts_with('A') {
-            FileStatus::Added
-        } else {
-            FileStatus::Modified
-        };
-        status.files.insert(top.join(path), file);
+        status.changes.push(change);
     }
     status
+}
+
+/// Stage `paths` as they are now (new, changed and deleted files).
+pub fn stage(root: &Path, paths: &[PathBuf]) -> Result<String, String> {
+    // Without paths, `git add -A` would stage everything.
+    if paths.is_empty() {
+        return Ok(String::new());
+    }
+    let mut args = vec!["add", "-A", "--"];
+    args.extend(paths.iter().filter_map(|p| p.to_str()));
+    run(root, &args, None)
+}
+
+/// Take `paths` out of the next commit (their changes stay in the files).
+pub fn unstage(root: &Path, paths: &[PathBuf]) -> Result<String, String> {
+    if paths.is_empty() {
+        return Ok(String::new());
+    }
+    // Before the first commit there's no HEAD to restore the index from.
+    let mut args = if run(root, &["rev-parse", "--verify", "-q", "HEAD"], None).is_ok() {
+        vec!["restore", "--staged", "--"]
+    } else {
+        vec!["rm", "--cached", "-q", "-r", "--"]
+    };
+    args.extend(paths.iter().filter_map(|p| p.to_str()));
+    run(root, &args, None)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -335,6 +427,38 @@ mod tests {
                    DU du.c\0";
         let status = parse_status(out, top);
         assert_eq!(status.branch.as_deref(), Some("main"));
+        assert_eq!(status.top, top);
+        // Every entry for the Commit dialog, deleted ones too: what's staged,
+        // and in words.
+        let changes: Vec<_> = status
+            .changes
+            .iter()
+            .map(|c| {
+                let name = c.path.strip_prefix(top).unwrap().to_str().unwrap();
+                (name, c.staged(), c.describe())
+            })
+            .collect();
+        assert_eq!(
+            changes,
+            [
+                ("a.c", false, "modified"),
+                ("b.c", true, "modified"),
+                ("c.c", true, "modified"),
+                ("new/x.c", false, "untracked"),
+                ("s.c", true, "new"),
+                ("t.c", true, "new"),
+                ("gone.c", false, "deleted"),
+                ("rm.c", true, "deleted"),
+                ("new.c", true, "renamed"),
+                ("u.c", false, "conflict"),
+                ("aa.c", false, "conflict"),
+                ("du.c", false, "conflict"),
+            ]
+        );
+        assert_eq!(
+            status.changes[8].from.as_deref(),
+            Some(Path::new("/r/old.c"))
+        );
         let mut got: Vec<_> = status.files.into_iter().collect();
         got.sort();
         let want = [
@@ -362,7 +486,8 @@ mod tests {
             branch("## HEAD (no branch)\0").as_deref(),
             Some("HEAD (detached)")
         );
-        assert_eq!(parse_status("", top), Status::default());
+        let empty = parse_status("", top);
+        assert!(empty.branch.is_none() && empty.files.is_empty() && empty.changes.is_empty());
     }
 
     #[test]
