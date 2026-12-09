@@ -67,9 +67,11 @@ const EXTRA_QUERY: &str = r##"
 (sized_type_specifier) @type.builtin
 (call_expression function: (identifier) @function)
 (function_declarator declarator: (identifier) @function.declaration)
-(true) @constant
-(false) @constant
 (null) @constant
+; Keywords in C23 and C++ (C11 gets them as macros from <stdbool.h>).
+(true) @keyword
+(false) @keyword
+(null "nullptr") @keyword
 "##;
 
 /// More for C++, appended after the C++ grammar's query (which only adds
@@ -324,7 +326,7 @@ mod tests {
 
     #[test]
     fn highlights_c_constructs() {
-        let text = "#include <stdio.h>\n#define LED 25\n/* hi */\nstatic int f(point_t p) { return printf(\"x\", 'c', 42); }\n";
+        let text = "#include <stdio.h>\n#define LED 25\n/* hi */\nstatic int f(point_t p) { return printf(\"x\", 'c', 42); }\nbool b = true || false; void *q = NULL;\n";
         let spans = Highlighter::new().spans(text, Lang::C);
         assert_eq!(kind_at(&spans, text, "#include"), Kind::Preproc);
         assert_eq!(kind_at(&spans, text, "<stdio.h>"), Kind::String);
@@ -338,6 +340,9 @@ mod tests {
         assert_eq!(kind_at(&spans, text, "\"x\""), Kind::String);
         assert_eq!(kind_at(&spans, text, "42"), Kind::Number);
         assert_eq!(kind_at(&spans, text, "'c'"), Kind::Char);
+        assert_eq!(kind_at(&spans, text, "true"), Kind::Keyword);
+        assert_eq!(kind_at(&spans, text, "false"), Kind::Keyword);
+        assert_eq!(kind_at(&spans, text, "NULL"), Kind::Constant);
         // Spans are sorted and non-overlapping.
         assert!(spans.windows(2).all(|w| w[0].0.end <= w[1].0.start));
     }
@@ -358,7 +363,7 @@ mod tests {
         assert_eq!(kind_at(&spans, text, "this"), Kind::Keyword);
         assert_eq!(kind_at(&spans, text, "on();"), Kind::Function);
         assert_eq!(kind_at(&spans, text, "printf"), Kind::Function);
-        assert_eq!(kind_at(&spans, text, "nullptr"), Kind::Constant);
+        assert_eq!(kind_at(&spans, text, "nullptr"), Kind::Keyword);
         assert_eq!(kind_at(&spans, text, "auto p"), Kind::BuiltinType);
         assert_eq!(kind_at(&spans, text, "int n"), Kind::BuiltinType);
         assert!(spans.windows(2).all(|w| w[0].0.end <= w[1].0.start));
