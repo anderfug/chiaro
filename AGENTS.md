@@ -63,6 +63,8 @@ src/
   navigation.rs    pure: NavPos, Back/Forward History, parse_location (definition reply)
   signature.rs     pure: parse signature help (UTF-16 label offsets → bytes, active param),
                    doxygen \brief summary + \param texts; Trigger
+  git.rs           head_text (the file in HEAD via the git CLI); pure: hunks (similar line
+                   diff), Hunk/Kind, old_text, revert
   search.rs        pure text search: find_all, next_match, replace_all; search_project (no index),
                    replace in files on disk
   symbols.rs       names declared in the project's C/C++ files (tree-sitter); background scan
@@ -74,7 +76,8 @@ src/
   undo.rs          pure undo/redo history: text-only steps, typing grouped (1 s, same place)
   diagnostics.rs   Diagnostic, LineIndex (LSP UTF-16 ↔ byte), char/byte helpers
   document.rs      open file: text, dirty (hash), LSP version, layout cache, editor state
-  project.rs       lazy file tree, notify watcher, walker; Filter (config hidden/ignored)
+  project.rs       lazy file tree, notify watcher (files + `.git` activity), walker; Filter
+                   (config hidden/ignored)
   makedb.rs        `make -n` dry run → <root>/compile_commands.json; compilers_in_db()
   toolchain.rs     find clangd/cmake/make/arm-none-eabi-gcc (--version check), query-driver
                    globs, macOS login-shell env import
@@ -114,6 +117,7 @@ testproject/        the user's own projects for real-world checks (git-ignored; 
 | Signature help: parameter hint popup with doxygen docs | ✅ verified on `testproject/pico2-blink` |
 | Go to definition (Ctrl+B), Back/Forward, read-only external files | ✅ verified on `testproject/pico2-blink` (`gpio_put` → pico-sdk `gpio.h`) |
 | Theme in `config.toml`, Open Recent, last project reopens, tabs and positions restored | ✅ |
+| Git: change marks against HEAD in the gutter (live), click one for HEAD's lines with Revert/Copy | ✅ tests; not yet checked by hand |
 | Intel macOS build | ⏳ cfg-gated; not yet built on a real Mac |
 
 ## Roadmap
@@ -140,16 +144,12 @@ Grouped by theme; sizes: small = an afternoon, medium = a day or two, large = se
 - **Other refactors** (large): whatever clangd offers at the cursor (extract function/variable, inline, swap if branches, …) from a small menu (e.g. Alt+Enter), on top of quick fixes.
 
 ### Git
-Shared plumbing for all git items:
-- **Choice to make:** `gix` (pure Rust, fits "no system libs") or shelling out to the `git` CLI (simplest, and the user has git anyway). Avoid `git2`, since libgit2 complicates the macOS build.
-- **Watcher:** `project.rs` ignores changes inside `.git`, so it needs to watch `.git/HEAD` and `.git/index` (or poll) to refresh status after commits, checkouts and pulls made in the terminal.
+Done: change marks in the gutter and the change popup (see Conventions > Git). The plumbing is the `git` CLI (not `gix`; avoid `git2`, since libgit2 complicates the macOS build), and the watcher reports `.git` activity (`Changes::git`).
 
 Items:
 - **Status in the file tree + branch in the status bar** (small): modified blue, new/untracked green, deleted shown somehow; git-ignored items already get the ignored colour (`TreeNode::ignored`); folders tinted when something inside changed; the current branch in the status bar.
   - `git status --porcelain=v1 -b` on startup, on save and on `.git` changes.
-- **Modified-line marks in the gutter** (medium): added green, modified blue, a small marker where lines were deleted; against HEAD and live as you type, next to the diagnostic dots.
-  - Diff the buffer in-process against the HEAD blob (e.g. the `similar` crate) rather than running `git diff` per keystroke.
-- **Deleted lines and hunks** (large): clicking a gutter mark shows the old lines in a popup (inline phantom lines are hard in egui's `TextEdit`); from there revert the hunk (undoable). Maybe blame on hover and a side-by-side diff of the current file.
+- **More around changes** (medium each): previous/next change navigation; blame on hover; a side-by-side diff of the current file. Inline phantom deleted lines were rejected: egui's `TextEdit` can't show rows that aren't in the text (a tall-row trick makes the cursor and selection N rows tall).
 - **Git operations panel** (large): changed files with stage/unstage and add to `.gitignore`; a commit message box with the staged list; push and pull; show, create, switch and merge branches.
   - Merge conflicts and push/pull errors (authentication, rejected pushes) are where the time goes.
 
@@ -308,6 +308,12 @@ Dev hooks for scripted checks:
   - With no project argument, `App::new` opens `history.last_project()`.
   - Open Folder… and Open Recent go through `request_open_project`, which saves everything first (`open_project` clears all docs) and shows the unsaved-changes modal only if a save fails.
   - Open Folder in New Window… just starts another `chiaro <dir>` process (`current_exe`); the processes share nothing but `history.toml` (last writer wins).
+
+### Git
+- **HEAD text** (`git::head_text`): `git -C <dir> show HEAD:./<name>`; staged-but-uncommitted files give `""` (all added); untracked, outside a repo or no git give `None` (no marks). Read synchronously into `Document::git_base` on open (editor docs only, not the viewer), after a move, and for every doc when the watcher reports `.git` activity (any create/remove/rename in `.git` outside `objects`, e.g. `index.lock` → `index` on commit). Only a `.git` inside the project root is watched.
+- **Hunks** (`Document::git_hunks`): `similar` line diff of the buffer against `git_base`, cached by `Document::edits`; adjacent delete + insert merge into one Modified hunk. Line ranges, and rows == lines (no wrap).
+- **Marks** (`paint_changes`): a 3 px bar at the gutter's right edge (VS Code colours, `change_color`), a red wedge on the boundary where lines were deleted. The diagnostic gutter hover box stops 8 px short of it.
+- **Change popup:** each mark is a click target (`ui.interact` after `TextEdit::show`, so it wins) named "Change at line N". `ChangePopup` (egui temp data) shows HEAD's lines (selectable) with Revert and Copy; typing, scrolling, Esc or a click elsewhere closes it, and it keeps focus in the editor like the other popups. Revert sets `Document::pending_revert`, applied next frame before `TextEdit` (one undo step).
 
 ### Build system / toolchain
 - **Build system:** `App::build_system()` → `BuildSystem::{CMake, Make, None}`, and `run_configure()` dispatches on it. `compile_db_dir()` prefers `<root>/compile_commands.json` over `build/`.

@@ -308,6 +308,7 @@ impl App {
                 lsp.did_close(&doc.uri);
             }
             doc.set_path(new, self.cpp_project);
+            doc.read_git_base();
             doc.set_diagnostics(Vec::new(), Duration::ZERO);
             doc.built = false;
             if let Some(lang) = doc.lsp_lang()

@@ -472,6 +472,7 @@ impl App {
                     view.editable = doc.big && in_project && doc.placeholder.is_none();
                     doc.view = Some(view);
                 }
+                doc.read_git_base();
                 let id = doc.id;
                 self.next_id += 1;
                 if let Some(lang) = doc.lsp_lang()
@@ -874,8 +875,16 @@ impl eframe::App for App {
         self.poll_job();
         self.poll_symbols();
         self.poll_project_search();
-        if self.project.as_mut().is_some_and(Project::poll_changes) {
+        let changes = self
+            .project
+            .as_mut()
+            .map(Project::poll_changes)
+            .unwrap_or_default();
+        if changes.scanned {
             self.scan_symbols();
+        }
+        if changes.git {
+            self.docs.values_mut().for_each(Document::read_git_base);
         }
         self.flush_changes();
         self.release_held_diagnostics();

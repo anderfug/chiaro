@@ -82,6 +82,13 @@ pub struct Document {
     pub jump: Option<Jump>,
     /// The editor's scroll offset, as of the last frame.
     pub scroll: egui::Vec2,
+    /// The file's text in git's HEAD (`None`: untracked or not in a repo).
+    pub git_base: Option<String>,
+    /// Changes against `git_base`, for the `edits` they were computed at.
+    git_hunks: Option<(u64, Vec<crate::git::Hunk>)>,
+    /// Revert this change (from the change popup); applied by the editor
+    /// next frame, like `pending_reindent`.
+    pub pending_revert: Option<crate::git::Hunk>,
 }
 
 /// Where the editor should put the cursor (a navigation target).
@@ -198,6 +205,9 @@ impl Document {
             definition_wanted: false,
             jump: None,
             scroll: egui::Vec2::ZERO,
+            git_base: None,
+            git_hunks: None,
+            pending_revert: None,
         })
     }
 
@@ -207,6 +217,29 @@ impl Document {
         self.uri = path_to_uri(&self.canonical);
         self.lang = Lang::of(&path, cpp_project);
         self.path = path;
+    }
+
+    /// Re-read the file's text in HEAD (editor documents only).
+    pub fn read_git_base(&mut self) {
+        if self.view.is_none() {
+            self.git_base = crate::git::head_text(&self.path);
+            self.git_hunks = None;
+        }
+    }
+
+    /// Changes against HEAD, recomputed after edits.
+    pub fn git_hunks(&mut self) -> &[crate::git::Hunk] {
+        let Some(base) = &self.git_base else {
+            return &[];
+        };
+        if self
+            .git_hunks
+            .as_ref()
+            .is_none_or(|(at, _)| *at != self.edits)
+        {
+            self.git_hunks = Some((self.edits, crate::git::hunks(base, &self.text)));
+        }
+        &self.git_hunks.as_ref().unwrap().1
     }
 
     pub fn file_name(&self) -> String {

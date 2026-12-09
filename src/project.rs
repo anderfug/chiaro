@@ -177,9 +177,25 @@ pub struct Project {
     pub tree: TreeNode,
     pub filter: Filter,
     _watcher: Option<notify::RecommendedWatcher>,
-    /// One message per change: whether it was somewhere [`walker`] goes
-    /// (ignoring `.gitignore`).
-    changes: Receiver<bool>,
+    changes: Receiver<Change>,
+}
+
+/// What the watcher saw.
+enum Change {
+    /// Files changed; `scanned`: somewhere [`walker`] goes (ignoring
+    /// `.gitignore`).
+    Files { scanned: bool },
+    /// Something in `.git` changed.
+    Git,
+}
+
+/// What changed since the last [`Project::poll_changes`].
+#[derive(Default)]
+pub struct Changes {
+    /// Somewhere the symbol scan looks (not in `build` etc.).
+    pub scanned: bool,
+    /// In `.git` (HEAD may have moved).
+    pub git: bool,
 }
 
 impl Project {
@@ -199,18 +215,24 @@ impl Project {
             ) {
                 return;
             }
-            // Inside `.git`, files change on every git command: ignored.
             let rels: Vec<&Path> = event
                 .paths
                 .iter()
                 .filter_map(|p| p.strip_prefix(&watch_root).ok())
-                .filter(|rel| !rel.starts_with(".git"))
                 .collect();
-            if !rels.is_empty() {
-                let _ = tx.send(
-                    rels.iter()
-                        .any(|rel| !watch_filter.ignores(rel, watch_root.join(rel).is_dir())),
-                );
+            // Inside `.git`, files change on every git command: only told as
+            // git activity (commit, checkout, pull...), objects left out.
+            let (git, files): (Vec<&Path>, Vec<&Path>) =
+                rels.into_iter().partition(|rel| rel.starts_with(".git"));
+            if git.iter().any(|rel| !rel.starts_with(".git/objects")) {
+                let _ = tx.send(Change::Git);
+                wake();
+            }
+            if !files.is_empty() {
+                let scanned = files
+                    .iter()
+                    .any(|rel| !watch_filter.ignores(rel, watch_root.join(rel).is_dir()));
+                let _ = tx.send(Change::Files { scanned });
                 wake();
             }
         })
@@ -226,18 +248,22 @@ impl Project {
         }
     }
 
-    /// Re-read the tree if the watcher reported changes. Returns true if
-    /// one was where the symbol scan looks (not in `build` etc.).
-    pub fn poll_changes(&mut self) -> bool {
-        let (mut changed, mut scanned) = (false, false);
-        while let Ok(in_scan) = self.changes.try_recv() {
-            changed = true;
-            scanned |= in_scan;
+    /// Re-read the tree if the watcher reported file changes.
+    pub fn poll_changes(&mut self) -> Changes {
+        let (mut files, mut out) = (false, Changes::default());
+        while let Ok(change) = self.changes.try_recv() {
+            match change {
+                Change::Files { scanned } => {
+                    files = true;
+                    out.scanned |= scanned;
+                }
+                Change::Git => out.git = true,
+            }
         }
-        if changed {
+        if files {
             self.refresh();
         }
-        scanned
+        out
     }
 
     /// Re-read every directory the tree has listed.

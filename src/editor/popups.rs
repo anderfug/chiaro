@@ -1,5 +1,5 @@
-//! The editor's popups: diagnostics (selectable text), the completion list
-//! and the parameter hint.
+//! The editor's popups: diagnostics (selectable text), changes against
+//! HEAD, the completion list and the parameter hint.
 
 use super::*;
 
@@ -77,6 +77,86 @@ pub(super) fn diagnostic_popup(ui: &Ui, id: Id, popup: &DiagPopup, theme: &Theme
         })
         .response
         .rect
+}
+
+/// Extra room around a change mark for clicking it.
+pub(super) const CHANGE_HIT: Vec2 = Vec2::new(3.0, 1.0);
+/// Rows of HEAD's lines shown in the change popup before it scrolls.
+const CHANGE_ROWS: f32 = 15.0;
+
+/// The open change popup (egui temp data, per document).
+#[derive(Clone)]
+pub(super) struct ChangePopup {
+    pub(super) hunk: git::Hunk,
+    /// `Document::edits` when opened: any edit closes it.
+    pub(super) edits: u64,
+    /// Where the text was drawn: scrolling closes it.
+    pub(super) origin: Pos2,
+    /// Top-left.
+    pub(super) pos: Pos2,
+    /// Where it was drawn last frame.
+    pub(super) rect: Rect,
+}
+
+pub(super) enum ChangeAction {
+    Revert,
+    Copy,
+}
+
+/// Draw the change popup: HEAD's lines (selectable) and the buttons.
+pub(super) fn change_popup_ui(
+    ui: &Ui,
+    id: Id,
+    popup: &ChangePopup,
+    old: &str,
+    theme: &Theme,
+) -> (Rect, Option<ChangeAction>) {
+    let mut action = None;
+    let rect = egui::Area::new(id)
+        .order(egui::Order::Foreground)
+        .fixed_pos(popup.pos)
+        .constrain(true)
+        .show(ui.ctx(), |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.set_max_width(800.0);
+                if old.is_empty() {
+                    ui.weak("Added lines (nothing in HEAD)");
+                } else {
+                    let row_h = theme.line_height;
+                    egui::ScrollArea::both()
+                        .max_height(row_h * CHANGE_ROWS)
+                        .show(ui, |ui| {
+                            egui::Frame::NONE
+                                .fill(
+                                    change_color(git::Kind::Deleted, theme.dark)
+                                        .gamma_multiply(0.15),
+                                )
+                                .inner_margin(Margin::symmetric(4, 2))
+                                .show(ui, |ui| {
+                                    let text = old.strip_suffix('\n').unwrap_or(old);
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(text).font(theme.font.clone()),
+                                        )
+                                        .extend()
+                                        .selectable(true),
+                                    );
+                                });
+                        });
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Revert").clicked() {
+                        action = Some(ChangeAction::Revert);
+                    }
+                    if !old.is_empty() && ui.button("Copy").clicked() {
+                        action = Some(ChangeAction::Copy);
+                    }
+                });
+            });
+        })
+        .response
+        .rect;
+    (rect, action)
 }
 
 /// The suggestion list under (or above) the cursor. Returns the index of a

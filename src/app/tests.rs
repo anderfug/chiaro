@@ -1,6 +1,7 @@
 use super::ui::folder_name;
 use super::*;
-use crate::testutil::TempDir;
+use crate::git;
+use crate::testutil::{self, TempDir};
 use egui::accesskit::Role;
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
@@ -314,6 +315,68 @@ fn backspace_goes_to_the_previous_tab_stop() {
     }
     type_text(&mut harness, "b");
     assert_eq!(text(&harness), "int main(void) {b\n}");
+}
+
+#[test]
+fn changes_against_head_show_and_revert() {
+    let base = "int a;\nint b;\n";
+    let dir = project("git-changes", &[("src/demo.c", base)]);
+    if !testutil::git(&dir, &["init", "-q"]) {
+        return; // no git
+    }
+    testutil::git(&dir, &["add", "."]);
+    testutil::git(&dir, &["commit", "-q", "-m", "init"]);
+    let mut harness = app_on(&dir, &["src/demo.c"]);
+    focus_editor(&mut harness);
+
+    // A new line 2: an added change, whose popup reverts it.
+    place_cursor(&mut harness, 6);
+    press(&mut harness, Key::Enter);
+    type_text(&mut harness, "int x;");
+    assert_eq!(text(&harness), "int a;\nint x;\nint b;\n");
+    let doc = harness.state_mut().docs.values_mut().next().unwrap();
+    assert_eq!(
+        doc.git_hunks(),
+        [git::Hunk {
+            old: 1..1,
+            new: 1..2
+        }]
+    );
+    harness.get_by_label("Change at line 2").click();
+    harness.run_steps(2);
+    harness.get_by_label("Revert").click();
+    harness.run_steps(3);
+    assert_eq!(text(&harness), base);
+    assert!(harness.query_by_label("Revert").is_none(), "popup closed");
+    // One undo step brings the line back.
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    harness.run_steps(2);
+    assert_eq!(text(&harness), "int a;\nint x;\nint b;\n");
+
+    // A modified line: the popup shows HEAD's text; Escape closes it.
+    set_text(&mut harness, "int A;\nint b;\n");
+    harness.run_steps(2);
+    harness.get_by_label("Change at line 1").click();
+    harness.run_steps(2);
+    assert!(
+        harness.query_by_label("int a;").is_some(),
+        "HEAD's line shown"
+    );
+    press(&mut harness, Key::Escape);
+    assert!(
+        harness.query_by_label("int a;").is_none(),
+        "Escape closes it"
+    );
+
+    // A commit made outside (the terminal) moves HEAD: the watcher re-reads it.
+    std::fs::write(dir.join("src/demo.c"), "int A;\nint b;\n").unwrap();
+    testutil::git(&dir, &["commit", "-q", "-am", "second"]);
+    assert!(step_until(&mut harness, 10, |h| the_doc(h.state())
+        .git_base
+        .as_deref()
+        == Some("int A;\nint b;\n")));
+    let doc = harness.state_mut().docs.values_mut().next().unwrap();
+    assert!(doc.git_hunks().is_empty());
 }
 
 #[test]

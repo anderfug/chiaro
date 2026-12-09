@@ -24,6 +24,7 @@ use egui::{
 use crate::completion::{self, Session, Trigger};
 use crate::diagnostics::{Diagnostic, LineIndex, Severity, byte_index, char_index};
 use crate::document::{DocId, Document};
+use crate::git;
 use crate::highlight::{self, Highlighter, Theme};
 use crate::indent;
 use crate::signature::{self, Signature};
@@ -44,6 +45,19 @@ pub fn severity_color(s: Severity, dark: bool) -> Color32 {
 }
 
 /// The editor widget's id for `doc` (to give it keyboard focus).
+/// Gutter colour of a change against HEAD (VS Code's).
+pub fn change_color(kind: git::Kind, dark: bool) -> Color32 {
+    let rgb = |c: u32| Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8);
+    match (kind, dark) {
+        (git::Kind::Added, true) => rgb(0x487e02),
+        (git::Kind::Added, false) => rgb(0x48985d),
+        (git::Kind::Modified, true) => rgb(0x1b81a8),
+        (git::Kind::Modified, false) => rgb(0x2090d3),
+        (git::Kind::Deleted, true) => rgb(0xf14c4c),
+        (git::Kind::Deleted, false) => rgb(0xe51400),
+    }
+}
+
 pub fn edit_id(doc: DocId) -> Id {
     Id::unique(("editor", doc))
 }
@@ -92,6 +106,9 @@ pub fn show(
             }
             let popup_id = Id::unique(("completion", doc.id));
             let diag_popup_id = Id::unique(("diagnostic-popup", doc.id));
+            let change_popup_id = Id::unique(("change-popup", doc.id));
+            let mut change_popup: Option<ChangePopup> =
+                ui.data(|d| d.get_temp(change_popup_id)).flatten();
             let focused = ui.memory(|m| m.has_focus(edit_id));
             if !focused {
                 doc.completion = None;
@@ -148,15 +165,30 @@ pub fn show(
                 doc.signature = None;
                 doc.signature_wanted = None;
             }
-            // Then the find bar.
+            // Then the change popup, then the find bar.
+            let change_open = change_popup.is_some();
+            if change_open && !popup_open && !signature_open && take_escape(ui) {
+                change_popup = None;
+            }
             let bar_open = focused && doc.find.is_some();
-            if bar_open && !popup_open && !signature_open && take_escape(ui) {
+            if bar_open && !popup_open && !signature_open && !change_open && take_escape(ui) {
                 doc.find = None;
             }
             let reindent = std::mem::take(&mut doc.pending_reindent);
             let comment = std::mem::take(&mut doc.pending_comment);
             let indented =
                 handle_indent_keys(ui, edit_id, &mut text, reindent, comment, theme.tab_width);
+            // Revert asked from the change popup last frame.
+            let reverted = match (doc.pending_revert.take(), &doc.git_base) {
+                (Some(hunk), Some(base)) => {
+                    let edit = git::revert(&text, base, &hunk);
+                    text = edit.text;
+                    set_cursor(ui, edit_id, edit.cursor);
+                    ui.memory_mut(|m| m.request_focus(edit_id));
+                    true
+                }
+                _ => false,
+            };
 
             // Clicking the completion list or the diagnostic popup must not
             // take focus from the editor.
@@ -166,7 +198,8 @@ pub fn show(
                 .and_then(|p| ui.ctx().layer_id_at(p));
             let foreground = |id| Some(egui::LayerId::new(egui::Order::Foreground, id));
             let pointer_on_popup = (popup_open && layer_under_pointer == foreground(popup_id))
-                || layer_under_pointer == foreground(diag_popup_id);
+                || layer_under_pointer == foreground(diag_popup_id)
+                || layer_under_pointer == foreground(change_popup_id);
             let surrender = ui.ctx().options(|o| o.input_options.surrender_focus_on);
             if pointer_on_popup {
                 ui.ctx().options_mut(|o| {
@@ -185,7 +218,7 @@ pub fn show(
                 // While the list or the parameter hint is open, Escape
                 // closes it instead of unfocusing the editor.
                 let filter = egui::EventFilter {
-                    escape: popup_open || signature_open || bar_open,
+                    escape: popup_open || signature_open || bar_open || change_open,
                     ..edit.get_event_filter()
                 };
                 edit.event_filter(filter)
@@ -214,7 +247,7 @@ pub fn show(
                 drag_autoscroll(ui, p, theme.line_height);
             }
             doc.text = text;
-            changed |= undone || completed || indented || output.response.changed();
+            changed |= undone || completed || indented || reverted || output.response.changed();
             // Names the text area for screen readers (egui_kittest requires it).
             let _ = output
                 .response
@@ -412,6 +445,11 @@ pub fn show(
                 }
             }
 
+            // --- changes against HEAD: a bar at the gutter's right edge, a
+            // wedge where lines were deleted -------------------------------
+            let hunks = doc.git_hunks().to_vec();
+            let change_rects = paint_changes(&painter, galley, origin, gutter_rect, &hunks, theme.dark);
+
             // --- squiggles under diagnostic ranges ---------------------------
             let text_painter = ui.painter_at(output.text_clip_rect.intersect(ui.clip_rect()));
             find::paint_matches(&text_painter, doc, &index, galley, origin, char_w, theme.dark);
@@ -426,7 +464,11 @@ pub fn show(
                 if let Some(row) = galley.rows.get(d.start.line as usize) {
                     let r = row.rect().translate(origin.to_vec2());
                     hit_boxes.push((
-                        Rect::from_x_y_ranges(gutter_rect.x_range(), r.y_range()),
+                        // Short of the change marks, which are clicked.
+                        Rect::from_x_y_ranges(
+                            gutter_rect.left()..=gutter_rect.right() - 8.0,
+                            r.y_range(),
+                        ),
                         di,
                     ));
                 }
@@ -505,6 +547,60 @@ pub fn show(
                 popup.rect = diagnostic_popup(ui, diag_popup_id, popup, theme);
             }
             ui.data_mut(|d| d.insert_temp(diag_popup_id, state));
+
+            // --- change popup: a click on a change mark shows HEAD's lines,
+            // with Revert and Copy -----------------------------------------
+            // Typing or scrolling closes it, and so does a click elsewhere.
+            if change_popup
+                .as_ref()
+                .is_some_and(|p| p.edits != doc.edits || p.origin != origin)
+            {
+                change_popup = None;
+            }
+            let pressed_at =
+                ui.input(|i| i.pointer.any_pressed().then(|| i.pointer.interact_pos()).flatten());
+            let on_mark = |p: Pos2| change_rects.iter().any(|r| r.expand2(CHANGE_HIT).contains(p));
+            if let (Some(popup), Some(p)) = (&change_popup, pressed_at)
+                && !popup.rect.contains(p)
+                && !on_mark(p)
+            {
+                change_popup = None;
+            }
+            for (i, (hunk, rect)) in hunks.iter().zip(&change_rects).enumerate() {
+                let response = ui
+                    .interact(rect.expand2(CHANGE_HIT), Id::unique(("change", doc.id, i)), egui::Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                let _ = response
+                    .clone()
+                    .accessible_name(format!("Change at line {}", hunk.new.start + 1));
+                if response.clicked() {
+                    let same = change_popup.as_ref().is_some_and(|p| p.hunk == *hunk);
+                    change_popup = (!same).then(|| ChangePopup {
+                        hunk: hunk.clone(),
+                        edits: doc.edits,
+                        origin,
+                        pos: Pos2::new(gutter_rect.right() + 6.0, rect.bottom() + 2.0),
+                        rect: Rect::NOTHING,
+                    });
+                }
+            }
+            if let Some(popup) = change_popup.as_mut()
+                && let Some(base) = &doc.git_base
+            {
+                let old = git::old_text(base, &popup.hunk);
+                let (rect, action) = change_popup_ui(ui, change_popup_id, popup, old, theme);
+                popup.rect = rect;
+                match action {
+                    Some(ChangeAction::Revert) => {
+                        doc.pending_revert = Some(popup.hunk.clone());
+                        ui.ctx().request_repaint();
+                        change_popup = None;
+                    }
+                    Some(ChangeAction::Copy) => ui.ctx().copy_text(old.to_string()),
+                    None => {}
+                }
+            }
+            ui.data_mut(|d| d.insert_temp(change_popup_id, change_popup));
         });
     doc.scroll = scrolled.state.clamped_offset();
     let now = ui.input(|i| i.time);
@@ -543,6 +639,69 @@ fn drag_autoscroll(ui: &Ui, pointer: Pos2, row_h: f32) {
 
 /// Line `line`'s number (0-based in, 1-based shown) in the gutter, right
 /// edge at `right`, centred on `y` (the editor's and the viewer's).
+/// Paint the change marks of `hunks` in the gutter; the screen rect of each
+/// (the bar, or around the wedge).
+fn paint_changes(
+    painter: &egui::Painter,
+    galley: &Galley,
+    origin: Pos2,
+    gutter: Rect,
+    hunks: &[git::Hunk],
+    dark: bool,
+) -> Vec<Rect> {
+    let row_rect = |i: usize| {
+        galley
+            .rows
+            .get(i)
+            .or(galley.rows.last())
+            .map(|r| r.rect().translate(origin.to_vec2()))
+    };
+    let visible = painter.clip_rect();
+    let mut rects = Vec::new();
+    for hunk in hunks {
+        let color = change_color(hunk.kind(), dark);
+        let x = gutter.right() - 3.0..=gutter.right();
+        let rect = if hunk.kind() == git::Kind::Deleted {
+            // On the boundary above the line after the deleted ones (below
+            // the last row when they were at the end).
+            let Some(r) = row_rect(hunk.new.start) else {
+                continue;
+            };
+            let y = if hunk.new.start < galley.rows.len() {
+                r.top()
+            } else {
+                r.bottom()
+            };
+            let rect =
+                Rect::from_x_y_ranges(gutter.right() - 6.0..=gutter.right(), y - 4.0..=y + 4.0);
+            if rect.intersects(visible) {
+                painter.add(Shape::convex_polygon(
+                    vec![
+                        rect.left_top(),
+                        Pos2::new(rect.right(), y),
+                        rect.left_bottom(),
+                    ],
+                    color,
+                    Stroke::NONE,
+                ));
+            }
+            rect
+        } else {
+            let (Some(top), Some(bottom)) = (row_rect(hunk.new.start), row_rect(hunk.new.end - 1))
+            else {
+                continue;
+            };
+            let rect = Rect::from_x_y_ranges(x, top.top()..=bottom.bottom());
+            if rect.intersects(visible) {
+                painter.rect_filled(rect, 0.0, color);
+            }
+            rect
+        };
+        rects.push(rect);
+    }
+    rects
+}
+
 fn paint_line_number(
     painter: &egui::Painter,
     right: f32,
