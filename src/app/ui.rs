@@ -1049,7 +1049,6 @@ impl TabViewer for Viewer<'_> {
     fn title(&mut self, tab: &mut DocId) -> egui::WidgetText {
         match self.docs.get(tab) {
             Some(doc) => {
-                let (errors, _) = doc.counts();
                 let mut title = doc.file_name();
                 if doc.big {
                     title.push_str(" (big)");
@@ -1057,20 +1056,11 @@ impl TabViewer for Viewer<'_> {
                 if doc.dirty {
                     title.push_str(" •");
                 }
+                // The tree's git colour.
                 let text = RichText::new(title);
-                // The viewer draws no diagnostics, so the tab doesn't either.
-                // Errors first, then the tree's git colour.
-                let git = self.git.and_then(|g| g.get(&doc.canonical));
-                if errors > 0 && doc.view.is_none() {
-                    text.color(editor::severity_color(
-                        crate::diagnostics::Severity::Error,
-                        self.theme.dark,
-                    ))
-                    .into()
-                } else if let Some(&status) = git {
-                    text.color(self.theme.git_color(status)).into()
-                } else {
-                    text.into()
+                match self.git.and_then(|g| g.get(&doc.canonical)) {
+                    Some(&status) => text.color(self.theme.git_color(status)).into(),
+                    None => text.into(),
                 }
             }
             None => "?".into(),
