@@ -139,6 +139,15 @@ pub fn looks_binary(bytes: &[u8]) -> bool {
     bytes[..bytes.len().min(8192)].contains(&0)
 }
 
+/// What [`Document::reload_from_disk`] did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Reload {
+    Unchanged,
+    Reloaded,
+    /// The file no longer exists (e.g. not on the new branch).
+    Gone,
+}
+
 impl Document {
     /// Open `path`; `cpp_project` decides the language of `.h` files, and
     /// files over `big_limit` bytes are big.
@@ -342,6 +351,34 @@ impl Document {
         self.saved_hash = if self.big { 0 } else { hash_str(&self.text) };
         self.dirty = false;
         Ok(())
+    }
+
+    /// Take the file's text from disk if it changed there (a branch switch,
+    /// a pull, `git restore`...) and this buffer has no unsaved edits. Not
+    /// for the viewer's documents. The undo history starts over: an undo must
+    /// not bring the old text back (autosave would write it).
+    pub fn reload_from_disk(&mut self) -> Reload {
+        if self.dirty || self.view.is_some() {
+            return Reload::Unchanged;
+        }
+        let Ok(bytes) = std::fs::read(&self.path) else {
+            return if self.path.exists() {
+                Reload::Unchanged
+            } else {
+                Reload::Gone
+            };
+        };
+        let text = String::from_utf8(bytes)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+        if hash_str(&text) == self.saved_hash {
+            return Reload::Unchanged;
+        }
+        self.text = text;
+        self.saved_hash = hash_str(&self.text);
+        self.mark_edited();
+        self.undo = Default::default();
+        self.read_git_base();
+        Reload::Reloaded
     }
 
     /// Call after the editor changed `text`.

@@ -495,6 +495,40 @@ fn git_status_follows_saves_and_git() {
 }
 
 #[test]
+fn branch_switch_in_the_terminal_reloads_open_files() {
+    let dir = project("git-reload", &[("src/a.c", "int main_a;\n")]);
+    let git = |args: &[&str]| testutil::git(&dir, args);
+    if !git(&["init", "-q", "-b", "main"]) {
+        return; // no git
+    }
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "init"]);
+    git(&["switch", "-q", "-c", "feature"]);
+    dir.write("src/a.c", "int feature_a;\n");
+    dir.write("src/only.c", "int only;\n");
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "feature"]);
+    let mut harness = app_on(&dir, &["src/a.c", "src/only.c"]);
+    assert_eq!(harness.state().docs.len(), 2);
+
+    // Back to main: a.c shows main's text, unedited; only.c is gone.
+    git(&["switch", "-q", "main"]);
+    assert!(step_until(&mut harness, 10, |h| h.state().docs.len() == 1));
+    let doc = the_doc(harness.state());
+    assert_eq!(doc.text, "int main_a;\n");
+    assert!(!doc.dirty);
+    // An undo doesn't bring the other branch's text back.
+    focus_editor(&mut harness);
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    harness.run_steps(2);
+    assert_eq!(text(&harness), "int main_a;\n");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("src/a.c")).unwrap(),
+        "int main_a;\n"
+    );
+}
+
+#[test]
 fn smart_indent_and_reindent() {
     let dir = project("indent", &[("src/demo.c", "")]);
     let mut harness = app_on(&dir, &["src/demo.c"]);

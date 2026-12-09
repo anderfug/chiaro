@@ -27,7 +27,7 @@ use std::sync::mpsc::{Receiver, channel};
 use crate::completion;
 use crate::config::Config;
 use crate::diagnostics::{LineIndex, LspPos, Severity, byte_index, char_index};
-use crate::document::{DocId, Document, Jump};
+use crate::document::{DocId, Document, Jump, Reload};
 use crate::editor;
 use crate::highlight::{self, Highlighter, Theme};
 use crate::history::{self, History};
@@ -619,6 +619,24 @@ impl App {
     }
 
     /// Remove the tab and the document.
+    /// After git activity: open files that changed on disk show the new
+    /// text, and tabs of files that are gone close (unedited ones only).
+    fn reload_changed_docs(&mut self) {
+        let mut gone = Vec::new();
+        for doc in self.docs.values_mut() {
+            match doc.reload_from_disk() {
+                Reload::Gone => gone.push(doc.id),
+                Reload::Reloaded => {
+                    self.log.push(format!("reloaded {}", doc.path.display()));
+                }
+                Reload::Unchanged => {}
+            }
+        }
+        for id in gone {
+            self.close_doc(id);
+        }
+    }
+
     fn close_doc(&mut self, id: DocId) {
         if let Some(tab) = self.dock.find_tab(&id) {
             self.dock.remove_tab(tab);
@@ -907,6 +925,7 @@ impl eframe::App for App {
             self.scan_symbols();
         }
         if changes.git {
+            self.reload_changed_docs();
             self.docs.values_mut().for_each(Document::read_git_base);
         }
         // New, renamed or deleted files (not build output), and commits,
