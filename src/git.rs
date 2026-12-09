@@ -45,6 +45,8 @@ pub enum FileStatus {
 /// The current branch and the files with a [`FileStatus`].
 #[derive(Debug, Default, PartialEq)]
 pub struct Status {
+    /// The root is inside a git repository (and git runs).
+    pub repo: bool,
     pub branch: Option<String>,
     /// By absolute path.
     pub files: HashMap<PathBuf, FileStatus>,
@@ -71,15 +73,75 @@ pub fn status(root: &Path) -> Status {
     let Some(top) = git(&["rev-parse", "--show-toplevel"]) else {
         return Status::default();
     };
-    git(&[
+    let args = [
         "status",
         "--porcelain=v1",
         "-z",
         "-b",
         "--untracked-files=all",
-    ])
-    .map(|out| parse_status(&out, Path::new(top.trim_end())))
-    .unwrap_or_default()
+    ];
+    let status = git(&args)
+        .map(|out| parse_status(&out, Path::new(top.trim_end())))
+        .unwrap_or_default();
+    Status {
+        repo: true,
+        ..status
+    }
+}
+
+/// Run `git -C root args`, with `stdin` as its input. Its output, or what it
+/// said went wrong (stderr, else stdout: e.g. "nothing to commit").
+pub fn run(root: &Path, args: &[&str], stdin: Option<&str>) -> Result<String, String> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot run git: {e}"))?;
+    if let (Some(text), Some(mut input)) = (stdin, child.stdin.take()) {
+        let _ = input.write_all(text.as_bytes());
+    }
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    let text = |b: &[u8]| String::from_utf8_lossy(b).trim_end().to_string();
+    if out.status.success() {
+        Ok(text(&out.stdout))
+    } else {
+        let err = text(&out.stderr);
+        Err(if err.is_empty() {
+            text(&out.stdout)
+        } else {
+            err
+        })
+    }
+}
+
+/// The repository's local branches.
+pub fn branches(root: &Path) -> Vec<String> {
+    run(root, &["branch", "--format=%(refname:short)"], None)
+        .map(|out| out.lines().map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+/// Why `name` can't be a new branch (`None`: it can).
+pub fn branch_name_error(root: &Path, name: &str) -> Option<String> {
+    if name.is_empty() {
+        Some("enter a name".into())
+    } else if run(root, &["check-ref-format", "--branch", name], None).is_err() {
+        Some(format!("\"{name}\" is not a valid branch name"))
+    } else if branches(root).iter().any(|b| b == name) {
+        Some(format!("branch {name} already exists"))
+    } else {
+        None
+    }
 }
 
 /// Parse `git status --porcelain=v1 -z -b`: a `## branch...upstream` header,
@@ -311,6 +373,7 @@ mod tests {
         if !git(&["init", "-q", "-b", "trunk"]) {
             return; // no git
         }
+        assert!(status(&dir).repo);
         let changed = dir.write("app/src/a.c", "int a;\n");
         dir.write("app/src/same.c", "int s;\n");
         git(&["add", "."]);
@@ -337,6 +400,44 @@ mod tests {
                 "from {root:?}"
             );
         }
+    }
+
+    #[test]
+    fn run_branches_and_names() {
+        let dir = TempDir::new("git-run");
+        if !testutil::git(&dir, &["init", "-q", "-b", "main"]) {
+            return; // no git
+        }
+        dir.write("a.c", "int a;\n");
+        assert_eq!(run(&dir, &["add", "a.c"], None), Ok(String::new()));
+        // The message through stdin, several lines.
+        let commit = [
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "-F",
+            "-",
+        ];
+        assert!(run(&dir, &commit, Some("First\n\nBody\n")).is_ok());
+        let msg = run(&dir, &["log", "-1", "--format=%B"], None).unwrap();
+        assert_eq!(msg, "First\n\nBody");
+        // Nothing to commit: git says so on stdout.
+        let err = run(&dir, &commit, Some("again")).unwrap_err();
+        assert!(err.contains("nothing"), "{err}");
+        assert!(run(&dir, &["switch", "nope"], None).is_err());
+        run(&dir, &["branch", "dev"], None).unwrap();
+        assert_eq!(branches(&dir), ["dev", "main"]);
+        assert_eq!(branch_name_error(&dir, "new-thing"), None);
+        assert!(branch_name_error(&dir, "dev").unwrap().contains("exists"));
+        assert!(
+            branch_name_error(&dir, "a..b")
+                .unwrap()
+                .contains("not a valid")
+        );
+        assert!(branch_name_error(&dir, "").is_some());
     }
 
     #[test]

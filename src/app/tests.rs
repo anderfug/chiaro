@@ -528,6 +528,64 @@ fn branch_switch_in_the_terminal_reloads_open_files() {
     );
 }
 
+/// The project's current branch, as `git status` last said.
+fn branch(app: &App) -> Option<String> {
+    app.project.as_ref().and_then(|p| p.git.branch.clone())
+}
+
+#[test]
+fn branch_menu_creates_and_switches_branches() {
+    let dir = project("git-branches", &[("src/a.c", "int main_a;\n")]);
+    let git = |args: &[&str]| testutil::git(&dir, args);
+    if !git(&["init", "-q", "-b", "main"]) {
+        return; // no git
+    }
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "init"]);
+    let mut harness = app_on(&dir, &["src/a.c"]);
+
+    // New Branch from the status bar's branch menu: an invalid name is
+    // refused in the dialog, then "feature" is made and checked out.
+    harness.get_by_label("main").click();
+    harness.run_steps(2);
+    harness.get_by_label("New Branch…").click();
+    harness.run_steps(2);
+    type_in_field(&mut harness, 0, "bad..name");
+    press(&mut harness, Key::Enter);
+    assert!(harness.query_by_label_contains("not a valid").is_some());
+    harness.get_by_role(Role::TextInput).focus();
+    harness.run_steps(1);
+    for _ in 0.."bad..name".len() {
+        harness.key_press(Key::Backspace);
+    }
+    type_in_field(&mut harness, 0, "feature");
+    press(&mut harness, Key::Enter);
+    assert!(step_until(&mut harness, 10, |h| branch(h.state())
+        .as_deref()
+        == Some("feature")));
+    assert!(
+        harness.query_by_label("feature").is_some(),
+        "shown in the status bar"
+    );
+
+    // A commit on feature (an edit in the app, committed in the terminal).
+    set_text(&mut harness, "int feature_a;\n");
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::S);
+    harness.run_steps(2);
+    git(&["commit", "-q", "-am", "feature"]);
+
+    // Back to main from the menu: the open file shows main's text again.
+    harness.get_by_label("feature").click();
+    harness.run_steps(2);
+    harness.get_by_label("main").click();
+    assert!(step_until(&mut harness, 10, |h| branch(h.state())
+        .as_deref()
+        == Some("main")));
+    assert!(step_until(&mut harness, 10, |h| the_doc(h.state()).text
+        == "int main_a;\n"));
+    assert!(!the_doc(harness.state()).dirty);
+}
+
 #[test]
 fn smart_indent_and_reindent() {
     let dir = project("indent", &[("src/demo.c", "")]);

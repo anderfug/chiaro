@@ -45,6 +45,8 @@ src/
   app/clangd.rs    clangd lifecycle, debounced didChange (300 ms), DIAGNOSTICS_HOLD (2000 ms),
                    completion/signature requests and replies
   app/configure.rs BuildSystem; CMake / Makefile configure job (one background thread)
+  app/git_ui.rs    git commands: branch menu (status bar), New Branch dialog, the background
+                   git job (`GitJob`), after_git_change
   app/search_ui.rs Find in Project modal (Ctrl+Shift+F/R): background search, hits, replace
   app/files_ui.rs  file-tree actions: New File/Folder, Rename (= move), Delete dialogs; tabs
                    and clangd follow moves
@@ -64,7 +66,7 @@ src/
   signature.rs     pure: parse signature help (UTF-16 label offsets → bytes, active param),
                    doxygen \brief summary + \param texts; Trigger
   git.rs           git CLI: head_text (the file in HEAD), status (branch + FileStatus per
-                   file); pure: parse_status, hunks (similar line diff), Hunk/Kind, old_text,
+                   file), run (any command, stdin), branches, branch_name_error; pure: parse_status, hunks (similar line diff), Hunk/Kind, old_text,
                    revert
   search.rs        pure text search: find_all, next_match, replace_all; search_project (no index),
                    replace in files on disk
@@ -120,6 +122,7 @@ testproject/        the user's own projects for real-world checks (git-ignored; 
 | Theme in `config.toml`, Open Recent, last project reopens, tabs and positions restored | ✅ |
 | Git: change marks against HEAD in the gutter (live), click one (or ⌘/Ctrl+Shift+D) for HEAD's lines with Revert/Copy | ✅ tests; marks seen in the real app, popup not yet tried by hand |
 | Git status colours on file tree and tab names (changed, added, untracked, conflict), branch in the status bar | ✅ checked in the real app (dark and light) |
+| Git: switch branch and New Branch from the status bar's branch menu; open files reload after git changes them | ✅ tests |
 | Intel macOS build | ⏳ cfg-gated; not yet built on a real Mac |
 
 ## Roadmap
@@ -319,6 +322,7 @@ Dev hooks for scripted checks:
 - **Status** (`git::status`): `git -C <root> --no-optional-locks status --porcelain=v1 -z -b --untracked-files=all`, paths joined to `rev-parse --show-toplevel` (the repo may be above the root). `--no-optional-locks` is required: a plain `git status` refreshes the index (`index.lock` → `index`), the watcher reports that as `.git` activity, which would run it again, forever. Synchronous (~2 ms) into `Project::git` on project open, on watcher `scanned || git` changes, after every save (`App::write_doc`: the watcher reports only creates, removes and renames, not writes) and after Replace in closed files. A repo above the root still refreshes on saves, not on commits (only a `.git` inside the root is watched).
 - **`FileStatus`** (`parse_status`): any `U`, `AA` or `DD` → Conflict; `??` → Untracked; other `D` → left out (deleted files aren't shown); `A` in X → Added; anything else (`M`, `R`, `T`, …) → Modified. Rename/copy entries are followed by the old path, skipped. Branch from the `## …` header (`main...origin/main` → `main`, `No commits yet on main` → `main`, detached → `HEAD (detached)`), shown after the root in the status bar.
 - **Colours** (`Theme::git_color`, IntelliJ's scheme): modified blue, added green, untracked red-brown, conflict the error red. File names only (folders aren't tinted). In the tree the git colour comes before the ignored and the selected colour, except untracked files in an ignored place, which keep the ignored colour (a build folder not in `.gitignore` would turn all red). Tab titles get the git colour too (by `Document::canonical`); clangd errors don't colour tabs (the tree's error dot and the status bar's count show them).
+- **Commands** (`app/git_ui.rs`): reads (status, branches, HEAD text) run synchronously; commands that change things and may take a while (switch, commit: hooks, big checkouts) run as one background job (`App::git_job`, `git::run` on a thread, polled by `poll_git_job`; one at a time, menu items disabled meanwhile). Its output goes to the Output log, a failure's first line to the status bar; then `after_git_change` re-reads status and HEAD and reloads changed files. Switching (the status bar's branch name is a `menu_button`: local branches, then New Branch…) first saves every edited file (`save_before_closing_all`) and refuses if one can't be saved; git itself refuses when local changes would be overwritten (its message is shown). New Branch (`switch -c`, from the current commit) checks the name first (`git check-ref-format --branch`, existing branches) and shows the problem in the dialog.
 - **Change popup keys:** ⌘/Ctrl+Shift+D (`SHOW_CHANGE`, also in the Edit menu) sets `Document::pending_change`; the editor opens the hunk on the cursor's line (for a deletion, the line below or above where it was) like a click. Only this open focuses Revert (`ChangePopup::focus`), so Enter/Space click it (egui's own); `button_keys` locks the arrows and Tab on the focused button (`set_focus_lock_filter`, else egui moves focus out of the popup) and moves between the buttons, wrapping. When the popup closes while one of its buttons had focus (Esc, the shortcut, Revert), the editor gets focus back unless something else took it, and, except after Revert, the selection saved at open (`ChangePopup::restore`, anchor and cursor): egui's unfocused `TextEdit` collapses a selection to its cursor.
 
 ### Build system / toolchain

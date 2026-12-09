@@ -4,6 +4,7 @@
 mod clangd;
 mod configure;
 mod files_ui;
+mod git_ui;
 mod icons;
 mod search_ui;
 #[cfg(test)]
@@ -120,6 +121,10 @@ pub struct App {
     file_dialog: Option<files_ui::FileDialog>,
     /// The Go to Line dialog's input, while open.
     goto_line: Option<String>,
+    /// The git command running in the background, and its result.
+    git_job: Option<(git_ui::GitJob, Receiver<Result<String, String>>)>,
+    /// The New Branch dialog, while open.
+    new_branch: Option<git_ui::NewBranch>,
     /// Expand the file tree down to this path next frame (a new or moved item).
     reveal: Option<PathBuf>,
     /// The file tree's keyboard cursor (shown while the tree has focus).
@@ -222,6 +227,8 @@ impl App {
             confirm_switch: None,
             file_dialog: None,
             goto_line: None,
+            git_job: None,
+            new_branch: None,
             reveal: None,
             tree_cursor: None,
             tree_rows: Vec::new(),
@@ -914,6 +921,7 @@ impl eframe::App for App {
         // Background work first, so this frame shows the latest state.
         self.poll_lsp();
         self.poll_job();
+        self.poll_git_job();
         self.poll_symbols();
         self.poll_project_search();
         let changes = self
@@ -1023,6 +1031,7 @@ impl eframe::App for App {
         self.request_signature();
         self.project_search_modal(&ctx);
         self.file_dialog_modal(&ctx);
+        self.new_branch_modal(&ctx);
         self.dialogs(&ctx);
         self.maybe_screenshot(&ctx);
     }

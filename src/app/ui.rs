@@ -268,9 +268,9 @@ impl App {
                 Some(root) => ui.label(root.display().to_string()),
                 None => ui.weak("no project"),
             };
-            if let Some(branch) = self.project.as_ref().and_then(|p| p.git.branch.as_ref()) {
+            if let Some(branch) = self.project.as_ref().and_then(|p| p.git.branch.clone()) {
                 ui.separator();
-                ui.label(branch);
+                self.branch_menu(ui, &branch);
             }
             ui.separator();
             ui.label(&self.lsp_status);
@@ -590,7 +590,7 @@ impl App {
     }
 
     /// The names of the files with unsaved changes.
-    fn unsaved_names(&self) -> String {
+    pub(super) fn unsaved_names(&self) -> String {
         let mut names: Vec<String> = self
             .docs
             .values()
