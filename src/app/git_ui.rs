@@ -11,7 +11,27 @@ pub(super) enum GitJob {
     Switch(String),
     NewBranch(String),
     Commit,
+    Fetch,
+    Pull,
+    Push,
 }
+
+impl GitJob {
+    /// Talks to a remote: run without login prompts (`git::run_remote`).
+    fn remote(&self) -> bool {
+        matches!(self, Self::Fetch | Self::Pull | Self::Push)
+    }
+}
+
+/// git's words when it needed a login it wasn't allowed to ask for.
+const LOGIN_ERRORS: [&str; 6] = [
+    "Authentication failed",
+    "Permission denied",
+    "could not read Username",
+    "could not read Password",
+    "terminal prompts disabled",
+    "Host key verification failed",
+];
 
 /// The Commit dialog, while open (its message lives in `App`, kept when
 /// the dialog closes).
@@ -66,6 +86,35 @@ impl App {
         });
     }
 
+    /// Commits to push and to pull, after the branch name: `↑2 ↓1`
+    /// (monospace: the proportional font has no arrows). Nothing when in
+    /// sync or without an upstream.
+    pub(super) fn ahead_behind(&self, ui: &mut egui::Ui) {
+        let Some(git) = self.project.as_ref().map(|p| &p.git) else {
+            return;
+        };
+        let mut parts = Vec::new();
+        if git.ahead > 0 {
+            parts.push(format!("↑{}", git.ahead));
+        }
+        if git.behind > 0 {
+            parts.push(format!("↓{}", git.behind));
+        }
+        if parts.is_empty() {
+            return;
+        }
+        let commits = |n: usize| if n == 1 { "commit" } else { "commits" };
+        let hover = format!(
+            "{} {} to push, {} {} to pull (as of the last fetch)",
+            git.ahead,
+            commits(git.ahead),
+            git.behind,
+            commits(git.behind)
+        );
+        let text = RichText::new(parts.join(" ")).monospace().weak();
+        ui.label(text).on_hover_text(hover);
+    }
+
     /// The Git menu.
     pub(super) fn git_menu(&mut self, ui: &mut egui::Ui) {
         let repo = self.git_root().is_some();
@@ -79,6 +128,35 @@ impl App {
         {
             self.open_commit();
         }
+        let has_remote = self
+            .git_root()
+            .is_some_and(|root| !git::remotes(&root).is_empty());
+        let on_branch = self.project.as_ref().is_some_and(|p| {
+            p.git
+                .branch
+                .as_ref()
+                .is_some_and(|b| b != "HEAD (detached)")
+        });
+        let remote_ok = repo && idle && has_remote;
+        if ui
+            .add_enabled(remote_ok, egui::Button::new("Pull"))
+            .clicked()
+        {
+            self.pull();
+        }
+        if ui
+            .add_enabled(remote_ok && on_branch, egui::Button::new("Push"))
+            .clicked()
+        {
+            self.push();
+        }
+        if ui
+            .add_enabled(remote_ok, egui::Button::new("Fetch"))
+            .clicked()
+        {
+            self.start_git_job(GitJob::Fetch, vec!["fetch".into()], None);
+        }
+        ui.separator();
         if ui
             .add_enabled(repo && idle, egui::Button::new("New Branch…"))
             .clicked()
@@ -301,6 +379,36 @@ impl App {
         self.read_git_status();
     }
 
+    /// Save every edited file, then `git pull --ff-only` (never merges:
+    /// diverged branches are left to the terminal).
+    pub(super) fn pull(&mut self) {
+        if !self.save_before_closing_all() {
+            self.status = format!("not pulling: unsaved {}", self.unsaved_names());
+            return;
+        }
+        let args = vec!["pull".into(), "--ff-only".into()];
+        self.start_git_job(GitJob::Pull, args, None);
+    }
+
+    /// `git push`; a branch's first push creates it on the remote (`origin`,
+    /// else the first one) and makes it the branch's upstream.
+    pub(super) fn push(&mut self) {
+        let (Some(root), Some(project)) = (self.git_root(), self.project.as_ref()) else {
+            return;
+        };
+        let mut args = vec!["push".to_string()];
+        if project.git.upstream.is_none() {
+            let remotes = git::remotes(&root);
+            let Some(remote) = remotes.iter().find(|r| *r == "origin").or(remotes.first()) else {
+                self.status = "no remote to push to (git remote add …)".into();
+                return;
+            };
+            let branch = project.git.branch.clone().unwrap_or_default();
+            args.extend(["-u".into(), remote.clone(), branch]);
+        }
+        self.start_git_job(GitJob::Push, args, None);
+    }
+
     /// Save every edited file, then switch to the branch (`new`: make it
     /// first, from the current commit).
     fn switch_branch(&mut self, name: String, new: bool) {
@@ -375,9 +483,15 @@ impl App {
         self.log_line(format!("git {}", args.join(" ")));
         let (tx, rx) = channel();
         let wake = self.wake();
+        let remote = job.remote();
         std::thread::spawn(move || {
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
-            let _ = tx.send(git::run(&root, &args, stdin.as_deref()));
+            let result = if remote {
+                git::run_remote(&root, &args)
+            } else {
+                git::run(&root, &args, stdin.as_deref())
+            };
+            let _ = tx.send(result);
             wake();
         });
         self.git_job = Some((job, rx));
@@ -405,6 +519,9 @@ impl App {
                         let head = git::run(&root, &["log", "-1", "--format=%h %s"], None);
                         format!("committed {}", head.unwrap_or_default())
                     }
+                    GitJob::Fetch => "fetched".into(),
+                    GitJob::Pull => "pulled".into(),
+                    GitJob::Push => "pushed".into(),
                 };
                 let status = self.status.clone();
                 self.log_line(status);
@@ -413,8 +530,13 @@ impl App {
                 for line in err.lines() {
                     self.log_line(line.to_string());
                 }
-                let first = err.lines().next().unwrap_or("failed");
-                self.status = format!("git: {first}");
+                self.status = if LOGIN_ERRORS.iter().any(|e| err.contains(e)) {
+                    "git: login needed: run the command once in a terminal \
+                     (or add the key to ssh-agent)"
+                        .into()
+                } else {
+                    format!("git: {}", summary(&err))
+                };
                 if let (GitJob::Commit, Some(dialog)) = (job, self.commit.as_mut()) {
                     dialog.error = Some(err);
                 }
@@ -473,4 +595,38 @@ fn paths_of(change: &git::Change) -> Vec<PathBuf> {
     std::iter::once(change.path.clone())
         .chain(change.from.clone())
         .collect()
+}
+
+/// The line of git's error output that says what happened: a rejected
+/// push's `! [rejected] main -> main (fetch first)`, else the `fatal:` or
+/// `error:` line, else the first.
+fn summary(err: &str) -> &str {
+    let find = |pat: &str| err.lines().find(|l| l.contains(pat));
+    find("[rejected]")
+        .or_else(|| find("fatal:"))
+        .or_else(|| find("error:"))
+        .or_else(|| err.lines().next())
+        .unwrap_or("failed")
+        .trim()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn summary_line() {
+        let push = "To /r.git\n ! [rejected]        main -> main (fetch first)\n\
+                    error: failed to push some refs to '/r.git'\nhint: Updates were rejected";
+        assert_eq!(
+            super::summary(push),
+            "! [rejected]        main -> main (fetch first)"
+        );
+        let pull = "hint: Diverging branches can't be fast-forwarded\n\
+                    fatal: Not possible to fast-forward, aborting.";
+        assert_eq!(
+            super::summary(pull),
+            "fatal: Not possible to fast-forward, aborting."
+        );
+        assert_eq!(super::summary("just this"), "just this");
+        assert_eq!(super::summary(""), "failed");
+    }
 }

@@ -48,6 +48,11 @@ pub struct Status {
     /// The root is inside a git repository (and git runs).
     pub repo: bool,
     pub branch: Option<String>,
+    /// The branch it tracks (`origin/main`), if any.
+    pub upstream: Option<String>,
+    /// Commits to push and to pull, as of the last fetch.
+    pub ahead: usize,
+    pub behind: usize,
     /// The repository's top folder.
     pub top: PathBuf,
     /// By absolute path (deleted files left out).
@@ -155,12 +160,55 @@ pub fn status(root: &Path) -> Status {
 /// Run `git -C root args`, with `stdin` as its input. Its output, or what it
 /// said went wrong (stderr, else stdout: e.g. "nothing to commit").
 pub fn run(root: &Path, args: &[&str], stdin: Option<&str>) -> Result<String, String> {
+    let mut git = Command::new("git");
+    git.arg("-C").arg(root).args(args);
+    finish(git, stdin)
+}
+
+/// [`run`] for commands that talk to a remote (pull, push, fetch): they
+/// never ask for a login, they fail. No terminal or GUI password prompts,
+/// and ssh in batch mode (no passphrase or new-host questions; keys in
+/// ssh-agent still work), unless the user has their own ssh command set up.
+/// Started from a terminal, ssh would otherwise ask on it, and wait.
+pub fn run_remote(root: &Path, args: &[&str]) -> Result<String, String> {
+    let mut git = Command::new("git");
+    git.arg("-C")
+        .arg(root)
+        .args(["-c", "core.askPass="])
+        // Give up on a stalled HTTP transfer.
+        .args([
+            "-c",
+            "http.lowSpeedLimit=1000",
+            "-c",
+            "http.lowSpeedTime=30",
+        ])
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env_remove("GIT_ASKPASS")
+        .env_remove("SSH_ASKPASS");
+    let own_ssh = std::env::var_os("GIT_SSH_COMMAND").is_some()
+        || run(root, &["config", "core.sshCommand"], None).is_ok();
+    if !own_ssh {
+        git.env(
+            "GIT_SSH_COMMAND",
+            "ssh -o BatchMode=yes -o ConnectTimeout=15",
+        );
+    }
+    finish(git, None)
+}
+
+/// The repository's remotes (`origin`...).
+pub fn remotes(root: &Path) -> Vec<String> {
+    run(root, &["remote"], None)
+        .map(|out| out.lines().map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+/// Run `git`, feeding it `stdin`; see [`run`].
+fn finish(mut git: Command, stdin: Option<&str>) -> Result<String, String> {
     use std::io::Write;
     use std::process::Stdio;
-    let mut child = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(args)
+    let mut child = git
         .stdin(if stdin.is_some() {
             Stdio::piped()
         } else {
@@ -217,12 +265,7 @@ fn parse_status(out: &str, top: &Path) -> Status {
     let mut fields = out.split('\0');
     while let Some(entry) = fields.next() {
         if let Some(head) = entry.strip_prefix("## ") {
-            let name = head.strip_prefix("No commits yet on ").unwrap_or(head);
-            status.branch = Some(if name.starts_with("HEAD (no branch)") {
-                "HEAD (detached)".to_string()
-            } else {
-                name.split("...").next().unwrap_or(name).to_string()
-            });
+            parse_head(head, &mut status);
             continue;
         }
         let mut xy = entry.chars();
@@ -285,6 +328,31 @@ fn parse_log(out: &str) -> Vec<LogEntry> {
             })
         })
         .collect()
+}
+
+/// The `## ` header of `git status -b`: `main...origin/main [ahead 1,
+/// behind 2]`, `No commits yet on main`, `HEAD (no branch)`.
+fn parse_head(head: &str, status: &mut Status) {
+    let head = head.strip_prefix("No commits yet on ").unwrap_or(head);
+    if head.starts_with("HEAD (no branch)") {
+        status.branch = Some("HEAD (detached)".into());
+        return;
+    }
+    let (refs, counts) = head.split_once(" [").unwrap_or((head, ""));
+    let (branch, upstream) = match refs.split_once("...") {
+        Some((branch, upstream)) => (branch, Some(upstream.to_string())),
+        None => (refs, None),
+    };
+    status.branch = Some(branch.to_string());
+    status.upstream = upstream;
+    for part in counts.trim_end_matches(']').split(", ") {
+        let n = |word: &str| part.strip_prefix(word).and_then(|n| n.trim().parse().ok());
+        if let Some(n) = n("ahead") {
+            status.ahead = n;
+        } else if let Some(n) = n("behind") {
+            status.behind = n;
+        }
+    }
 }
 
 /// Stage `paths` as they are now (new, changed and deleted files).
@@ -634,6 +702,92 @@ mod tests {
         }
         let subjects: Vec<_> = super::log(&dir, 2).into_iter().map(|e| e.subject).collect();
         assert_eq!(subjects, ["three", "two"]);
+    }
+
+    #[test]
+    fn status_header() {
+        let head = |h: &str| {
+            let s = parse_status(&format!("## {h}\0"), Path::new("/r"));
+            (s.branch.unwrap(), s.upstream, s.ahead, s.behind)
+        };
+        let up = |u: &str| Some(u.to_string());
+        assert_eq!(head("main"), ("main".into(), None, 0, 0));
+        assert_eq!(
+            head("main...origin/main"),
+            ("main".into(), up("origin/main"), 0, 0)
+        );
+        assert_eq!(
+            head("dev...origin/dev [ahead 1]"),
+            ("dev".into(), up("origin/dev"), 1, 0)
+        );
+        assert_eq!(
+            head("dev...origin/dev [behind 12]"),
+            ("dev".into(), up("origin/dev"), 0, 12)
+        );
+        assert_eq!(
+            head("main...origin/main [ahead 3, behind 2]"),
+            ("main".into(), up("origin/main"), 3, 2)
+        );
+        assert_eq!(
+            head("x...origin/x [gone]"),
+            ("x".into(), up("origin/x"), 0, 0)
+        );
+        assert_eq!(head("No commits yet on main"), ("main".into(), None, 0, 0));
+        assert_eq!(
+            head("HEAD (no branch)"),
+            ("HEAD (detached)".into(), None, 0, 0)
+        );
+    }
+
+    #[test]
+    fn remote_commands() {
+        // A bare repository as the remote, and two clones of it.
+        let dir = TempDir::new("git-remote");
+        let remote = dir.join("remote.git");
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        if !testutil::git(&dir, &["init", "-q", "--bare", "-b", "main", "remote.git"]) {
+            return; // no git
+        }
+        testutil::git(&dir, &["init", "-q", "-b", "main", "a"]);
+        testutil::git(&a, &["remote", "add", "origin", remote.to_str().unwrap()]);
+        let commit = |repo: &Path, text: &str| {
+            std::fs::write(repo.join("a.c"), text).unwrap();
+            testutil::git(repo, &["add", "."]);
+            testutil::git(repo, &["commit", "-q", "-m", text]);
+        };
+        assert_eq!(remotes(&a), ["origin"]);
+        commit(&a, "one");
+        // The first push of a branch creates it (and its upstream).
+        assert!(status(&a).upstream.is_none());
+        run_remote(&a, &["push", "-u", "origin", "main"]).unwrap();
+        assert_eq!(status(&a).upstream.as_deref(), Some("origin/main"));
+        commit(&a, "two");
+        assert_eq!(status(&a).ahead, 1);
+        run_remote(&a, &["push"]).unwrap();
+        assert_eq!(status(&a).ahead, 0);
+        // Another clone: behind after a fetch, then a fast-forward pull.
+        let to = b.to_str().unwrap();
+        testutil::git(&dir, &["clone", "-q", remote.to_str().unwrap(), to]);
+        commit(&a, "three");
+        run_remote(&a, &["push"]).unwrap();
+        run_remote(&b, &["fetch"]).unwrap();
+        assert_eq!(status(&b).behind, 1);
+        run_remote(&b, &["pull", "--ff-only"]).unwrap();
+        assert_eq!(std::fs::read_to_string(b.join("a.c")).unwrap(), "three");
+        // Diverged: --ff-only refuses.
+        commit(&a, "four");
+        run_remote(&a, &["push"]).unwrap();
+        commit(&b, "local");
+        let err = run_remote(&b, &["pull", "--ff-only"]).unwrap_err();
+        assert!(err.contains("fast-forward"), "{err}");
+        // Nobody there: a quick error, no prompt, no hang.
+        testutil::git(
+            &b,
+            &["remote", "add", "nowhere", "https://127.0.0.1:1/x.git"],
+        );
+        let started = std::time::Instant::now();
+        assert!(run_remote(&b, &["fetch", "nowhere"]).is_err());
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
     }
 
     #[test]

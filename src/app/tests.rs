@@ -693,6 +693,100 @@ fn commit_dialog_stages_and_commits() {
     assert_eq!(log.len(), 3);
 }
 
+/// Pick `item` in the Git menu.
+fn git_menu(harness: &mut Harness<'_, App>, item: &str) {
+    harness.get_by_label("Git").click();
+    harness.run_steps(2);
+    harness.get_by_label(item).click();
+    harness.run_steps(2);
+}
+
+#[test]
+fn push_fetch_and_pull_with_a_remote() {
+    let dir = project("git-remote-app", &[("src/a.c", "int one;\n")]);
+    let git = |args: &[&str]| testutil::git(&dir, args);
+    // The remote is a bare repository next to the project.
+    let remote = TempDir::new("git-remote-app-origin");
+    if !testutil::git(&remote, &["init", "-q", "--bare", "-b", "main"]) {
+        return; // no git
+    }
+    git(&["init", "-q", "-b", "main"]);
+    git(&["remote", "add", "origin", remote.to_str().unwrap()]);
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "one"]);
+    let mut harness = app_on(&dir, &["src/a.c"]);
+    let git_status = |h: &Harness<'_, App>| {
+        let g = &h.state().project.as_ref().unwrap().git;
+        (g.upstream.clone(), g.ahead, g.behind)
+    };
+    let job_done = |h: &Harness<'_, App>| h.state().git_job.is_none();
+
+    // The first push creates main on the remote and tracks it.
+    git_menu(&mut harness, "Push");
+    assert!(step_until(&mut harness, 10, job_done));
+    assert_eq!(git_status(&harness), (Some("origin/main".into()), 0, 0));
+    assert!(testutil::git(
+        &remote,
+        &["rev-parse", "-q", "--verify", "main"]
+    ));
+    assert_eq!(harness.state().status, "pushed");
+
+    // A commit (in the terminal): one to push, shown after the branch.
+    dir.write("src/b.c", "int b;\n");
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "b"]);
+    assert!(step_until(&mut harness, 10, |h| h
+        .query_by_label("↑1")
+        .is_some()));
+    git_menu(&mut harness, "Push");
+    assert!(step_until(&mut harness, 10, job_done));
+    assert!(harness.query_by_label("↑1").is_none());
+
+    // Someone else pushes a change to the open file: Fetch shows it, Pull
+    // brings it into the tab.
+    let other = TempDir::new("git-remote-app-other");
+    let to = other.join("b");
+    testutil::git(
+        &other,
+        &[
+            "clone",
+            "-q",
+            remote.to_str().unwrap(),
+            to.to_str().unwrap(),
+        ],
+    );
+    std::fs::write(to.join("src/a.c"), "int two;\n").unwrap();
+    testutil::git(&to, &["commit", "-q", "-am", "two"]);
+    testutil::git(&to, &["push", "-q"]);
+    git_menu(&mut harness, "Fetch");
+    assert!(step_until(&mut harness, 10, |h| h
+        .query_by_label("↓1")
+        .is_some()));
+    git_menu(&mut harness, "Pull");
+    assert!(step_until(&mut harness, 10, job_done));
+    assert_eq!(git_status(&harness), (Some("origin/main".into()), 0, 0));
+    assert!(step_until(&mut harness, 10, |h| the_doc(h.state()).text
+        == "int two;\n"));
+    assert!(!the_doc(harness.state()).dirty);
+
+    // Diverged: --ff-only refuses and says so; nothing changes.
+    std::fs::write(to.join("src/a.c"), "int three;\n").unwrap();
+    testutil::git(&to, &["commit", "-q", "-am", "three"]);
+    testutil::git(&to, &["push", "-q"]);
+    dir.write("src/c.c", "int c;\n");
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "c"]);
+    git_menu(&mut harness, "Fetch");
+    assert!(step_until(&mut harness, 10, |h| h
+        .query_by_label("↑1 ↓1")
+        .is_some()));
+    git_menu(&mut harness, "Pull");
+    assert!(step_until(&mut harness, 10, job_done));
+    let status = harness.state().status.clone();
+    assert!(status.contains("fast-forward"), "{status}");
+    assert_eq!(the_doc(harness.state()).text, "int two;\n");
+}
+
 #[test]
 fn smart_indent_and_reindent() {
     let dir = project("indent", &[("src/demo.c", "")]);

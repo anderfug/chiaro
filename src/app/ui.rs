@@ -283,6 +283,7 @@ impl App {
             if let Some(branch) = self.project.as_ref().and_then(|p| p.git.branch.clone()) {
                 ui.separator();
                 self.branch_menu(ui, &branch);
+                self.ahead_behind(ui);
             }
             ui.separator();
             ui.label(&self.lsp_status);
