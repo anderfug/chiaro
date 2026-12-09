@@ -970,7 +970,10 @@ impl Tree<'_> {
 
         let painter = ui.painter();
         if selected {
-            painter.rect_filled(rect, 3.0, visuals.selection.bg_fill);
+            // Gray, not egui's blue selection, which the git colours are
+            // hard to read on; a step past the hover gray (64 / 220).
+            let gray = if visuals.dark_mode { 78 } else { 208 };
+            painter.rect_filled(rect, 3.0, egui::Color32::from_gray(gray));
         } else if response.hovered() {
             painter.rect_filled(rect, 3.0, visuals.widgets.hovered.weak_bg_fill);
         }
