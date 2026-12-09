@@ -6,6 +6,7 @@ mod config;
 mod diagnostics;
 mod document;
 mod editor;
+mod git;
 mod highlight;
 mod history;
 mod indent;

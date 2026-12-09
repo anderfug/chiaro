@@ -50,6 +50,25 @@ impl Drop for TempDir {
     }
 }
 
+/// Run `git args` in `dir` (with a test identity); false without git.
+pub fn git(dir: &Path, args: &[&str]) -> bool {
+    let Ok(out) = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+        .args(args)
+        .output()
+    else {
+        return false;
+    };
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    true
+}
+
 /// Copy a directory tree, skipping `build/` (a fixture configured locally
 /// must not leak its build output into tests).
 pub fn copy_dir(src: &Path, dst: &Path) {

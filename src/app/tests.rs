@@ -1,6 +1,7 @@
 use super::ui::folder_name;
 use super::*;
-use crate::testutil::TempDir;
+use crate::git;
+use crate::testutil::{self, TempDir};
 use egui::accesskit::Role;
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
@@ -314,6 +315,836 @@ fn backspace_goes_to_the_previous_tab_stop() {
     }
     type_text(&mut harness, "b");
     assert_eq!(text(&harness), "int main(void) {b\n}");
+}
+
+#[test]
+fn changes_against_head_show_and_revert() {
+    let base = "int a;\nint b;\n";
+    let dir = project("git-changes", &[("src/demo.c", base)]);
+    if !testutil::git(&dir, &["init", "-q"]) {
+        return; // no git
+    }
+    testutil::git(&dir, &["add", "."]);
+    testutil::git(&dir, &["commit", "-q", "-m", "init"]);
+    let mut harness = app_on(&dir, &["src/demo.c"]);
+    focus_editor(&mut harness);
+
+    // A new line 2: an added change, whose popup reverts it.
+    place_cursor(&mut harness, 6);
+    press(&mut harness, Key::Enter);
+    type_text(&mut harness, "int x;");
+    assert_eq!(text(&harness), "int a;\nint x;\nint b;\n");
+    let doc = harness.state_mut().docs.values_mut().next().unwrap();
+    assert_eq!(
+        doc.git_hunks(),
+        [git::Hunk {
+            old: 1..1,
+            new: 1..2
+        }]
+    );
+    harness.get_by_label("Change at line 2").click();
+    harness.run_steps(2);
+    harness.get_by_label("Revert").click();
+    harness.run_steps(3);
+    assert_eq!(text(&harness), base);
+    assert!(harness.query_by_label("Revert").is_none(), "popup closed");
+    // One undo step brings the line back.
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    harness.run_steps(2);
+    assert_eq!(text(&harness), "int a;\nint x;\nint b;\n");
+
+    // The keyboard: the shortcut on the added line opens it with Revert
+    // focused, so Enter reverts.
+    let show_change = |harness: &mut Harness<'_, App>| {
+        harness.key_press_modifiers(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::D);
+        harness.run_steps(2);
+    };
+    place_cursor(&mut harness, 9);
+    show_change(&mut harness);
+    press(&mut harness, Key::Enter);
+    harness.run_steps(1);
+    assert_eq!(text(&harness), base, "Enter on the focused Revert");
+
+    // A modified line: the popup shows HEAD's text. → Enter is Copy (the
+    // popup stays), ← Enter is Revert.
+    // A click leaves the editor focused.
+    let editor = editor::edit_id(the_doc(harness.state()).id);
+    let editor_focused = |harness: &Harness<'_, App>| harness.ctx.memory(|m| m.has_focus(editor));
+    set_text(&mut harness, "int A;\nint b;\n");
+    harness.run_steps(2);
+    place_cursor(&mut harness, 6);
+    harness.get_by_label("Change at line 1").click();
+    harness.run_steps(2);
+    assert!(
+        harness.query_by_label("int a;").is_some(),
+        "HEAD's line shown"
+    );
+    assert!(
+        editor_focused(&harness),
+        "the click keeps the editor focused"
+    );
+    press(&mut harness, Key::Escape);
+    assert!(
+        harness.query_by_label("int a;").is_none(),
+        "Escape closes it"
+    );
+    harness.get_by_label("Change at line 1").click();
+    harness.run_steps(2);
+    type_text(&mut harness, "q");
+    harness.run_steps(1);
+    assert_eq!(text(&harness), "int A;q\nint b;\n");
+    assert!(
+        harness.query_by_label("Revert").is_none(),
+        "typing closes it"
+    );
+    set_text(&mut harness, "int A;\nint b;\n");
+    harness.run_steps(2);
+    place_cursor(&mut harness, 2);
+    show_change(&mut harness);
+    press(&mut harness, Key::ArrowRight);
+    press(&mut harness, Key::Enter);
+    assert_eq!(text(&harness), "int A;\nint b;\n", "Copy changes nothing");
+    assert!(harness.query_by_label("Revert").is_some(), "still open");
+    press(&mut harness, Key::ArrowLeft);
+    press(&mut harness, Key::Enter);
+    harness.run_steps(1);
+    assert_eq!(text(&harness), base, "← then Enter reverts");
+
+    // Escape from a focused button closes it and focuses the editor again,
+    // with the selection it had (egui drops it while unfocused).
+    set_text(&mut harness, "int A;\nint b;\n");
+    harness.run_steps(2);
+    select(&mut harness, 5, 1);
+    show_change(&mut harness);
+    assert!(harness.query_by_label("Revert").is_some());
+    assert!(!editor_focused(&harness), "Revert has focus");
+    press(&mut harness, Key::ArrowRight);
+    press(&mut harness, Key::Escape);
+    assert!(harness.query_by_label("Revert").is_none());
+    assert!(editor_focused(&harness), "editor focused");
+    assert_eq!(selection(&mut harness), (1, 5), "selection back");
+    assert_eq!(text(&harness), "int A;\nint b;\n");
+    // An unchanged line has nothing to show.
+    place_cursor(&mut harness, 9);
+    show_change(&mut harness);
+    assert!(harness.query_by_label("Revert").is_none());
+
+    // A commit made outside (the terminal) moves HEAD: the watcher re-reads it.
+    std::fs::write(dir.join("src/demo.c"), "int A;\nint b;\n").unwrap();
+    testutil::git(&dir, &["commit", "-q", "-am", "second"]);
+    assert!(step_until(&mut harness, 10, |h| the_doc(h.state())
+        .git_base
+        .as_deref()
+        == Some("int A;\nint b;\n")));
+    let doc = harness.state_mut().docs.values_mut().next().unwrap();
+    assert!(doc.git_hunks().is_empty());
+}
+
+#[test]
+fn git_status_follows_saves_and_git() {
+    use git::FileStatus::*;
+    let dir = project("git-status-app", &[("src/a.c", "int a;\n")]);
+    if !testutil::git(&dir, &["init", "-q", "-b", "trunk"]) {
+        return; // no git
+    }
+    testutil::git(&dir, &["add", "."]);
+    testutil::git(&dir, &["commit", "-q", "-m", "init"]);
+    dir.write("src/a.c", "int b;\n");
+    dir.write("src/staged.c", "int s;\n");
+    testutil::git(&dir, &["add", "src/staged.c"]);
+    dir.write("src/u.c", "int u;\n");
+    let mut harness = app_on(&dir, &["src/a.c"]);
+    let top = std::fs::canonicalize(&*dir).unwrap();
+    let status_of = move |h: &Harness<'_, App>, rel: &str| {
+        h.state()
+            .project
+            .as_ref()
+            .unwrap()
+            .git
+            .files
+            .get(&top.join(rel))
+            .copied()
+    };
+    assert_eq!(status_of(&harness, "src/a.c"), Some(Modified));
+    assert_eq!(status_of(&harness, "src/staged.c"), Some(Added));
+    assert_eq!(status_of(&harness, "src/u.c"), Some(Untracked));
+    assert_eq!(status_of(&harness, "src/main.c"), None, "unchanged");
+    assert!(
+        harness.query_by_label("trunk").is_some(),
+        "branch in the status bar"
+    );
+
+    // `git add` and a commit in the terminal (the watcher sees `.git`).
+    testutil::git(&dir, &["add", "src/u.c"]);
+    assert!(step_until(&mut harness, 10, |h| status_of(h, "src/u.c") == Some(Added)));
+    testutil::git(&dir, &["commit", "-q", "-am", "second"]);
+    assert!(step_until(&mut harness, 10, |h| h
+        .state()
+        .project
+        .as_ref()
+        .unwrap()
+        .git
+        .files
+        .is_empty()));
+    // A save marks the file changed again (the watcher doesn't report
+    // writes; the save itself re-reads the status).
+    set_text(&mut harness, "int c;\n");
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::S);
+    assert!(step_until(&mut harness, 10, |h| status_of(h, "src/a.c")
+        == Some(Modified)));
+}
+
+/// A repository in `dir` with everything committed on `main`; false
+/// without git.
+fn git_repo(dir: &Path) -> bool {
+    let git = |args: &[&str]| testutil::git(dir, args);
+    if !git(&["init", "-q", "-b", "main"]) {
+        return false;
+    }
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "init"]);
+    true
+}
+
+#[test]
+fn edits_never_overwrite_a_file_changed_on_disk() {
+    let dir = project("disk-conflict", &[("src/a.c", "int a;\n")]);
+    let mut harness = app_on(&dir, &["src/a.c"]);
+    let disk = || std::fs::read_to_string(dir.join("src/a.c")).unwrap();
+    // Another program (or git) writes the file while it has unsaved edits:
+    // autosave doesn't write over it, a dialog asks.
+    set_text(&mut harness, "int mine;\n");
+    dir.write("src/a.c", "int theirs;\n");
+    assert!(step_until(&mut harness, 10, |h| h
+        .query_by_label("Changed on disk")
+        .is_some()));
+    assert_eq!(disk(), "int theirs;\n");
+    harness.get_by_label("Load from disk").click();
+    harness.run_steps(2);
+    assert_eq!(the_doc(harness.state()).text, "int theirs;\n");
+    assert!(!the_doc(harness.state()).dirty);
+    assert!(harness.query_by_label("Changed on disk").is_none());
+    // Again, keeping the buffer this time.
+    set_text(&mut harness, "int mine;\n");
+    dir.write("src/a.c", "int theirs again;\n");
+    assert!(step_until(&mut harness, 10, |h| h
+        .query_by_label("Changed on disk")
+        .is_some()));
+    harness.get_by_label("Keep my version").click();
+    harness.run_steps(2);
+    assert_eq!(disk(), "int mine;\n");
+    assert!(!the_doc(harness.state()).dirty);
+}
+
+#[test]
+fn files_wait_for_a_running_git_command() {
+    let dir = project("git-wait", &[("src/a.c", "int a;\n")]);
+    if !git_repo(&dir) {
+        return;
+    }
+    let mut harness = app_on(&dir, &["src/a.c"]);
+    // While a git command runs (a pull, say), a file it deleted for a
+    // moment isn't taken for gone.
+    let (tx, rx) = std::sync::mpsc::channel();
+    harness.state_mut().git_job = Some((git_ui::GitJob::Pull, rx));
+    std::fs::remove_file(dir.join("src/a.c")).unwrap();
+    testutil::git(&dir, &["update-ref", "refs/heads/activity", "HEAD"]);
+    let later = Instant::now() + Duration::from_millis(1500);
+    while Instant::now() < later {
+        harness.step();
+    }
+    assert_eq!(harness.state().docs.len(), 1, "the tab stays open");
+    // git writes the new version and finishes: the tab shows it.
+    dir.write("src/a.c", "int pulled;\n");
+    tx.send(Ok(String::new())).unwrap();
+    assert!(step_until(&mut harness, 10, |h| the_doc(h.state()).text
+        == "int pulled;\n"));
+}
+
+#[test]
+fn files_turning_binary_or_big_reopen_in_the_viewer() {
+    let small = "x".repeat(100);
+    let dir = project(
+        "git-reopen",
+        &[("src/a.c", "int a;\n"), ("big.txt", &"b".repeat(3000))],
+    );
+    let git = |args: &[&str]| testutil::git(&dir, args);
+    if !git_repo(&dir) {
+        return;
+    }
+    git(&["switch", "-q", "-c", "other"]);
+    std::fs::write(dir.join("src/a.c"), b"\x7fELF\0\0binary").unwrap();
+    dir.write("big.txt", &"c".repeat(3000));
+    dir.write("small.txt", &small);
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "other"]);
+    git(&["switch", "-q", "main"]);
+    let mut cfg = Config::default();
+    cfg.big_file_mb = 0.001; // about 1 KB
+    let mut harness = app(
+        cfg,
+        History::in_memory(),
+        Some(&dir),
+        &["src/a.c", "big.txt"],
+    );
+    let doc = |h: &Harness<'_, App>, name: &str| {
+        let docs = &h.state().docs;
+        docs.values().find(|d| d.path.ends_with(name)).map(|d| {
+            (
+                d.view.is_some(),
+                d.placeholder.clone(),
+                d.text.chars().next(),
+            )
+        })
+    };
+    assert_eq!(doc(&harness, "big.txt"), Some((true, None, Some('b'))));
+    git(&["switch", "-q", "other"]);
+    // a.c is binary now: the viewer's placeholder, not lossy text.
+    assert!(step_until(&mut harness, 10, |h| doc(h, "a.c").is_some_and(
+        |(view, p, _)| view && p.is_some_and(|p| p.starts_with("binary"))
+    )));
+    // The big file (in the viewer) shows the new version.
+    assert!(step_until(&mut harness, 10, |h| doc(h, "big.txt")
+        .is_some_and(|(_, _, c)| c == Some('c'))));
+}
+
+#[test]
+fn branch_switch_in_the_terminal_reloads_open_files() {
+    let dir = project("git-reload", &[("src/a.c", "int main_a;\n")]);
+    let git = |args: &[&str]| testutil::git(&dir, args);
+    if !git(&["init", "-q", "-b", "main"]) {
+        return; // no git
+    }
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "init"]);
+    git(&["switch", "-q", "-c", "feature"]);
+    dir.write("src/a.c", "int feature_a;\n");
+    dir.write("src/only.c", "int only;\n");
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "feature"]);
+    let mut harness = app_on(&dir, &["src/a.c", "src/only.c"]);
+    assert_eq!(harness.state().docs.len(), 2);
+
+    // Back to main: a.c shows main's text, unedited; only.c is gone.
+    git(&["switch", "-q", "main"]);
+    assert!(step_until(&mut harness, 10, |h| h.state().docs.len() == 1));
+    let doc = the_doc(harness.state());
+    assert_eq!(doc.text, "int main_a;\n");
+    assert!(!doc.dirty);
+    // An undo doesn't bring the other branch's text back.
+    focus_editor(&mut harness);
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    harness.run_steps(2);
+    assert_eq!(text(&harness), "int main_a;\n");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("src/a.c")).unwrap(),
+        "int main_a;\n"
+    );
+}
+
+#[test]
+fn commit_dialog_rolls_back_a_file() {
+    let dir = project("git-rollback-app", &[("src/a.c", "int a;\n")]);
+    let git = |args: &[&str]| testutil::git(&dir, args);
+    if !git(&["init", "-q", "-b", "main"]) {
+        return; // no git
+    }
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "init"]);
+    let mut harness = app_on(&dir, &["src/a.c"]);
+    // An edit not saved yet: Rollback saves it first, then undoes it.
+    set_text(&mut harness, "int edited;\n");
+    harness.run_steps(1);
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::K);
+    harness.run_steps(2);
+    assert!(step_until(&mut harness, 10, |h| h
+        .query_by_label_contains("src/a.c")
+        .is_some()));
+    harness.run_steps(2); // the dialog settles (centred, it grows)
+    harness.get_by_label("modified").click_secondary();
+    harness.run_steps(2);
+    harness.get_by_label("Rollback…").click();
+    harness.run_steps(2);
+    assert!(
+        harness
+            .query_by_label_contains("its changes are lost")
+            .is_some()
+    );
+    harness.get_by_label("Rollback").click();
+    harness.run_steps(2);
+    assert!(step_until(&mut harness, 10, |h| the_doc(h.state()).text == "int a;\n"));
+    assert!(!the_doc(harness.state()).dirty);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("src/a.c")).unwrap(),
+        "int a;\n"
+    );
+    assert!(harness.query_by_label("No changes.").is_some());
+}
+
+#[test]
+fn commit_takes_latest_edits_with_a_staged_deletion() {
+    let dir = project(
+        "git-commit-latest",
+        &[("src/a.c", "int a;\n"), ("src/b.c", "int b;\n")],
+    );
+    let git = |args: &[&str]| testutil::git(&dir, args);
+    if !git_repo(&dir) {
+        return;
+    }
+    git(&["config", "user.name", "t"]);
+    git(&["config", "user.email", "t@t"]);
+    git(&["rm", "-q", "src/b.c"]);
+    dir.write("src/a.c", "int staged;\n");
+    git(&["add", "src/a.c"]);
+    dir.write("src/a.c", "int latest;\n"); // edited after staging
+    let mut harness = app_on(&dir, &[]);
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::K);
+    harness.run_steps(2);
+    harness.get_by_role(Role::MultilineTextInput).focus();
+    harness.run_steps(1);
+    harness
+        .get_by_role(Role::MultilineTextInput)
+        .type_text("both");
+    harness.run_steps(1);
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::Enter);
+    assert!(step_until(&mut harness, 10, |h| h
+        .state()
+        .git_job
+        .is_none()
+        && h.state().commit.is_none()));
+    let committed = git::run(&dir, &["show", "HEAD:src/a.c"], None).unwrap();
+    assert_eq!(committed, "int latest;");
+    assert!(git::run(&dir, &["show", "HEAD:src/b.c"], None).is_err());
+}
+
+#[test]
+fn commit_dialog_waits_for_a_running_git_command() {
+    let dir = project("git-commit-busy", &[("src/a.c", "int a;\n")]);
+    if !git_repo(&dir) {
+        return;
+    }
+    dir.write("src/a.c", "int edited;\n");
+    let mut harness = app_on(&dir, &[]);
+    let (_tx, rx) = std::sync::mpsc::channel();
+    harness.state_mut().git_job = Some((git_ui::GitJob::Pull, rx));
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::K);
+    harness.run_steps(4);
+    harness.get_by_label_contains("src/a.c").click();
+    harness.run_steps(2);
+    let changes = &harness.state().project.as_ref().unwrap().git.changes;
+    assert!(!changes[0].staged(), "no staging while git runs");
+}
+
+#[test]
+fn status_message_expires() {
+    let dir = project("status-expires", &[("src/a.c", "int a;\n")]);
+    let mut harness = app_on(&dir, &[]);
+    harness.state_mut().set_status("hello");
+    harness.run_steps(1);
+    assert!(harness.query_by_label("hello").is_some());
+    // Set again near the end of its time: it stays another full timeout.
+    harness.state_mut().status_since -= STATUS_TIMEOUT - Duration::from_millis(500);
+    harness.state_mut().set_status("hello");
+    std::thread::sleep(Duration::from_millis(600));
+    harness.run_steps(1);
+    assert!(harness.query_by_label("hello").is_some(), "timer restarted");
+    harness.state_mut().status_since -= STATUS_TIMEOUT;
+    harness.run_steps(2);
+    assert!(harness.query_by_label("hello").is_none());
+    assert!(harness.state().status.is_empty());
+}
+
+/// The project's current branch, as `git status` last said.
+fn branch(app: &App) -> Option<String> {
+    app.project.as_ref().and_then(|p| p.git.branch.clone())
+}
+
+#[test]
+fn branch_menu_creates_and_switches_branches() {
+    let dir = project("git-branches", &[("src/a.c", "int main_a;\n")]);
+    let git = |args: &[&str]| testutil::git(&dir, args);
+    if !git(&["init", "-q", "-b", "main"]) {
+        return; // no git
+    }
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "init"]);
+    let mut harness = app_on(&dir, &["src/a.c"]);
+
+    // New Branch from the status bar's branch menu: an invalid name is
+    // refused in the dialog, then "feature" is made and checked out.
+    harness.get_by_label("main").click();
+    harness.run_steps(2);
+    harness.get_by_label("New Branch…").click();
+    harness.run_steps(2);
+    type_in_field(&mut harness, 0, "bad..name");
+    press(&mut harness, Key::Enter);
+    assert!(harness.query_by_label_contains("not a valid").is_some());
+    harness.get_by_role(Role::TextInput).focus();
+    harness.run_steps(1);
+    for _ in 0.."bad..name".len() {
+        harness.key_press(Key::Backspace);
+    }
+    type_in_field(&mut harness, 0, "feature");
+    press(&mut harness, Key::Enter);
+    assert!(step_until(&mut harness, 10, |h| branch(h.state())
+        .as_deref()
+        == Some("feature")));
+    assert!(
+        harness.query_by_label("feature").is_some(),
+        "shown in the status bar"
+    );
+
+    // A commit on feature (an edit in the app, committed in the terminal).
+    set_text(&mut harness, "int feature_a;\n");
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::S);
+    harness.run_steps(2);
+    git(&["commit", "-q", "-am", "feature"]);
+
+    // Back to main from the menu: the open file shows main's text again.
+    branch_action(&mut harness, "feature", "main", "Checkout");
+    assert!(step_until(&mut harness, 10, |h| branch(h.state())
+        .as_deref()
+        == Some("main")));
+    assert!(step_until(&mut harness, 10, |h| the_doc(h.state()).text
+        == "int main_a;\n"));
+    assert!(!the_doc(harness.state()).dirty);
+}
+
+#[test]
+fn commit_dialog_stages_and_commits() {
+    let dir = project("git-commit", &[("src/a.c", "int a;\n")]);
+    let git = |args: &[&str]| testutil::git(&dir, args);
+    if !git(&["init", "-q", "-b", "main"]) {
+        return; // no git
+    }
+    git(&["config", "user.name", "t"]);
+    git(&["config", "user.email", "t@t"]);
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "init"]);
+    dir.write("src/a.c", "int b;\n");
+    dir.write("src/n.c", "int n;\n");
+    git(&["add", "src/n.c"]);
+    dir.write("src/u.c", "int u;\n");
+    let mut harness = app_on(&dir, &[]);
+    let staged = |h: &Harness<'_, App>, rel: &str| {
+        let git = &h.state().project.as_ref().unwrap().git;
+        git.changes
+            .iter()
+            .any(|c| c.path.ends_with(rel) && c.staged())
+    };
+    let last_subject = || {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&*dir)
+            .args(["log", "-1", "--format=%s"])
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+
+    // Ctrl+K: every change listed, the staged new file checked.
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::K);
+    harness.run_steps(2);
+    assert!(harness.state().commit.is_some());
+    for name in ["src/a.c", "src/n.c", "src/u.c"] {
+        assert!(harness.query_by_label(name).is_some(), "{name} listed");
+    }
+    assert!(staged(&harness, "src/n.c") && !staged(&harness, "src/a.c"));
+    // Checking the modified file stages it.
+    harness.get_by_label("src/a.c").click();
+    harness.run_steps(2);
+    assert!(staged(&harness, "src/a.c"));
+    assert!(!staged(&harness, "src/u.c"));
+
+    // A hook that says no: its words in the dialog, which stays open.
+    let hook = dir.join(".git/hooks/pre-commit");
+    std::fs::write(&hook, "#!/bin/sh\necho 'hook says no' >&2\nexit 1\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    harness.get_by_role(Role::MultilineTextInput).focus();
+    harness.run_steps(1);
+    harness
+        .get_by_role(Role::MultilineTextInput)
+        .type_text("Change a, add n");
+    harness.run_steps(1);
+    harness.get_by_label("Commit").click();
+    // (In the dialog and the status bar.)
+    assert!(step_until(&mut harness, 10, |h| h
+        .query_all_by_label_contains("hook says no")
+        .count()
+        == 2));
+    assert!(harness.state().commit.is_some());
+    assert_eq!(last_subject(), "init");
+
+    // Without it, Ctrl+Enter commits: the dialog closes, the message is
+    // cleared, the untracked file stays out.
+    // (Also: a checked file goes in as it is now, edits since included.)
+    std::fs::remove_file(&hook).unwrap();
+    dir.write("src/a.c", "int c;\n");
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::Enter);
+    assert!(step_until(&mut harness, 10, |h| h.state().commit.is_none()));
+    assert_eq!(last_subject(), "Change a, add n");
+    let committed = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&*dir)
+        .args(["show", "HEAD:src/a.c"])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&committed.stdout), "int c;\n");
+    assert!(harness.state().commit_message.is_empty());
+    let changes = &harness.state().project.as_ref().unwrap().git.changes;
+    assert_eq!(changes.len(), 1);
+    assert!(changes[0].path.ends_with("src/u.c"));
+
+    // Git > Git Log: the bottom panel lists the commits, newest first; a
+    // commit made in the terminal shows up too (the watcher).
+    harness.get_by_label("Git").click();
+    harness.run_steps(2);
+    harness.get_by_label("Git Log").click();
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Change a, add n").is_some());
+    assert!(harness.query_by_label("init").is_some());
+    git(&["add", "src/u.c"]);
+    git(&["commit", "-q", "-m", "Add u"]);
+    assert!(step_until(&mut harness, 10, |h| h
+        .query_by_label("Add u")
+        .is_some()));
+    let log = &harness.state().project.as_ref().unwrap().git_log;
+    assert_eq!(log[0].subject, "Add u");
+    assert_eq!(log.len(), 3);
+}
+
+/// In the status bar's branch menu (on `current`), pick `action` in
+/// `branch`'s submenu.
+fn branch_action(harness: &mut Harness<'_, App>, current: &str, branch: &str, action: &str) {
+    harness.get_by_label(current).click();
+    harness.run_steps(2);
+    // The current branch is in the menu too: its item comes after the button.
+    harness.get_all_by_label(branch).last().unwrap().hover();
+    harness.run_steps(3);
+    harness.get_by_label(action).click();
+    harness.run_steps(2);
+}
+
+/// The repository's local branches.
+fn local_branches(dir: &Path) -> Vec<String> {
+    crate::git::branches(dir)
+}
+
+#[test]
+fn branch_submenus_merge_rename_and_delete() {
+    let dir = project("git-branch-actions", &[("src/a.c", "int a;\n")]);
+    let git = |args: &[&str]| testutil::git(&dir, args);
+    if !git(&["init", "-q", "-b", "main"]) {
+        return; // no git
+    }
+    let commit = |file: &str, text: &str| {
+        dir.write(file, text);
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", text]);
+    };
+    commit("src/a.c", "int a;\n");
+    git(&["branch", "dev"]);
+    git(&["switch", "-q", "-c", "feature"]);
+    commit("src/a.c", "int a_feature;\n");
+    commit("src/feat.c", "int feat;\n");
+    git(&["switch", "-q", "-c", "clash", "main"]);
+    commit("src/a.c", "int a_clash;\n");
+    git(&["switch", "-q", "-c", "unmerged", "main"]);
+    commit("src/u.c", "int u;\n");
+    git(&["switch", "-q", "main"]);
+    let mut harness = app_on(&dir, &["src/a.c"]);
+    let job_done = |h: &Harness<'_, App>| h.state().git_job.is_none();
+
+    // Merge feature into main: the open file follows.
+    branch_action(&mut harness, "main", "feature", "Merge into main");
+    assert!(step_until(&mut harness, 10, job_done));
+    assert_eq!(harness.state().status, "merged feature");
+    assert!(dir.join("src/feat.c").exists());
+    assert!(step_until(&mut harness, 10, |h| the_doc(h.state()).text
+        == "int a_feature;\n"));
+
+    // A merge with conflicts is aborted: nothing changes.
+    branch_action(&mut harness, "main", "clash", "Merge into main");
+    assert!(step_until(&mut harness, 10, job_done));
+    let status = harness.state().status.clone();
+    assert!(status.starts_with("conflicts merging clash"), "{status}");
+    let merge_head = ["rev-parse", "-q", "--verify", "MERGE_HEAD"];
+    assert!(
+        crate::git::run(&dir, &merge_head, None).is_err(),
+        "no merge going on"
+    );
+    let porcelain = crate::git::run(&dir, &["status", "--porcelain"], None).unwrap();
+    assert_eq!(porcelain, "", "clean working tree");
+    assert_eq!(the_doc(harness.state()).text, "int a_feature;\n");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("src/a.c")).unwrap(),
+        "int a_feature;\n"
+    );
+
+    // Rename dev: an invalid name is refused, then dev2.
+    branch_action(&mut harness, "main", "dev", "Rename…");
+    type_in_field(&mut harness, 0, "..");
+    press(&mut harness, Key::Enter);
+    assert!(harness.query_by_label_contains("not a valid").is_some());
+    harness.get_by_role(Role::TextInput).focus();
+    harness.run_steps(1);
+    harness.key_press(Key::Backspace);
+    harness.key_press(Key::Backspace);
+    type_in_field(&mut harness, 0, "2");
+    press(&mut harness, Key::Enter);
+    let branches = local_branches(&dir);
+    assert!(branches.contains(&"dev2".into()) && !branches.contains(&"dev".into()));
+    // The current branch too.
+    branch_action(&mut harness, "main", "main", "Rename…");
+    harness.get_by_role(Role::TextInput).focus();
+    harness.run_steps(1);
+    for _ in 0.."main".len() {
+        harness.key_press(Key::Backspace);
+    }
+    type_in_field(&mut harness, 0, "trunk");
+    press(&mut harness, Key::Enter);
+    assert_eq!(branch(harness.state()).as_deref(), Some("trunk"));
+
+    // Delete a merged branch: a plain question.
+    branch_action(&mut harness, "trunk", "dev2", "Delete…");
+    assert!(harness.query_by_label("Delete branch dev2?").is_some());
+    harness.get_by_label("Delete").click();
+    harness.run_steps(2);
+    assert!(!local_branches(&dir).contains(&"dev2".into()));
+    // An unmerged one: a warning first.
+    branch_action(&mut harness, "trunk", "unmerged", "Delete…");
+    assert!(harness.query_by_label_contains("has commits").is_some());
+    harness.get_by_label("Delete Anyway").click();
+    harness.run_steps(2);
+    assert!(!local_branches(&dir).contains(&"unmerged".into()));
+    assert_eq!(harness.state().status, "deleted branch unmerged");
+}
+
+/// Pick `item` in the Git menu.
+fn git_menu(harness: &mut Harness<'_, App>, item: &str) {
+    harness.get_by_label("Git").click();
+    harness.run_steps(2);
+    harness.get_by_label(item).click();
+    harness.run_steps(2);
+}
+
+#[test]
+fn push_fetch_and_pull_with_a_remote() {
+    let dir = project("git-remote-app", &[("src/a.c", "int one;\n")]);
+    let git = |args: &[&str]| testutil::git(&dir, args);
+    // The remote is a bare repository next to the project.
+    let remote = TempDir::new("git-remote-app-origin");
+    if !testutil::git(&remote, &["init", "-q", "--bare", "-b", "main"]) {
+        return; // no git
+    }
+    git(&["init", "-q", "-b", "main"]);
+    git(&["config", "user.name", "t"]);
+    git(&["config", "user.email", "t@t"]);
+    git(&["remote", "add", "origin", remote.to_str().unwrap()]);
+    // A slow remote, so the running push can be seen.
+    let hook = remote.join("hooks/pre-receive");
+    std::fs::write(&hook, "#!/bin/sh\nsleep 1\n").unwrap();
+    let mut perms = std::fs::metadata(&hook).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+    std::fs::set_permissions(&hook, perms).unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "one"]);
+    let mut harness = app_on(&dir, &["src/a.c"]);
+    let git_status = |h: &Harness<'_, App>| {
+        let g = &h.state().project.as_ref().unwrap().git;
+        (g.upstream.clone(), g.ahead, g.behind)
+    };
+    let job_done = |h: &Harness<'_, App>| h.state().git_job.is_none();
+
+    // The first push creates main on the remote and tracks it; while it
+    // runs, the status bar says so.
+    git_menu(&mut harness, "Push");
+    assert!(harness.query_by_label("pushing…").is_some());
+    assert!(step_until(&mut harness, 10, job_done));
+    std::fs::remove_file(&hook).unwrap();
+    assert_eq!(git_status(&harness), (Some("origin/main".into()), 0, 0));
+    assert!(testutil::git(
+        &remote,
+        &["rev-parse", "-q", "--verify", "main"]
+    ));
+    assert_eq!(harness.state().status, "pushed");
+
+    // A commit (in the terminal): one to push, shown after the branch.
+    dir.write("src/b.c", "int b;\n");
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "b"]);
+    assert!(step_until(&mut harness, 10, |h| h
+        .query_by_label("↑1")
+        .is_some()));
+    git_menu(&mut harness, "Push");
+    assert!(step_until(&mut harness, 10, job_done));
+    assert!(harness.query_by_label("↑1").is_none());
+
+    // Someone else pushes a change to the open file: Fetch shows it, Pull
+    // brings it into the tab.
+    let other = TempDir::new("git-remote-app-other");
+    let to = other.join("b");
+    testutil::git(
+        &other,
+        &[
+            "clone",
+            "-q",
+            remote.to_str().unwrap(),
+            to.to_str().unwrap(),
+        ],
+    );
+    std::fs::write(to.join("src/a.c"), "int two;\n").unwrap();
+    testutil::git(&to, &["commit", "-q", "-am", "two"]);
+    testutil::git(&to, &["push", "-q"]);
+    git_menu(&mut harness, "Fetch");
+    assert!(step_until(&mut harness, 10, |h| h
+        .query_by_label("↓1")
+        .is_some()));
+    git_menu(&mut harness, "Pull");
+    assert!(step_until(&mut harness, 10, job_done));
+    assert_eq!(git_status(&harness), (Some("origin/main".into()), 0, 0));
+    assert!(step_until(&mut harness, 10, |h| the_doc(h.state()).text
+        == "int two;\n"));
+    assert!(!the_doc(harness.state()).dirty);
+
+    // Diverged: --ff-only refuses and says so; nothing changes.
+    std::fs::write(to.join("src/a.c"), "int three;\n").unwrap();
+    testutil::git(&to, &["commit", "-q", "-am", "three"]);
+    testutil::git(&to, &["push", "-q"]);
+    dir.write("src/c.c", "int c;\n");
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "c"]);
+    git_menu(&mut harness, "Fetch");
+    assert!(step_until(&mut harness, 10, |h| h
+        .query_by_label("↑1 ↓1")
+        .is_some()));
+    git_menu(&mut harness, "Pull");
+    assert!(step_until(&mut harness, 10, job_done));
+    let status = harness.state().status.clone();
+    assert!(status.contains("fast-forward"), "{status}");
+    assert_eq!(the_doc(harness.state()).text, "int two;\n");
+    // Merging origin/main instead: a pull that merges.
+    branch_action(&mut harness, "main", "origin/main", "Merge into main");
+    assert!(step_until(&mut harness, 10, job_done));
+    assert_eq!(harness.state().status, "merged origin/main");
+    assert!(step_until(&mut harness, 10, |h| the_doc(h.state()).text
+        == "int three;\n"));
+    assert_eq!(git_status(&harness), (Some("origin/main".into()), 2, 0));
+
+    // A branch someone else pushed: listed after a fetch, checked out as a
+    // local branch tracking it.
+    testutil::git(&to, &["switch", "-q", "-c", "theirs"]);
+    testutil::git(&to, &["push", "-q", "-u", "origin", "theirs"]);
+    git_menu(&mut harness, "Fetch");
+    assert!(step_until(&mut harness, 10, job_done));
+    branch_action(&mut harness, "main", "origin/theirs", "Checkout");
+    assert!(step_until(&mut harness, 10, job_done));
+    assert_eq!(branch(harness.state()).as_deref(), Some("theirs"));
+    assert_eq!(git_status(&harness).0.as_deref(), Some("origin/theirs"));
 }
 
 #[test]
@@ -1236,6 +2067,71 @@ fn new_file_and_folder_from_the_tree() {
         harness.query_by_label("drivers").is_some(),
         "shown in the tree"
     );
+}
+
+#[test]
+fn new_and_renamed_files_are_staged() {
+    use git::FileStatus::*;
+    let dir = project("git-stage", &[]);
+    let mut harness = app_on(&dir, &[]);
+    // Not a repository yet: Git > Create Repository.
+    assert!(!harness.state().project.as_ref().unwrap().git.repo);
+    harness.get_by_label("Git").click();
+    harness.run_steps(2);
+    harness.get_by_label("Create Repository").click();
+    harness.run_steps(2);
+    if !harness.state().project.as_ref().unwrap().git.repo {
+        return; // no git
+    }
+    let git = |args: &[&str]| testutil::git(&dir, args);
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "init"]);
+    let top = canonical(&dir);
+    let status_of = move |h: &Harness<'_, App>, rel: &str| {
+        h.state()
+            .project
+            .as_ref()
+            .unwrap()
+            .git
+            .files
+            .get(&top.join(rel))
+            .copied()
+    };
+    let porcelain = || {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&*dir)
+            .args(["status", "--porcelain"])
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    // New File: staged at once (green, not red).
+    harness.get_by_label("src").click();
+    harness.run_steps(2);
+    tree_menu(&mut harness, "src", "New File…");
+    choose_type(&mut harness, "C file");
+    type_name(&mut harness, "pins.c");
+    assert_eq!(status_of(&harness, "src/pins.c"), Some(Added));
+
+    // Renaming a tracked file stages the rename.
+    tree_menu(&mut harness, "main.c", "Rename…");
+    type_name(&mut harness, "app");
+    assert!(
+        porcelain().contains("R  src/main.c -> src/app.c"),
+        "{}",
+        porcelain()
+    );
+    assert_eq!(status_of(&harness, "src/app.c"), Some(Modified));
+
+    // An untracked file (made in the terminal) stays untracked when renamed.
+    dir.write("src/scratch.c", "");
+    harness.state_mut().read_git_status();
+    harness.run_steps(2);
+    tree_menu(&mut harness, "scratch.c", "Rename…");
+    type_name(&mut harness, "scratch2");
+    assert_eq!(status_of(&harness, "src/scratch2.c"), Some(Untracked));
 }
 
 #[test]

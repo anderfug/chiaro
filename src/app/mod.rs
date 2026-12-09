@@ -4,6 +4,7 @@
 mod clangd;
 mod configure;
 mod files_ui;
+mod git_ui;
 mod icons;
 mod search_ui;
 #[cfg(test)]
@@ -27,7 +28,7 @@ use std::sync::mpsc::{Receiver, channel};
 use crate::completion;
 use crate::config::Config;
 use crate::diagnostics::{LineIndex, LspPos, Severity, byte_index, char_index};
-use crate::document::{DocId, Document, Jump};
+use crate::document::{DocId, Document, Jump, Reload};
 use crate::editor;
 use crate::highlight::{self, Highlighter, Theme};
 use crate::history::{self, History};
@@ -43,6 +44,13 @@ use crate::toolchain::Toolchain;
 const LOG_LIMIT: usize = 2000;
 /// Files are saved this long after the last edit.
 const AUTOSAVE: Duration = Duration::from_millis(1000);
+/// How long a status bar message stays (it's in the Output log too, when
+/// it matters).
+const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
+/// Open files are reloaded after git activity once `.git` has been quiet
+/// this long: git takes `index.lock` before it rewrites the work tree, and
+/// a file caught mid-checkout would look deleted or cut off.
+const GIT_SETTLE: Duration = Duration::from_millis(300);
 
 const SAVE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::S);
 const CLOSE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::W);
@@ -57,6 +65,11 @@ const FIND_IN_PROJECT: KeyboardShortcut =
     KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::F);
 const REPLACE_IN_PROJECT: KeyboardShortcut =
     KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::R);
+/// Open the change popup of the cursor's line (D for diff).
+const SHOW_CHANGE: KeyboardShortcut =
+    KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::D);
+/// The Commit dialog (as in IntelliJ).
+const COMMIT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::K);
 const GOTO_DEFINITION: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::B);
 /// Ctrl+G on macOS too (⌘G is Find Next there), as in VS Code.
 const GO_TO_LINE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::CTRL, Key::G);
@@ -105,7 +118,11 @@ pub struct App {
     job: Option<Receiver<(Vec<String>, bool)>>,
     log: Vec<String>,
     show_log: bool,
+    /// What the bottom panel shows.
+    log_tab: LogTab,
     confirm_close: Option<DocId>,
+    /// When to reload open files after git activity (`GIT_SETTLE`).
+    git_settle: Option<std::time::Instant>,
     confirm_quit: bool,
     /// The last text searched for (find bars and project search).
     last_query: String,
@@ -117,6 +134,14 @@ pub struct App {
     file_dialog: Option<files_ui::FileDialog>,
     /// The Go to Line dialog's input, while open.
     goto_line: Option<String>,
+    /// The git command running in the background, and its result.
+    git_job: Option<(git_ui::GitJob, Receiver<Result<String, String>>)>,
+    /// The New Branch dialog, while open.
+    branch_dialog: Option<git_ui::BranchDialog>,
+    delete_branch: Option<git_ui::DeleteBranch>,
+    /// The Commit dialog, while open, and its message (kept while closed).
+    commit: Option<git_ui::CommitDialog>,
+    commit_message: String,
     /// Expand the file tree down to this path next frame (a new or moved item).
     reveal: Option<PathBuf>,
     /// The file tree's keyboard cursor (shown while the tree has focus).
@@ -134,7 +159,10 @@ pub struct App {
     cpp_project: bool,
     /// Recently opened projects (`history.toml`).
     history: History,
+    /// The status bar's message, cleared `STATUS_TIMEOUT` after it was set.
     status: String,
+    /// When `status` was last set (`set_status`).
+    status_since: std::time::Instant,
     /// Dev aid: `CHIARO_SCREENSHOT=out.ppm` saves a screenshot after
     /// `CHIARO_SCREENSHOT_DELAY_MS` (default 3000) and quits.
     screenshot: Option<(PathBuf, std::time::Instant, Duration)>,
@@ -212,13 +240,20 @@ impl App {
             job: None,
             log: Vec::new(),
             show_log: false,
+            log_tab: LogTab::Output,
             confirm_close: None,
+            git_settle: None,
             confirm_quit: false,
             last_query: String::new(),
             project_search: None,
             confirm_switch: None,
             file_dialog: None,
             goto_line: None,
+            git_job: None,
+            branch_dialog: None,
+            delete_branch: None,
+            commit: None,
+            commit_message: String::new(),
             reveal: None,
             tree_cursor: None,
             tree_rows: Vec::new(),
@@ -228,6 +263,7 @@ impl App {
             allow_quit: false,
             history,
             status: String::new(),
+            status_since: std::time::Instant::now(),
             screenshot: std::env::var_os("CHIARO_SCREENSHOT").map(|p| {
                 let delay = std::env::var("CHIARO_SCREENSHOT_DELAY_MS")
                     .ok()
@@ -280,7 +316,7 @@ impl App {
     fn open_project(&mut self, root: PathBuf, restore: bool) {
         let root = std::fs::canonicalize(&root).unwrap_or(root);
         if !root.is_dir() {
-            self.status = format!("not a directory: {}", root.display());
+            self.set_status(format!("not a directory: {}", root.display()));
             return;
         }
         self.save_session();
@@ -425,7 +461,7 @@ impl App {
         };
         let spawned = std::env::current_exe().and_then(|exe| Command::new(exe).arg(&dir).spawn());
         if let Err(e) = spawned {
-            self.status = format!("cannot start a new window: {e}");
+            self.set_status(format!("cannot start a new window: {e}"));
         }
     }
 
@@ -472,6 +508,7 @@ impl App {
                     view.editable = doc.big && in_project && doc.placeholder.is_none();
                     doc.view = Some(view);
                 }
+                doc.read_git_base();
                 let id = doc.id;
                 self.next_id += 1;
                 if let Some(lang) = doc.lsp_lang()
@@ -488,7 +525,7 @@ impl App {
                 Some(id)
             }
             Err(e) => {
-                self.status = format!("cannot open {}: {e}", path.display());
+                self.set_status(format!("cannot open {}: {e}", path.display()));
                 None
             }
         }
@@ -554,6 +591,14 @@ impl App {
         active_tab(&mut self.dock)
     }
 
+    /// Re-run `git status` for the tree and tabs. The watcher reports only
+    /// created, removed and renamed files, so writes call this themselves.
+    fn read_git_status(&mut self) {
+        if let Some(project) = self.project.as_mut() {
+            project.read_git_status();
+        }
+    }
+
     fn save_doc(&mut self, id: DocId) -> bool {
         self.write_doc(id, true)
     }
@@ -564,11 +609,17 @@ impl App {
         let Some(doc) = self.docs.get_mut(&id) else {
             return false;
         };
+        // Never over a file that changed on disk since it was read: the
+        // user picks a version first.
+        if doc.changed_on_disk() {
+            doc.disk_conflict = true;
+            let name = doc.file_name();
+            self.set_status(format!("{name} changed on disk; not saved"));
+            return false;
+        }
         match doc.save() {
             Ok(()) => {
-                if announce {
-                    self.status = format!("saved {}", doc.path.display());
-                }
+                let saved = format!("saved {}", doc.path.display());
                 if doc.is_c_like()
                     && let Some(lsp) = self.lsp.as_mut()
                 {
@@ -586,10 +637,14 @@ impl App {
                     self.log_line("Makefile saved; regenerating compile_commands.json");
                     self.run_configure();
                 }
+                if announce {
+                    self.set_status(saved);
+                }
+                self.read_git_status();
                 true
             }
             Err(e) => {
-                self.status = format!("save failed: {e}");
+                self.set_status(format!("save failed: {e}"));
                 false
             }
         }
@@ -603,6 +658,79 @@ impl App {
         {
             lsp.did_close(&doc.uri);
         }
+    }
+
+    /// After git activity: open files that changed on disk show the new
+    /// text, and tabs of files that are gone close. Edited ones ask
+    /// (`disk_conflict_modal`).
+    fn reload_changed_docs(&mut self) {
+        let ids: Vec<DocId> = self.docs.keys().copied().collect();
+        for id in ids {
+            self.reload_doc(id);
+        }
+    }
+
+    /// Take `id`'s file from disk if it changed there (see
+    /// `Document::reload_from_disk`).
+    fn reload_doc(&mut self, id: DocId) {
+        let big_limit = self.cfg.big_limit();
+        let Some(doc) = self.docs.get_mut(&id) else {
+            return;
+        };
+        match doc.reload_from_disk(big_limit) {
+            Reload::Reloaded => {
+                let line = format!("reloaded {}", doc.path.display());
+                self.log_line(line);
+            }
+            Reload::Gone => self.close_doc(id),
+            Reload::Reopen => self.reopen_doc(id),
+            Reload::Unchanged | Reload::Conflict => {}
+        }
+    }
+
+    /// Close `id` and open its file again (the viewer or the editor, as
+    /// for any open), keeping which tab is active.
+    fn reopen_doc(&mut self, id: DocId) {
+        let Some(path) = self.docs.get(&id).map(|d| d.path.clone()) else {
+            return;
+        };
+        let active = self.active_doc();
+        self.close_doc(id);
+        let new = self.open_file(&path);
+        if active != Some(id)
+            && let Some(tab) = active.and_then(|a| self.dock.find_tab(&a))
+        {
+            let _ = self.dock.set_active_tab(tab);
+        }
+        self.log_line(format!("reopened {}", path.display()));
+        if new.is_none() {
+            self.log_line(format!("cannot reopen {}", path.display()));
+        }
+    }
+
+    /// Reload open files `GIT_SETTLE` after the last git activity, unless
+    /// Chiaro's own git command is still running (its end reloads them).
+    fn settle_git(&mut self) {
+        let Some(at) = self.git_settle else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        if self.git_job.is_some() {
+            return; // its end wakes us
+        }
+        if now < at {
+            self.ctx.request_repaint_after(at - now);
+            return;
+        }
+        self.git_settle = None;
+        self.reload_changed_docs();
+        self.docs.values_mut().for_each(Document::read_git_base);
+    }
+
+    /// Show `text` in the status bar for `STATUS_TIMEOUT`.
+    fn set_status(&mut self, text: impl Into<String>) {
+        self.status = text.into();
+        self.status_since = std::time::Instant::now();
     }
 
     /// Remove the tab and the document.
@@ -622,7 +750,7 @@ impl App {
         for doc in self
             .docs
             .values()
-            .filter(|d| d.dirty && !d.read_only() && !d.big)
+            .filter(|d| d.dirty && !d.read_only() && !d.big && !d.disk_conflict)
         {
             match AUTOSAVE.checked_sub(doc.last_edit.elapsed()) {
                 Some(left) if !left.is_zero() => wait = Some(wait.map_or(left, |w| w.min(left))),
@@ -677,6 +805,12 @@ impl App {
         }
         if ctx.input_mut(|i| i.consume_shortcut(&TOGGLE_COMMENT)) {
             self.request_toggle_comment();
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&SHOW_CHANGE)) {
+            self.request_show_change();
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&COMMIT)) {
+            self.open_commit();
         }
         // The Shift variants first: `consume_shortcut` allows extra Shift.
         if ctx.input_mut(|i| i.consume_shortcut(&FIND_IN_PROJECT)) {
@@ -810,6 +944,23 @@ impl App {
             doc.pending_comment = true;
         }
     }
+
+    fn request_show_change(&mut self) {
+        if let Some(id) = self.active_doc()
+            && let Some(doc) = self.docs.get_mut(&id)
+        {
+            doc.pending_change = true;
+        }
+    }
+}
+
+/// The bottom panel's tabs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LogTab {
+    /// Configure output, git's messages...
+    Output,
+    /// The current branch's commits.
+    Git,
 }
 
 /// The tab in the focused leaf, or else the active tab of the first leaf
@@ -872,10 +1023,28 @@ impl eframe::App for App {
         // Background work first, so this frame shows the latest state.
         self.poll_lsp();
         self.poll_job();
+        self.poll_git_job();
         self.poll_symbols();
         self.poll_project_search();
-        if self.project.as_mut().is_some_and(Project::poll_changes) {
+        let changes = self
+            .project
+            .as_mut()
+            .map(Project::poll_changes)
+            .unwrap_or_default();
+        if changes.scanned {
             self.scan_symbols();
+        }
+        if changes.git {
+            self.git_settle = Some(std::time::Instant::now() + GIT_SETTLE);
+            if let Some(project) = self.project.as_mut() {
+                project.read_git_log();
+            }
+        }
+        self.settle_git();
+        // New, renamed or deleted files (not build output), and commits,
+        // `git add`, checkouts... (saves: `write_doc`)
+        if changes.scanned || changes.git {
+            self.read_git_status();
         }
         self.flush_changes();
         self.release_held_diagnostics();
@@ -937,6 +1106,7 @@ impl eframe::App for App {
                     closed: Vec::new(),
                     close_requests: Vec::new(),
                     last_query: &mut self.last_query,
+                    git: self.project.as_ref().map(|p| &p.git.files),
                 };
                 // The editor fills the tab body: no margin, border or rounding.
                 let mut style = egui_dock::Style::from_egui(ui.style());
@@ -966,6 +1136,9 @@ impl eframe::App for App {
         self.request_signature();
         self.project_search_modal(&ctx);
         self.file_dialog_modal(&ctx);
+        self.branch_dialog_modal(&ctx);
+        self.delete_branch_modal(&ctx);
+        self.commit_modal(&ctx);
         self.dialogs(&ctx);
         self.maybe_screenshot(&ctx);
     }

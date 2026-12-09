@@ -199,9 +199,9 @@ impl App {
                 }
                 let to = to_dir.join(name);
                 if to.exists() {
-                    self.status = format!("{} already exists", rel(&root, &to));
+                    self.set_status(format!("{} already exists", rel(&root, &to)));
                 } else if let Err(e) = self.move_path(&from, &to) {
-                    self.status = format!("move failed: {e}");
+                    self.set_status(format!("move failed: {e}"));
                 }
             }
         }
@@ -260,6 +260,7 @@ impl App {
         for (path, (_, text)) in paths.iter().zip(&files) {
             project::create_file(path, text).map_err(|e| e.to_string())?;
         }
+        self.stage_new(&paths);
         self.files_changed(paths.first().map(PathBuf::as_path));
         let mut first = None;
         for path in paths.iter().rev() {
@@ -295,7 +296,11 @@ impl App {
                 return Err(format!("cannot save {}", self.docs[&id].file_name()));
             }
         }
+        let tracked = self.tracked(from);
         project::rename(from, to).map_err(|e| e.to_string())?;
+        if tracked {
+            self.stage_rename(from, to);
+        }
         let to_c = std::fs::canonicalize(to).unwrap_or_else(|_| to.to_path_buf());
         for id in ids {
             let doc = self.docs.get_mut(&id).expect("listed above");
@@ -308,6 +313,7 @@ impl App {
                 lsp.did_close(&doc.uri);
             }
             doc.set_path(new, self.cpp_project);
+            doc.read_git_base();
             doc.set_diagnostics(Vec::new(), Duration::ZERO);
             doc.built = false;
             if let Some(lang) = doc.lsp_lang()
@@ -462,7 +468,7 @@ impl App {
         };
         if let Err(e) = result {
             if matches!(dialog.kind, Kind::Delete { .. }) {
-                self.status = format!("delete failed: {e}");
+                self.set_status(format!("delete failed: {e}"));
             } else {
                 dialog.error = e;
                 self.file_dialog = Some(dialog);

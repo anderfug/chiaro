@@ -66,7 +66,7 @@ impl App {
     /// Run a configure step on a background thread: it returns the lines
     /// for the log and whether it succeeded (then clangd restarts).
     pub(super) fn spawn_job(&mut self, job: impl FnOnce() -> (Vec<String>, bool) + Send + 'static) {
-        self.show_log = true;
+        self.show_panel(LogTab::Output);
         let (tx, rx) = channel();
         let wake = self.wake();
         std::thread::spawn(move || {
@@ -84,7 +84,7 @@ impl App {
         };
         let Some(make) = self.tc.make.clone() else {
             self.log_line("make not found: install it (apt install make / xcode-select --install)");
-            self.show_log = true;
+            self.show_panel(LogTab::Output);
             return;
         };
         let args = self.cfg.make_args.clone();
@@ -113,7 +113,7 @@ impl App {
         };
         let Some(cmake) = self.tc.cmake.clone() else {
             self.log_line("cmake not found: install it (apt install cmake / brew install cmake)");
-            self.show_log = true;
+            self.show_panel(LogTab::Output);
             return;
         };
         let mut cmd = Command::new(&cmake);

@@ -28,6 +28,12 @@ pub struct Document {
     /// Bumped on every edit (keys caches of the text, like the find bar's).
     pub edits: u64,
     saved_hash: u64,
+    /// The file's size and modification time when last read or written:
+    /// a different stamp means something else changed it (git, a tool).
+    disk: Option<DiskStamp>,
+    /// It changed on disk while this buffer had unsaved edits: not saved
+    /// until the user picks a version (`App::disk_conflict_modal`).
+    pub disk_conflict: bool,
     pub dirty: bool,
     /// LSP document version; bumped on every didChange.
     pub version: i32,
@@ -82,6 +88,16 @@ pub struct Document {
     pub jump: Option<Jump>,
     /// The editor's scroll offset, as of the last frame.
     pub scroll: egui::Vec2,
+    /// The file's text in git's HEAD (`None`: untracked or not in a repo).
+    pub git_base: Option<String>,
+    /// Changes against `git_base`, for the `edits` they were computed at.
+    git_hunks: Option<(u64, Vec<crate::git::Hunk>)>,
+    /// Revert this change (from the change popup); applied by the editor
+    /// next frame, like `pending_reindent`.
+    pub pending_revert: Option<crate::git::Hunk>,
+    /// Open the change popup of the cursor's line (shortcut or menu); for
+    /// the editor's next frame.
+    pub pending_change: bool,
 }
 
 /// Where the editor should put the cursor (a navigation target).
@@ -129,6 +145,29 @@ pub fn looks_binary(bytes: &[u8]) -> bool {
     bytes[..bytes.len().min(8192)].contains(&0)
 }
 
+/// What [`Document::reload_from_disk`] did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Reload {
+    Unchanged,
+    Reloaded,
+    /// The file no longer exists (e.g. not on the new branch).
+    Gone,
+    /// It needs opening afresh: a viewer document, or the file is now
+    /// binary or big (the viewer's).
+    Reopen,
+    /// It changed on disk, but this buffer has unsaved edits
+    /// (`disk_conflict` is set).
+    Conflict,
+}
+
+/// A file's size and modification time.
+type DiskStamp = (u64, std::time::SystemTime);
+
+fn disk_stamp(path: &Path) -> Option<DiskStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()?))
+}
+
 impl Document {
     /// Open `path`; `cpp_project` decides the language of `.h` files, and
     /// files over `big_limit` bytes are big.
@@ -169,6 +208,8 @@ impl Document {
             lang: Lang::of(path, cpp_project),
             canonical,
             saved_hash: hash_str(&text),
+            disk: disk_stamp(path),
+            disk_conflict: false,
             big,
             placeholder,
             text,
@@ -198,6 +239,10 @@ impl Document {
             definition_wanted: false,
             jump: None,
             scroll: egui::Vec2::ZERO,
+            git_base: None,
+            git_hunks: None,
+            pending_revert: None,
+            pending_change: false,
         })
     }
 
@@ -207,6 +252,29 @@ impl Document {
         self.uri = path_to_uri(&self.canonical);
         self.lang = Lang::of(&path, cpp_project);
         self.path = path;
+    }
+
+    /// Re-read the file's text in HEAD (editor documents only).
+    pub fn read_git_base(&mut self) {
+        if self.view.is_none() {
+            self.git_base = crate::git::head_text(&self.path);
+            self.git_hunks = None;
+        }
+    }
+
+    /// Changes against HEAD, recomputed after edits.
+    pub fn git_hunks(&mut self) -> &[crate::git::Hunk] {
+        let Some(base) = &self.git_base else {
+            return &[];
+        };
+        if self
+            .git_hunks
+            .as_ref()
+            .is_none_or(|(at, _)| *at != self.edits)
+        {
+            self.git_hunks = Some((self.edits, crate::git::hunks(base, &self.text)));
+        }
+        &self.git_hunks.as_ref().unwrap().1
     }
 
     pub fn file_name(&self) -> String {
@@ -301,10 +369,81 @@ impl Document {
             return Err(std::io::Error::other("read-only file"));
         }
         std::fs::write(&self.path, self.text.as_bytes())?;
+        self.disk = disk_stamp(&self.path);
+        self.disk_conflict = false;
         // Big files are always dirty after an edit (hashing them per key is slow).
         self.saved_hash = if self.big { 0 } else { hash_str(&self.text) };
         self.dirty = false;
         Ok(())
+    }
+
+    /// Whether the file on disk is no longer what this buffer last read or
+    /// wrote. Only the stamp for the viewer's documents (they can be
+    /// huge); others compare the text, so a touched but equal file counts
+    /// as unchanged.
+    pub fn changed_on_disk(&mut self) -> bool {
+        let stamp = disk_stamp(&self.path);
+        if stamp == self.disk {
+            return false;
+        }
+        if self.view.is_none()
+            && let Ok(bytes) = std::fs::read(&self.path)
+            && hash_str(&String::from_utf8_lossy(&bytes)) == self.saved_hash
+        {
+            self.disk = stamp;
+            return false;
+        }
+        true
+    }
+
+    /// Drop the unsaved edits: the next `reload_from_disk` takes the disk's
+    /// text whatever it is.
+    pub fn discard_edits(&mut self) {
+        self.dirty = false;
+        self.disk_conflict = false;
+        self.disk = None;
+        self.saved_hash = 0;
+    }
+
+    /// Accept the file on disk as it is now (to write this buffer over it).
+    pub fn keep_mine(&mut self) {
+        self.disk = disk_stamp(&self.path);
+        self.disk_conflict = false;
+    }
+
+    /// Take the file's text from disk if it changed there (a branch switch,
+    /// a pull, `git restore`...). With unsaved edits it's a conflict for the
+    /// user to settle; viewer documents, and files that are now binary or
+    /// over `big_limit`, need reopening. The undo history starts over: an
+    /// undo must not bring the old text back (autosave would write it).
+    pub fn reload_from_disk(&mut self, big_limit: u64) -> Reload {
+        if !self.changed_on_disk() {
+            return Reload::Unchanged;
+        }
+        if self.dirty {
+            self.disk_conflict = true;
+            return Reload::Conflict;
+        }
+        let Some((len, _)) = disk_stamp(&self.path) else {
+            return Reload::Gone;
+        };
+        if self.view.is_some() || len > big_limit {
+            return Reload::Reopen;
+        }
+        let Ok(bytes) = std::fs::read(&self.path) else {
+            return Reload::Unchanged;
+        };
+        if looks_binary(&bytes) {
+            return Reload::Reopen;
+        }
+        self.text = String::from_utf8(bytes)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+        self.saved_hash = hash_str(&self.text);
+        self.disk = disk_stamp(&self.path);
+        self.mark_edited();
+        self.undo = Default::default();
+        self.read_git_base();
+        Reload::Reloaded
     }
 
     /// Call after the editor changed `text`.

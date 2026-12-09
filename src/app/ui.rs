@@ -3,6 +3,7 @@
 use super::files_ui::TreeAction;
 use super::icons::{self, Icon};
 use super::*;
+use crate::git;
 
 impl App {
     pub(super) fn menu_bar(&mut self, ui: &mut egui::Ui) {
@@ -78,6 +79,16 @@ impl App {
                     .clicked()
                 {
                     self.request_toggle_comment();
+                }
+                if ui
+                    .add_enabled(
+                        !self.docs.is_empty(),
+                        egui::Button::new("Show change")
+                            .shortcut_text(ui.ctx().format_shortcut(&SHOW_CHANGE)),
+                    )
+                    .clicked()
+                {
+                    self.request_show_change();
                 }
                 ui.separator();
                 let has_doc = !self.docs.is_empty();
@@ -191,8 +202,20 @@ impl App {
                     p.refresh();
                 }
             });
+            ui.menu_button("Git", |ui| self.git_menu(ui));
             ui.menu_button("View", |ui| {
-                ui.checkbox(&mut self.show_log, "Output log");
+                if ui.button("Output Log").clicked() {
+                    self.show_panel(LogTab::Output);
+                }
+                if ui.button("Git Log").clicked() {
+                    self.show_panel(LogTab::Git);
+                }
+                if ui
+                    .add_enabled(self.show_log, egui::Button::new("Hide Bottom Panel"))
+                    .clicked()
+                {
+                    self.show_log = false;
+                }
             });
             ui.menu_button("Settings", |ui| {
                 ui.label("Theme");
@@ -204,7 +227,7 @@ impl App {
                 if pref != before {
                     ui.ctx().set_theme(pref);
                     if let Err(e) = self.cfg.save_theme(pref.into()) {
-                        self.status = format!("cannot save theme: {e}");
+                        self.set_status(format!("cannot save theme: {e}"));
                     }
                 }
             });
@@ -251,14 +274,38 @@ impl App {
         }
     }
 
+    /// Clear the status message `STATUS_TIMEOUT` after it was set.
+    fn expire_status(&mut self, ctx: &egui::Context) {
+        if self.status.is_empty() {
+            return;
+        }
+        let age = self.status_since.elapsed();
+        if age >= STATUS_TIMEOUT {
+            self.status.clear();
+        } else {
+            ctx.request_repaint_after(STATUS_TIMEOUT - age);
+        }
+    }
+
     pub(super) fn status_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             match self.root() {
                 Some(root) => ui.label(root.display().to_string()),
                 None => ui.weak("no project"),
             };
+            if let Some(branch) = self.project.as_ref().and_then(|p| p.git.branch.clone()) {
+                ui.separator();
+                self.branch_menu(ui, &branch);
+                self.ahead_behind(ui);
+            }
             ui.separator();
             ui.label(&self.lsp_status);
+            if let Some(doing) = self.git_job_doing() {
+                ui.separator();
+                ui.spinner();
+                ui.label(doing);
+            }
+            self.expire_status(ui.ctx());
             if !self.status.is_empty() {
                 ui.separator();
                 ui.label(&self.status);
@@ -339,6 +386,8 @@ impl App {
             errors: &errors,
             filter: &project.filter,
             ignored: self.theme.ignored,
+            git: &project.git.files,
+            theme: &self.theme,
             reveal: reveal.as_deref(),
             cursor: cursor.as_deref(),
             scroll_to_cursor: std::mem::take(&mut self.tree_scroll),
@@ -440,13 +489,30 @@ impl App {
         ctx.memory_mut(|m| m.request_focus(tree_id()));
     }
 
+    /// Open the bottom panel on `tab`.
+    pub(super) fn show_panel(&mut self, tab: LogTab) {
+        self.show_log = true;
+        self.log_tab = tab;
+    }
+
+    /// The bottom panel: the Output log or the Git Log, as tabs.
     pub(super) fn log_panel(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.strong("Output");
-            if ui.small_button("Clear").clicked() {
-                self.log.clear();
-            }
+            ui.selectable_value(&mut self.log_tab, LogTab::Output, "Output");
+            ui.selectable_value(&mut self.log_tab, LogTab::Git, "Git Log");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("✖").on_hover_text("Hide").clicked() {
+                    self.show_log = false;
+                }
+                if self.log_tab == LogTab::Output && ui.small_button("Clear").clicked() {
+                    self.log.clear();
+                }
+            });
         });
+        if self.log_tab == LogTab::Git {
+            self.git_log_view(ui);
+            return;
+        }
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .stick_to_bottom(true)
@@ -459,6 +525,7 @@ impl App {
 
     pub(super) fn dialogs(&mut self, ctx: &egui::Context) {
         self.go_to_line_modal(ctx);
+        self.disk_conflict_modal(ctx);
         if let Some(id) = self.confirm_close {
             let name = self
                 .docs
@@ -573,7 +640,7 @@ impl App {
     }
 
     /// The names of the files with unsaved changes.
-    fn unsaved_names(&self) -> String {
+    pub(super) fn unsaved_names(&self) -> String {
         let mut names: Vec<String> = self
             .docs
             .values()
@@ -630,6 +697,45 @@ enum Choice {
     Save,
     Discard,
     Cancel,
+}
+
+impl App {
+    /// A file changed on disk (git, another program) while it had unsaved
+    /// edits: load the disk's version, or keep the buffer's (and save it).
+    fn disk_conflict_modal(&mut self, ctx: &egui::Context) {
+        let Some(doc) = self.docs.values().find(|d| d.disk_conflict) else {
+            return;
+        };
+        let (id, name) = (doc.id, doc.file_name());
+        let what = if doc.path.exists() {
+            "changed on disk"
+        } else {
+            "was deleted on disk"
+        };
+        let (mut load, mut keep) = (false, false);
+        egui::Modal::new(egui::Id::unique("disk-conflict")).show(ctx, |ui| {
+            ui.heading("Changed on disk");
+            ui.label(format!(
+                "{name} {what} (by git or another program) while it had unsaved edits."
+            ));
+            ui.horizontal(|ui| {
+                load = ui.button("Load from disk").clicked();
+                keep = ui.button("Keep my version").clicked();
+            });
+        });
+        if load && let Some(doc) = self.docs.get_mut(&id) {
+            if doc.path.exists() {
+                // The disk's text, or the viewer for a now big or binary file.
+                doc.discard_edits();
+                self.reload_doc(id);
+            } else {
+                self.close_doc(id);
+            }
+        } else if keep && let Some(doc) = self.docs.get_mut(&id) {
+            doc.keep_mine();
+            self.save_doc(id);
+        }
+    }
 }
 
 /// The "Unsaved changes" modal; returns the button clicked this frame.
@@ -795,6 +901,10 @@ struct Tree<'a> {
     filter: &'a Filter,
     /// Name colour of ignored items.
     ignored: egui::Color32,
+    /// Files by `git status`, named in `Theme::git_color` (before the
+    /// ignored and the selected colour, except untracked ignored ones).
+    git: &'a HashMap<PathBuf, git::FileStatus>,
+    theme: &'a Theme,
     /// Open the folders down to this path, and scroll to it.
     reveal: Option<&'a Path>,
     /// The keyboard cursor's row, while the tree has focus.
@@ -915,7 +1025,15 @@ impl Tree<'_> {
     ) -> egui::Response {
         let visuals = ui.visuals().clone();
         let font = egui::TextStyle::Body.resolve(ui.style());
-        let text_color = if node.ignored {
+        // Files only. Untracked build output (in an ignored place) stays in
+        // the ignored colour.
+        let git = (!node.is_dir)
+            .then(|| self.git.get(&node.path))
+            .flatten()
+            .filter(|s| !(node.ignored && **s == git::FileStatus::Untracked));
+        let text_color = if let Some(&status) = git {
+            self.theme.git_color(status)
+        } else if node.ignored {
             self.ignored
         } else if selected {
             visuals.strong_text_color()
@@ -941,7 +1059,10 @@ impl Tree<'_> {
 
         let painter = ui.painter();
         if selected {
-            painter.rect_filled(rect, 3.0, visuals.selection.bg_fill);
+            // Gray, not egui's blue selection, which the git colours are
+            // hard to read on; a step past the hover gray (64 / 220).
+            let gray = if visuals.dark_mode { 78 } else { 208 };
+            painter.rect_filled(rect, 3.0, egui::Color32::from_gray(gray));
         } else if response.hovered() {
             painter.rect_filled(rect, 3.0, visuals.widgets.hovered.weak_bg_fill);
         }
@@ -1003,6 +1124,8 @@ pub(super) struct Viewer<'a> {
     /// Dirty tabs whose close button was clicked: `App` saves, then closes.
     pub(super) close_requests: Vec<DocId>,
     pub(super) last_query: &'a mut String,
+    /// Files by `git status`, for the tab names' colours.
+    pub(super) git: Option<&'a HashMap<PathBuf, git::FileStatus>>,
 }
 
 impl TabViewer for Viewer<'_> {
@@ -1015,7 +1138,6 @@ impl TabViewer for Viewer<'_> {
     fn title(&mut self, tab: &mut DocId) -> egui::WidgetText {
         match self.docs.get(tab) {
             Some(doc) => {
-                let (errors, _) = doc.counts();
                 let mut title = doc.file_name();
                 if doc.big {
                     title.push_str(" (big)");
@@ -1023,16 +1145,11 @@ impl TabViewer for Viewer<'_> {
                 if doc.dirty {
                     title.push_str(" •");
                 }
+                // The tree's git colour.
                 let text = RichText::new(title);
-                // The viewer draws no diagnostics, so the tab doesn't either.
-                if errors > 0 && doc.view.is_none() {
-                    text.color(editor::severity_color(
-                        crate::diagnostics::Severity::Error,
-                        self.theme.dark,
-                    ))
-                    .into()
-                } else {
-                    text.into()
+                match self.git.and_then(|g| g.get(&doc.canonical)) {
+                    Some(&status) => text.color(self.theme.git_color(status)).into(),
+                    None => text.into(),
                 }
             }
             None => "?".into(),

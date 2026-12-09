@@ -3,6 +3,7 @@
 
 use std::ops::Range;
 
+use crate::git::FileStatus;
 use crate::lang::Lang;
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Color32, FontFamily, FontId};
@@ -183,6 +184,9 @@ pub struct Theme {
     pub big_bg: Color32,
     /// File tree names of ignored files (light: the preprocessor brown).
     pub ignored: Color32,
+    /// File tree and tab names by `git status`: modified (blue), added
+    /// (green), untracked (red-brown), conflict (red); see [`Self::git_color`].
+    pub git: [Color32; 4],
 }
 
 impl Theme {
@@ -204,6 +208,15 @@ impl Theme {
                 Color32::from_rgb(0x64, 0x38, 0x20),
             )
         };
+        // IntelliJ's scheme: added green, modified blue, untracked red-brown;
+        // conflicts in the error red.
+        let rgb = |c: u32| Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8);
+        let git = if dark {
+            [0x6cb6ff, 0x73c991, 0xd1675a, 0xf14c4c]
+        } else {
+            [0x1a6fd8, 0x2e7d32, 0xa8402e, 0xe51400]
+        }
+        .map(rgb);
         Self {
             font,
             line_height,
@@ -214,7 +227,18 @@ impl Theme {
             read_only_bg,
             big_bg,
             ignored,
+            git,
         }
+    }
+
+    /// Name colour of a file with this `git status`.
+    pub fn git_color(&self, status: FileStatus) -> Color32 {
+        self.git[match status {
+            FileStatus::Modified => 0,
+            FileStatus::Added => 1,
+            FileStatus::Untracked => 2,
+            FileStatus::Conflict => 3,
+        }]
     }
 
     /// Dark: VS Code Dark+. Light: Xcode's Default (Light), with its colours
@@ -394,6 +418,12 @@ mod tests {
             read_only_bg: Color32::YELLOW,
             big_bg: Color32::BLUE,
             ignored: Color32::BROWN,
+            git: [
+                Color32::LIGHT_BLUE,
+                Color32::GREEN,
+                Color32::BROWN,
+                Color32::RED,
+            ],
         };
         let tinted = vec![std::ops::Range { start: 0, end: 6 }];
         let job = layout_job(text, &spans, &tinted, &theme);
