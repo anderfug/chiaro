@@ -85,6 +85,9 @@ impl App {
         {
             self.new_branch = Some(NewBranch::default());
         }
+        if ui.add_enabled(repo, egui::Button::new("Git Log")).clicked() {
+            self.show_panel(LogTab::Git);
+        }
         ui.separator();
         if ui
             .add_enabled(
@@ -423,8 +426,45 @@ impl App {
     /// After git changed things: re-read status and HEAD, reload files.
     pub(super) fn after_git_change(&mut self) {
         self.read_git_status();
+        if let Some(project) = self.project.as_mut() {
+            project.read_git_log();
+        }
         self.reload_changed_docs();
         self.docs.values_mut().for_each(Document::read_git_base);
+    }
+}
+
+impl App {
+    /// The Git Log tab: the current branch's commits, newest first
+    /// (read-only).
+    pub(super) fn git_log_view(&self, ui: &mut egui::Ui) {
+        let log = self.project.as_ref().map_or(&[][..], |p| &p.git_log);
+        if log.is_empty() {
+            ui.weak("(no commits)");
+            return;
+        }
+        let row_h = ui.text_style_height(&egui::TextStyle::Body) + ui.spacing().item_spacing.y;
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show_rows(ui, row_h, log.len(), |ui, rows| {
+                for entry in &log[rows] {
+                    ui.horizontal(|ui| {
+                        let weak = ui.visuals().weak_text_color();
+                        // Fixed width, left-aligned, cut with "…".
+                        let cell = |ui: &mut egui::Ui, w: f32, text: RichText| {
+                            let layout = egui::Layout::left_to_right(egui::Align::Center);
+                            ui.allocate_ui_with_layout(egui::vec2(w, row_h), layout, |ui| {
+                                ui.set_min_width(w);
+                                ui.add(egui::Label::new(text).truncate());
+                            });
+                        };
+                        cell(ui, 64.0, RichText::new(&entry.hash).monospace().color(weak));
+                        cell(ui, 120.0, RichText::new(&entry.date).color(weak));
+                        cell(ui, 140.0, RichText::new(&entry.author));
+                        ui.add(egui::Label::new(&entry.subject).truncate());
+                    });
+                }
+            });
     }
 }
 

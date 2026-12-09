@@ -111,6 +111,8 @@ pub struct App {
     job: Option<Receiver<(Vec<String>, bool)>>,
     log: Vec<String>,
     show_log: bool,
+    /// What the bottom panel shows.
+    log_tab: LogTab,
     confirm_close: Option<DocId>,
     confirm_quit: bool,
     /// The last text searched for (find bars and project search).
@@ -225,6 +227,7 @@ impl App {
             job: None,
             log: Vec::new(),
             show_log: false,
+            log_tab: LogTab::Output,
             confirm_close: None,
             confirm_quit: false,
             last_query: String::new(),
@@ -871,6 +874,15 @@ impl App {
     }
 }
 
+/// The bottom panel's tabs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LogTab {
+    /// Configure output, git's messages...
+    Output,
+    /// The current branch's commits.
+    Git,
+}
+
 /// The tab in the focused leaf, or else the active tab of the first leaf
 /// (no leaf is "focused" until the user clicks into the dock area).
 fn active_tab(dock: &mut DockState<DocId>) -> Option<DocId> {
@@ -945,6 +957,9 @@ impl eframe::App for App {
         if changes.git {
             self.reload_changed_docs();
             self.docs.values_mut().for_each(Document::read_git_base);
+            if let Some(project) = self.project.as_mut() {
+                project.read_git_log();
+            }
         }
         // New, renamed or deleted files (not build output), and commits,
         // `git add`, checkouts... (saves: `write_doc`)

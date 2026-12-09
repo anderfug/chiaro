@@ -247,6 +247,46 @@ fn parse_status(out: &str, top: &Path) -> Status {
     status
 }
 
+/// One commit in the Git Log panel.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LogEntry {
+    /// Abbreviated.
+    pub hash: String,
+    pub author: String,
+    /// `YYYY-MM-DD HH:MM` (absolute: never goes stale on screen).
+    pub date: String,
+    pub subject: String,
+}
+
+/// The newest `max` commits of the current branch (none before the first).
+pub fn log(root: &Path, max: usize) -> Vec<LogEntry> {
+    let max = format!("-n{max}");
+    let args = [
+        "log",
+        &max,
+        "--format=%h%x00%an%x00%ad%x00%s",
+        "--date=format:%Y-%m-%d %H:%M",
+    ];
+    run(root, &args, None)
+        .map(|out| parse_log(&out))
+        .unwrap_or_default()
+}
+
+/// One commit per line, its fields NUL-separated.
+fn parse_log(out: &str) -> Vec<LogEntry> {
+    out.lines()
+        .filter_map(|line| {
+            let mut f = line.split('\0');
+            Some(LogEntry {
+                hash: f.next()?.to_string(),
+                author: f.next()?.to_string(),
+                date: f.next()?.to_string(),
+                subject: f.next()?.to_string(),
+            })
+        })
+        .collect()
+}
+
 /// Stage `paths` as they are now (new, changed and deleted files).
 pub fn stage(root: &Path, paths: &[PathBuf]) -> Result<String, String> {
     // Without paths, `git add -A` would stage everything.
@@ -563,6 +603,37 @@ mod tests {
                 .contains("not a valid")
         );
         assert!(branch_name_error(&dir, "").is_some());
+    }
+
+    #[test]
+    fn log_entries() {
+        let out = "abc1234\x00Ann\x002026-12-09 10:00\x00Fix: blink\x00rate\n\
+                   def5678\x00Bob\x002026-12-08 09:30\x00Init\nbroken line\n";
+        let log = parse_log(out);
+        assert_eq!(log.len(), 2);
+        assert_eq!(
+            log[0],
+            LogEntry {
+                hash: "abc1234".into(),
+                author: "Ann".into(),
+                date: "2026-12-09 10:00".into(),
+                subject: "Fix: blink".into(),
+            }
+        );
+        assert_eq!(log[1].subject, "Init");
+
+        let dir = TempDir::new("git-log");
+        if !testutil::git(&dir, &["init", "-q", "-b", "main"]) {
+            return; // no git
+        }
+        assert!(super::log(&dir, 10).is_empty(), "no commits yet");
+        for (i, msg) in ["one", "two", "three"].iter().enumerate() {
+            dir.write("a.c", &format!("int a{i};\n"));
+            testutil::git(&dir, &["add", "."]);
+            testutil::git(&dir, &["commit", "-q", "-m", msg]);
+        }
+        let subjects: Vec<_> = super::log(&dir, 2).into_iter().map(|e| e.subject).collect();
+        assert_eq!(subjects, ["three", "two"]);
     }
 
     #[test]

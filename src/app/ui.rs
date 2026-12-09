@@ -204,7 +204,18 @@ impl App {
             });
             ui.menu_button("Git", |ui| self.git_menu(ui));
             ui.menu_button("View", |ui| {
-                ui.checkbox(&mut self.show_log, "Output log");
+                if ui.button("Output Log").clicked() {
+                    self.show_panel(LogTab::Output);
+                }
+                if ui.button("Git Log").clicked() {
+                    self.show_panel(LogTab::Git);
+                }
+                if ui
+                    .add_enabled(self.show_log, egui::Button::new("Hide Bottom Panel"))
+                    .clicked()
+                {
+                    self.show_log = false;
+                }
             });
             ui.menu_button("Settings", |ui| {
                 ui.label("Theme");
@@ -458,13 +469,30 @@ impl App {
         ctx.memory_mut(|m| m.request_focus(tree_id()));
     }
 
+    /// Open the bottom panel on `tab`.
+    pub(super) fn show_panel(&mut self, tab: LogTab) {
+        self.show_log = true;
+        self.log_tab = tab;
+    }
+
+    /// The bottom panel: the Output log or the Git Log, as tabs.
     pub(super) fn log_panel(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.strong("Output");
-            if ui.small_button("Clear").clicked() {
-                self.log.clear();
-            }
+            ui.selectable_value(&mut self.log_tab, LogTab::Output, "Output");
+            ui.selectable_value(&mut self.log_tab, LogTab::Git, "Git Log");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("✖").on_hover_text("Hide").clicked() {
+                    self.show_log = false;
+                }
+                if self.log_tab == LogTab::Output && ui.small_button("Clear").clicked() {
+                    self.log.clear();
+                }
+            });
         });
+        if self.log_tab == LogTab::Git {
+            self.git_log_view(ui);
+            return;
+        }
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .stick_to_bottom(true)

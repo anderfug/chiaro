@@ -67,7 +67,7 @@ src/
                    doxygen \brief summary + \param texts; Trigger
   git.rs           git CLI: head_text (the file in HEAD), status (branch + FileStatus per
                    file, Change per entry), run (any command, stdin), branches,
-                   branch_name_error, stage/unstage; pure: parse_status, hunks (similar line diff), Hunk/Kind, old_text,
+                   branch_name_error, stage/unstage, log (LogEntry); pure: parse_log, parse_status, hunks (similar line diff), Hunk/Kind, old_text,
                    revert
   search.rs        pure text search: find_all, next_match, replace_all; search_project (no index),
                    replace in files on disk
@@ -81,7 +81,7 @@ src/
   diagnostics.rs   Diagnostic, LineIndex (LSP UTF-16 ↔ byte), char/byte helpers
   document.rs      open file: text, dirty (hash), LSP version, layout cache, editor state
   project.rs       lazy file tree, notify watcher (files + `.git` activity), walker; Filter
-                   (config hidden/ignored); `Project::git` (git status)
+                   (config hidden/ignored); `Project::git` (git status), `git_log`
   makedb.rs        `make -n` dry run → <root>/compile_commands.json; compilers_in_db()
   toolchain.rs     find clangd/cmake/make/arm-none-eabi-gcc (--version check), query-driver
                    globs, macOS login-shell env import
@@ -126,6 +126,7 @@ testproject/        the user's own projects for real-world checks (git-ignored; 
 | Git: switch branch and New Branch from the status bar's branch menu; open files reload after git changes them | ✅ tests |
 | Git: New File stages the new files, renaming a tracked file stages the rename; Git > Create Repository | ✅ tests |
 | Git: Commit dialog (⌘/Ctrl+K): all changes with checkboxes (= staged), message, hook errors shown | ✅ tests; screenshot checked |
+| Git Log: the bottom panel's second tab lists the current branch's commits (View or Git > Git Log) | ✅ tests; screenshot checked |
 | Intel macOS build | ⏳ cfg-gated; not yet built on a real Mac |
 
 ## Roadmap
@@ -328,6 +329,7 @@ Dev hooks for scripted checks:
 - **Commands** (`app/git_ui.rs`): reads (status, branches, HEAD text) run synchronously; commands that change things and may take a while (switch, commit: hooks, big checkouts) run as one background job (`App::git_job`, `git::run` on a thread, polled by `poll_git_job`; one at a time, menu items disabled meanwhile). Its output goes to the Output log, a failure's first line to the status bar; then `after_git_change` re-reads status and HEAD and reloads changed files. Switching (the status bar's branch name is a `menu_button`: local branches, then New Branch…) first saves every edited file (`save_before_closing_all`) and refuses if one can't be saved; git itself refuses when local changes would be overwritten (its message is shown). New Branch (`switch -c`, from the current commit) checks the name first (`git check-ref-format --branch`, existing branches) and shows the problem in the dialog.
 - **Auto-stage** (`App::stage_new`, `stage_rename`): files made with New File are `git add`ed at once (green, not red); files from the terminal or a build stay untracked. Renaming or moving a tracked file or folder (`tracked`: `git ls-files`, asked before the rename) stages both sides (`git add -A -- from to`), so git records a rename; untracked ones stay untracked. New Folder stages nothing (git has no empty folders). **Create Repository** (Git menu, when the project isn't in a repo) runs `git init` in the root.
 - **Commit dialog** (`commit_modal`, ⌘/Ctrl+K or Git > Commit…): every entry of `git status` (`Status::changes`, deleted files too; renames as "new (from old)") with a checkbox that is "staged": toggling runs `git::stage` (`add -A --`) or `git::unstage` (`restore --staged`, or `rm --cached` before the first commit) at once, plus an All files box. Conflicts can't be checked. Commit (or ⌘/Ctrl+Enter) needs a message and something staged; it re-stages the staged files first (a checked file goes in as it is now, edits since included; a partial `git add -p` from the terminal is overridden), then runs `commit -q -F -` (message on stdin) as the git job. A failure (hook output, missing identity) shows in the dialog, which stays open; success closes it and clears the message, which is otherwise kept while the dialog is closed. `stage`/`unstage` with no paths do nothing (`git add -A` alone would stage everything).
+- **Git Log** (`git_log_view`): the bottom panel has two tabs, Output and Git Log (`App::log_tab`, `show_panel`; View > Output Log / Git Log / Hide Bottom Panel, Git > Git Log; configure output switches to Output). `git::log` reads the newest 1000 commits of HEAD (`%h`, author, `%Y-%m-%d %H:%M`, subject; absolute dates never go stale) into `Project::git_log` on open, on `.git` activity and after Chiaro's git commands. Rows are plain labels in fixed-width columns (`show_rows`), not clickable.
 - **Change popup keys:** ⌘/Ctrl+Shift+D (`SHOW_CHANGE`, also in the Edit menu) sets `Document::pending_change`; the editor opens the hunk on the cursor's line (for a deletion, the line below or above where it was) like a click. Only this open focuses Revert (`ChangePopup::focus`), so Enter/Space click it (egui's own); `button_keys` locks the arrows and Tab on the focused button (`set_focus_lock_filter`, else egui moves focus out of the popup) and moves between the buttons, wrapping. When the popup closes while one of its buttons had focus (Esc, the shortcut, Revert), the editor gets focus back unless something else took it, and, except after Revert, the selection saved at open (`ChangePopup::restore`, anchor and cursor): egui's unfocused `TextEdit` collapses a selection to its cursor.
 
 ### Build system / toolchain
@@ -344,4 +346,5 @@ Dev hooks for scripted checks:
 - Give each test its own temp dir; tests run in parallel. Use `testutil::TempDir::new(name)` or `TempDir::fixture(name, "host-c11")`: it's removed on drop, even when the test panics.
 - App UI tests share helpers in `app/tests.rs` (`project`, `app_on`, `clangd_app`, `step_until`, `type_text`, ...); `step_until` returns whether the condition held, so assert on it.
 - **Never** use `Config::load()` / `History::load()` in tests. Use `Config::default()` / `History::in_memory()`, or `load_from(temp path)`, so the user's files are never written.
+- **Known flake:** `completion_ranks_project_symbols_first` fails now and then under load (about 1–2 runs in 10 on main as well, the whole run taking ~21 s instead of ~4.5 s: clangd is slow to answer). Rerun before suspecting a change.
 - **For timing-sensitive clangd tests,** check that a test fails without the feature (a control run). The ranking test uses `pump_ready` vs `printf` because clangd alone puts `printf` first.

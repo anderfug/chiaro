@@ -674,6 +674,23 @@ fn commit_dialog_stages_and_commits() {
     let changes = &harness.state().project.as_ref().unwrap().git.changes;
     assert_eq!(changes.len(), 1);
     assert!(changes[0].path.ends_with("src/u.c"));
+
+    // Git > Git Log: the bottom panel lists the commits, newest first; a
+    // commit made in the terminal shows up too (the watcher).
+    harness.get_by_label("Git").click();
+    harness.run_steps(2);
+    harness.get_by_label("Git Log").click();
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Change a, add n").is_some());
+    assert!(harness.query_by_label("init").is_some());
+    git(&["add", "src/u.c"]);
+    git(&["commit", "-q", "-m", "Add u"]);
+    assert!(step_until(&mut harness, 10, |h| h
+        .query_by_label("Add u")
+        .is_some()));
+    let log = &harness.state().project.as_ref().unwrap().git_log;
+    assert_eq!(log[0].subject, "Add u");
+    assert_eq!(log.len(), 3);
 }
 
 #[test]

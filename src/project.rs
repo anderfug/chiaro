@@ -172,6 +172,9 @@ fn list_dir(dir: &Path, filter: &Filter, ignored: bool) -> Vec<TreeNode> {
     nodes
 }
 
+/// Commits shown in the Git Log panel.
+const GIT_LOG_MAX: usize = 1000;
+
 pub struct Project {
     pub root: PathBuf,
     pub tree: TreeNode,
@@ -179,6 +182,8 @@ pub struct Project {
     /// `git status`: the branch, and files for the tree's and tabs' name
     /// colours.
     pub git: crate::git::Status,
+    /// The current branch's newest commits (the Git Log panel).
+    pub git_log: Vec<crate::git::LogEntry>,
     _watcher: Option<notify::RecommendedWatcher>,
     changes: Receiver<Change>,
 }
@@ -244,6 +249,7 @@ impl Project {
         .ok();
         Self {
             git: crate::git::status(&root),
+            git_log: crate::git::log(&root, GIT_LOG_MAX),
             root,
             tree,
             filter,
@@ -255,6 +261,11 @@ impl Project {
     /// Re-run `git status` (after saves and git activity).
     pub fn read_git_status(&mut self) {
         self.git = crate::git::status(&self.root);
+    }
+
+    /// Re-read the commits (after git activity: HEAD may have moved).
+    pub fn read_git_log(&mut self) {
+        self.git_log = crate::git::log(&self.root, GIT_LOG_MAX);
     }
 
     /// Re-read the tree if the watcher reported file changes.
