@@ -81,6 +81,8 @@ pub(super) fn diagnostic_popup(ui: &Ui, id: Id, popup: &DiagPopup, theme: &Theme
 
 /// Extra room around a change mark for clicking it.
 pub(super) const CHANGE_HIT: Vec2 = Vec2::new(3.0, 1.0);
+/// Left margin of HEAD's lines inside the change popup.
+pub(super) const CHANGE_TEXT_MARGIN: f32 = 4.0;
 /// Rows of HEAD's lines shown in the change popup before it scrolls.
 const CHANGE_ROWS: f32 = 15.0;
 
@@ -92,8 +94,16 @@ pub(super) struct ChangePopup {
     pub(super) edits: u64,
     /// Where the text was drawn: scrolling closes it.
     pub(super) origin: Pos2,
-    /// Top-left.
+    /// Top-left: on the row edge right below the change, for every kind.
     pub(super) pos: Pos2,
+    /// Space between the buttons and HEAD's lines, adjusted from where the
+    /// first line landed last frame, so the lines sit exactly on the
+    /// editor's rows (it settles on the second frame).
+    pub(super) pad: f32,
+    /// Give this button (0: Revert) keyboard focus on the next draw.
+    pub(super) focus: Option<usize>,
+    /// The button that had focus when last drawn.
+    pub(super) focused: Option<Id>,
     /// Where it was drawn last frame.
     pub(super) rect: Rect,
 }
@@ -103,26 +113,88 @@ pub(super) enum ChangeAction {
     Copy,
 }
 
-/// Draw the change popup: HEAD's lines (selectable) and the buttons.
+/// Keyboard for the change popup's buttons: focus the one asked for, and
+/// move between them with the arrows and Tab (kept from egui's own focus
+/// moves, which would leave the popup). Enter/Space click the focused one
+/// (egui does that).
+fn button_keys(ui: &Ui, popup: &mut ChangePopup, buttons: &[(egui::Response, ChangeAction)]) {
+    if let Some(i) = popup.focus.take() {
+        buttons[i.min(buttons.len() - 1)].0.request_focus();
+    }
+    popup.focused = None;
+    let Some(current) = buttons.iter().position(|(b, _)| b.has_focus()) else {
+        return;
+    };
+    let id = buttons[current].0.id;
+    popup.focused = Some(id);
+    ui.memory_mut(|m| {
+        m.set_focus_lock_filter(
+            id,
+            egui::EventFilter {
+                tab: true,
+                horizontal_arrows: true,
+                vertical_arrows: true,
+                ..Default::default()
+            },
+        );
+    });
+    let (back, next) = ui.ctx().input_mut(|i| {
+        let back = i.consume_key(Modifiers::SHIFT, Key::Tab)
+            | i.consume_key(Modifiers::NONE, Key::ArrowLeft)
+            | i.consume_key(Modifiers::NONE, Key::ArrowUp);
+        let next = i.consume_key(Modifiers::NONE, Key::Tab)
+            | i.consume_key(Modifiers::NONE, Key::ArrowRight)
+            | i.consume_key(Modifiers::NONE, Key::ArrowDown);
+        (back, next)
+    });
+    let n = buttons.len();
+    let to = if back {
+        (current + n - 1) % n
+    } else if next {
+        (current + 1) % n
+    } else {
+        return;
+    };
+    buttons[to].0.request_focus();
+}
+
+/// Draw the change popup: the buttons, then HEAD's lines (selectable).
 pub(super) fn change_popup_ui(
     ui: &Ui,
     id: Id,
-    popup: &ChangePopup,
+    popup: &mut ChangePopup,
     old: &str,
+    row_h: f32,
     theme: &Theme,
 ) -> (Rect, Option<ChangeAction>) {
+    let pos = popup.pos;
     let mut action = None;
+    let mut text_top = None;
     let rect = egui::Area::new(id)
         .order(egui::Order::Foreground)
-        .fixed_pos(popup.pos)
+        .fixed_pos(pos)
         .constrain(true)
         .show(ui.ctx(), |ui| {
             egui::Frame::popup(ui.style()).show(ui, |ui| {
                 ui.set_max_width(800.0);
-                if old.is_empty() {
-                    ui.weak("Added");
-                } else {
-                    let row_h = theme.line_height;
+                let buttons = ui
+                    .horizontal(|ui| {
+                        let mut buttons = vec![(ui.button("Revert"), ChangeAction::Revert)];
+                        if !old.is_empty() {
+                            buttons.push((ui.button("Copy"), ChangeAction::Copy));
+                        }
+                        buttons
+                    })
+                    .inner;
+                button_keys(ui, popup, &buttons);
+                for (button, act) in buttons {
+                    if button.clicked() {
+                        action = Some(act);
+                    }
+                }
+                // Added lines: just the button.
+                if !old.is_empty() {
+                    ui.add_space(popup.pad);
                     egui::ScrollArea::both()
                         .max_height(row_h * CHANGE_ROWS)
                         .show(ui, |ui| {
@@ -131,31 +203,32 @@ pub(super) fn change_popup_ui(
                                     change_color(git::Kind::Deleted, theme.dark)
                                         .gamma_multiply(0.15),
                                 )
-                                .inner_margin(Margin::symmetric(4, 2))
+                                .inner_margin(Margin::symmetric(CHANGE_TEXT_MARGIN as i8, 0))
                                 .show(ui, |ui| {
+                                    // The editor's font and row height, so each
+                                    // line covers the one under it exactly.
                                     let text = old.strip_suffix('\n').unwrap_or(old);
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(text).font(theme.font.clone()),
-                                        )
-                                        .extend()
-                                        .selectable(true),
-                                    );
+                                    let job = highlight::layout_job(text, &[], &[], theme);
+                                    let label =
+                                        ui.add(egui::Label::new(job).extend().selectable(true));
+                                    text_top = Some(label.rect.top());
                                 });
                         });
                 }
-                ui.horizontal(|ui| {
-                    if ui.button("Revert").clicked() {
-                        action = Some(ChangeAction::Revert);
-                    }
-                    if !old.is_empty() && ui.button("Copy").clicked() {
-                        action = Some(ChangeAction::Copy);
-                    }
-                });
             });
         })
         .response
         .rect;
+    // Move the lines down to the next row edge (measured from the top,
+    // which is on one).
+    if let Some(top) = text_top {
+        let offset = top - rect.top();
+        let aligned = (offset / row_h - 0.01).ceil() * row_h;
+        if (aligned - offset).abs() > 0.5 {
+            popup.pad += aligned - offset;
+            ui.ctx().request_repaint();
+        }
+    }
     (rect, action)
 }
 

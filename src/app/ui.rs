@@ -79,6 +79,16 @@ impl App {
                 {
                     self.request_toggle_comment();
                 }
+                if ui
+                    .add_enabled(
+                        !self.docs.is_empty(),
+                        egui::Button::new("Show change")
+                            .shortcut_text(ui.ctx().format_shortcut(&SHOW_CHANGE)),
+                    )
+                    .clicked()
+                {
+                    self.request_show_change();
+                }
                 ui.separator();
                 let has_doc = !self.docs.is_empty();
                 let has_project = self.project.is_some();

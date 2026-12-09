@@ -109,6 +109,7 @@ pub fn show(
             let change_popup_id = Id::unique(("change-popup", doc.id));
             let mut change_popup: Option<ChangePopup> =
                 ui.data(|d| d.get_temp(change_popup_id)).flatten();
+            let change_before = change_popup.clone();
             let focused = ui.memory(|m| m.has_focus(edit_id));
             if !focused {
                 doc.completion = None;
@@ -448,7 +449,16 @@ pub fn show(
             // --- changes against HEAD: a bar at the gutter's right edge, a
             // wedge where lines were deleted -------------------------------
             let hunks = doc.git_hunks().to_vec();
-            let change_rects = paint_changes(&painter, galley, origin, gutter_rect, &hunks, theme.dark);
+            let change_rects = paint_changes(
+                &painter,
+                galley,
+                origin,
+                gutter_rect,
+                &hunks,
+                theme.dark,
+                // Grey, like the file tree's arrows.
+                ui.visuals().text_color().gamma_multiply(0.55),
+            );
 
             // --- squiggles under diagnostic ranges ---------------------------
             let text_painter = ui.painter_at(output.text_clip_rect.intersect(ui.clip_rect()));
@@ -566,6 +576,23 @@ pub fn show(
             {
                 change_popup = None;
             }
+            // A click on a mark, or the shortcut on a changed line (for a
+            // deletion: the line below or above where it was), toggles it.
+            let mut toggle = None;
+            if std::mem::take(&mut doc.pending_change)
+                && let Some((line, _)) = doc.cursor
+            {
+                let line = line - 1;
+                toggle = hunks
+                    .iter()
+                    .position(|h| h.new.contains(&line))
+                    .or_else(|| {
+                        hunks.iter().position(|h| {
+                            h.kind() == git::Kind::Deleted
+                                && (h.new.start == line || h.new.start == line + 1)
+                        })
+                    });
+            }
             for (i, (hunk, rect)) in hunks.iter().zip(&change_rects).enumerate() {
                 let response = ui
                     .interact(rect.expand2(CHANGE_HIT), Id::unique(("change", doc.id, i)), egui::Sense::click())
@@ -574,21 +601,42 @@ pub fn show(
                     .clone()
                     .accessible_name(format!("Change at line {}", hunk.new.start + 1));
                 if response.clicked() {
-                    let same = change_popup.as_ref().is_some_and(|p| p.hunk == *hunk);
-                    change_popup = (!same).then(|| ChangePopup {
-                        hunk: hunk.clone(),
-                        edits: doc.edits,
-                        origin,
-                        pos: Pos2::new(gutter_rect.right() + 6.0, rect.bottom() + 2.0),
-                        rect: Rect::NOTHING,
-                    });
+                    toggle = Some(i);
                 }
+            }
+            if let Some(i) = toggle {
+                let (hunk, rect) = (&hunks[i], change_rects[i]);
+                let same = change_popup.as_ref().is_some_and(|p| p.hunk == *hunk);
+                change_popup = (!same).then(|| ChangePopup {
+                    hunk: hunk.clone(),
+                    edits: doc.edits,
+                    origin,
+                    // Over the lines below the change (a deletion's
+                    // boundary), its text in line with the editor's.
+                    pos: Pos2::new(
+                        origin.x
+                            - ui.style().spacing.menu_margin.leftf()
+                            - ui.visuals().window_stroke.width
+                            - CHANGE_TEXT_MARGIN,
+                        if hunk.kind() == git::Kind::Deleted {
+                            rect.center().y
+                        } else {
+                            rect.bottom()
+                        },
+                    ),
+                    pad: 0.0,
+                    // The first button, so Enter clicks it.
+                    focus: Some(0),
+                    focused: None,
+                    rect: Rect::NOTHING,
+                });
             }
             if let Some(popup) = change_popup.as_mut()
                 && let Some(base) = &doc.git_base
             {
                 let old = git::old_text(base, &popup.hunk);
-                let (rect, action) = change_popup_ui(ui, change_popup_id, popup, old, theme);
+                let row_h = galley.rows.first().map_or(theme.line_height, |r| r.rect().height());
+                let (rect, action) = change_popup_ui(ui, change_popup_id, popup, old, row_h, theme);
                 popup.rect = rect;
                 match action {
                     Some(ChangeAction::Revert) => {
@@ -599,6 +647,15 @@ pub fn show(
                     Some(ChangeAction::Copy) => ui.ctx().copy_text(old.to_string()),
                     None => {}
                 }
+            }
+            // Closed while one of its buttons had focus (Esc, the shortcut,
+            // Revert): back to the editor, unless something else took it.
+            if let Some(before) = &change_before
+                && let Some(button) = before.focused
+                && change_popup.is_none()
+                && ui.memory(|m| m.focused().is_none_or(|f| f == button))
+            {
+                ui.memory_mut(|m| m.request_focus(edit_id));
             }
             ui.data_mut(|d| d.insert_temp(change_popup_id, change_popup));
         });
@@ -648,6 +705,7 @@ fn paint_changes(
     gutter: Rect,
     hunks: &[git::Hunk],
     dark: bool,
+    deleted: Color32,
 ) -> Vec<Rect> {
     let row_rect = |i: usize| {
         galley
@@ -659,11 +717,10 @@ fn paint_changes(
     let visible = painter.clip_rect();
     let mut rects = Vec::new();
     for hunk in hunks {
-        let color = change_color(hunk.kind(), dark);
         let x = gutter.right() - 3.0..=gutter.right();
         let rect = if hunk.kind() == git::Kind::Deleted {
-            // On the boundary above the line after the deleted ones (below
-            // the last row when they were at the end).
+            // Half a row, centred on the boundary above the line after the
+            // deleted ones (below the last row when they were at the end).
             let Some(r) = row_rect(hunk.new.start) else {
                 continue;
             };
@@ -672,18 +729,10 @@ fn paint_changes(
             } else {
                 r.bottom()
             };
-            let rect =
-                Rect::from_x_y_ranges(gutter.right() - 6.0..=gutter.right(), y - 4.0..=y + 4.0);
+            let h = r.height() / 4.0;
+            let rect = Rect::from_x_y_ranges(x, y - h..=y + h);
             if rect.intersects(visible) {
-                painter.add(Shape::convex_polygon(
-                    vec![
-                        rect.left_top(),
-                        Pos2::new(rect.right(), y),
-                        rect.left_bottom(),
-                    ],
-                    color,
-                    Stroke::NONE,
-                ));
+                painter.rect_filled(rect, 0.0, deleted);
             }
             rect
         } else {
@@ -693,7 +742,7 @@ fn paint_changes(
             };
             let rect = Rect::from_x_y_ranges(x, top.top()..=bottom.bottom());
             if rect.intersects(visible) {
-                painter.rect_filled(rect, 0.0, color);
+                painter.rect_filled(rect, 0.0, change_color(hunk.kind(), dark));
             }
             rect
         };

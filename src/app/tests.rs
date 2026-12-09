@@ -353,7 +353,20 @@ fn changes_against_head_show_and_revert() {
     harness.run_steps(2);
     assert_eq!(text(&harness), "int a;\nint x;\nint b;\n");
 
-    // A modified line: the popup shows HEAD's text; Escape closes it.
+    // The keyboard: the shortcut on the added line opens it with Revert
+    // focused, so Enter reverts.
+    let show_change = |harness: &mut Harness<'_, App>| {
+        harness.key_press_modifiers(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::D);
+        harness.run_steps(2);
+    };
+    place_cursor(&mut harness, 9);
+    show_change(&mut harness);
+    press(&mut harness, Key::Enter);
+    harness.run_steps(1);
+    assert_eq!(text(&harness), base, "Enter on the focused Revert");
+
+    // A modified line: the popup shows HEAD's text. → Enter is Copy (the
+    // popup stays), ← Enter is Revert.
     set_text(&mut harness, "int A;\nint b;\n");
     harness.run_steps(2);
     harness.get_by_label("Change at line 1").click();
@@ -367,6 +380,33 @@ fn changes_against_head_show_and_revert() {
         harness.query_by_label("int a;").is_none(),
         "Escape closes it"
     );
+    place_cursor(&mut harness, 2);
+    show_change(&mut harness);
+    press(&mut harness, Key::ArrowRight);
+    press(&mut harness, Key::Enter);
+    assert_eq!(text(&harness), "int A;\nint b;\n", "Copy changes nothing");
+    assert!(harness.query_by_label("Revert").is_some(), "still open");
+    press(&mut harness, Key::ArrowLeft);
+    press(&mut harness, Key::Enter);
+    harness.run_steps(1);
+    assert_eq!(text(&harness), base, "← then Enter reverts");
+
+    // Escape from a focused button closes it and focuses the editor again.
+    set_text(&mut harness, "int A;\nint b;\n");
+    harness.run_steps(2);
+    show_change(&mut harness);
+    assert!(harness.query_by_label("Revert").is_some());
+    press(&mut harness, Key::Escape);
+    assert!(harness.query_by_label("Revert").is_none());
+    let editor = editor::edit_id(the_doc(harness.state()).id);
+    assert!(
+        harness.ctx.memory(|m| m.has_focus(editor)),
+        "editor focused"
+    );
+    // An unchanged line has nothing to show.
+    place_cursor(&mut harness, 9);
+    show_change(&mut harness);
+    assert!(harness.query_by_label("Revert").is_none());
 
     // A commit made outside (the terminal) moves HEAD: the watcher re-reads it.
     std::fs::write(dir.join("src/demo.c"), "int A;\nint b;\n").unwrap();

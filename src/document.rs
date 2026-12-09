@@ -89,6 +89,9 @@ pub struct Document {
     /// Revert this change (from the change popup); applied by the editor
     /// next frame, like `pending_reindent`.
     pub pending_revert: Option<crate::git::Hunk>,
+    /// Open the change popup of the cursor's line (shortcut or menu); for
+    /// the editor's next frame.
+    pub pending_change: bool,
 }
 
 /// Where the editor should put the cursor (a navigation target).
@@ -208,6 +211,7 @@ impl Document {
             git_base: None,
             git_hunks: None,
             pending_revert: None,
+            pending_change: false,
         })
     }
 

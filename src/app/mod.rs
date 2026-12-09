@@ -57,6 +57,9 @@ const FIND_IN_PROJECT: KeyboardShortcut =
     KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::F);
 const REPLACE_IN_PROJECT: KeyboardShortcut =
     KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::R);
+/// Open the change popup of the cursor's line (D for diff).
+const SHOW_CHANGE: KeyboardShortcut =
+    KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::D);
 const GOTO_DEFINITION: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::B);
 /// Ctrl+G on macOS too (⌘G is Find Next there), as in VS Code.
 const GO_TO_LINE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::CTRL, Key::G);
@@ -679,6 +682,9 @@ impl App {
         if ctx.input_mut(|i| i.consume_shortcut(&TOGGLE_COMMENT)) {
             self.request_toggle_comment();
         }
+        if ctx.input_mut(|i| i.consume_shortcut(&SHOW_CHANGE)) {
+            self.request_show_change();
+        }
         // The Shift variants first: `consume_shortcut` allows extra Shift.
         if ctx.input_mut(|i| i.consume_shortcut(&FIND_IN_PROJECT)) {
             self.open_project_search(false);
@@ -809,6 +815,14 @@ impl App {
             && let Some(doc) = self.docs.get_mut(&id)
         {
             doc.pending_comment = true;
+        }
+    }
+
+    fn request_show_change(&mut self) {
+        if let Some(id) = self.active_doc()
+            && let Some(doc) = self.docs.get_mut(&id)
+        {
+            doc.pending_change = true;
         }
     }
 }
