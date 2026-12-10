@@ -50,7 +50,12 @@ You can also make the file yourself, for example with CMake as above or with [Be
 
 ## Configuration
 
-Optional: `~/.config/chiaro/config.toml` on Linux, `~/Library/Application Support/no.chiaro.chiaro/config.toml` on macOS.
+Settings > Settings… (⌘/Ctrl+,) edits the editor, file, build and clangd settings below, either **globally** or for **this project** only (the theme is in the Settings menu; tool paths and `query_driver` only in the files):
+
+- **Global** settings live in `~/.config/chiaro/config.toml` on Linux, `~/Library/Application Support/no.chiaro.chiaro/config.toml` on macOS.
+- **Project** settings live in `.chiaro_config.toml` in the project's root, and hold only what differs from the global ones. "Use global settings" removes the file. The tool paths (`clangd`, `cmake`, `make`) and `theme` are global only (ignored in a project file), so a cloned repo's file can't make Chiaro run another program.
+
+Saving changes only the settings you edited, so comments in the files stay. You can also edit the files by hand; they're read when a project opens.
 
 ```toml
 clangd = "/path/to/clangd"                  # default: searched on PATH

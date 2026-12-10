@@ -7,6 +7,7 @@ mod files_ui;
 mod git_ui;
 mod icons;
 mod search_ui;
+mod settings_ui;
 #[cfg(test)]
 mod tests;
 mod ui;
@@ -70,6 +71,7 @@ const SHOW_CHANGE: KeyboardShortcut =
     KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::D);
 /// The Commit dialog (as in IntelliJ).
 const COMMIT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::K);
+const SETTINGS: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Comma);
 const GOTO_DEFINITION: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::B);
 /// Ctrl+G on macOS too (⌘G is Find Next there), as in VS Code.
 const GO_TO_LINE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::CTRL, Key::G);
@@ -91,6 +93,9 @@ const FORWARD: KeyboardShortcut = KeyboardShortcut::new(NAV_MODIFIERS, Key::Arro
 
 pub struct App {
     ctx: egui::Context,
+    /// The global settings (`config.toml`); the Settings window saves them.
+    global: Config,
+    /// The settings in effect: `global` with the project's own file over it.
     cfg: Config,
     tc: Toolchain,
     theme: Theme,
@@ -134,6 +139,8 @@ pub struct App {
     file_dialog: Option<files_ui::FileDialog>,
     /// The Go to Line dialog's input, while open.
     goto_line: Option<String>,
+    /// The Settings window, while open.
+    settings: Option<settings_ui::SettingsDialog>,
     /// The git command running in the background, and its result.
     git_job: Option<(git_ui::GitJob, Receiver<Result<String, String>>)>,
     /// The New Branch dialog, while open.
@@ -190,7 +197,8 @@ impl App {
             v.widgets.inactive.fg_stroke.color = egui::Color32::from_gray(20);
             // Panels (tree, menu and status bars) closer to the white editor (was 248).
             v.panel_fill = egui::Color32::from_gray(252);
-            v.window_fill = egui::Color32::from_gray(252);
+            // Dialogs, menus and popups darker, so their white text fields stand out.
+            v.window_fill = egui::Color32::from_gray(240);
         });
         // Hack Bold for keywords in light mode (egui ships only Hack Regular).
         let mut fonts = egui::FontDefinitions::default();
@@ -213,14 +221,10 @@ impl App {
         // Without a project argument, reopen the last project (if it still exists).
         let root = root.or_else(|| history.last_project());
         let tc = Toolchain::discover(&cfg);
-        let theme = Theme::new(
-            FontId::monospace(cfg.font_size),
-            cfg.font_size * cfg.line_height,
-            cfg.tab_width.clamp(1, 16),
-            ctx.theme() == egui::Theme::Dark,
-        );
+        let theme = editor_theme(&cfg, ctx.theme() == egui::Theme::Dark);
         let mut app = Self {
             ctx,
+            global: cfg.clone(),
             cfg,
             tc,
             theme,
@@ -249,6 +253,7 @@ impl App {
             confirm_switch: None,
             file_dialog: None,
             goto_line: None,
+            settings: None,
             git_job: None,
             branch_dialog: None,
             delete_branch: None,
@@ -333,6 +338,9 @@ impl App {
         self.log_line(format!("opened project {}", root.display()));
         self.history.add_recent(&root);
         self.history.save();
+        self.cfg = self.global.with_project(&root).0;
+        self.tc.set_query_driver(&self.cfg);
+        self.theme = editor_theme(&self.cfg, self.theme.dark);
         let filter = Filter::new(&root, &self.cfg);
         self.project = Some(Project::open(root, filter, self.wake()));
         self.update_cpp_project();
@@ -812,6 +820,9 @@ impl App {
         if ctx.input_mut(|i| i.consume_shortcut(&COMMIT)) {
             self.open_commit();
         }
+        if ctx.input_mut(|i| i.consume_shortcut(&SETTINGS)) {
+            self.open_settings();
+        }
         // The Shift variants first: `consume_shortcut` allows extra Shift.
         if ctx.input_mut(|i| i.consume_shortcut(&FIND_IN_PROJECT)) {
             self.open_project_search(false);
@@ -1012,12 +1023,7 @@ impl eframe::App for App {
         // Follow the active dark/light visuals (OS theme or Settings menu).
         let dark = ui.visuals().dark_mode;
         if dark != self.theme.dark {
-            self.theme = Theme::new(
-                self.theme.font.clone(),
-                self.theme.line_height,
-                self.theme.tab_width,
-                dark,
-            );
+            self.theme = editor_theme(&self.cfg, dark);
         }
 
         // Background work first, so this frame shows the latest state.
@@ -1139,6 +1145,7 @@ impl eframe::App for App {
         self.branch_dialog_modal(&ctx);
         self.delete_branch_modal(&ctx);
         self.commit_modal(&ctx);
+        self.settings_modal(&ctx);
         self.dialogs(&ctx);
         self.maybe_screenshot(&ctx);
     }
@@ -1149,4 +1156,14 @@ impl eframe::App for App {
             lsp.shutdown();
         }
     }
+}
+
+/// The editor's font, row height and tab width from `cfg`.
+fn editor_theme(cfg: &Config, dark: bool) -> Theme {
+    Theme::new(
+        FontId::monospace(cfg.font_size as f32),
+        (cfg.font_size * cfg.line_height) as f32,
+        cfg.tab_width.clamp(1, 16),
+        dark,
+    )
 }

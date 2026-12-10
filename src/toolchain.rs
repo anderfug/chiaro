@@ -10,27 +10,32 @@ pub struct Toolchain {
     pub clangd: Option<PathBuf>,
     pub cmake: Option<PathBuf>,
     pub make: Option<PathBuf>,
+    /// Where the default `--query-driver` globs point.
+    arm_gcc: Option<PathBuf>,
     pub query_driver: String,
 }
 
 impl Toolchain {
     pub fn discover(cfg: &Config) -> Self {
-        let clangd = find_tool("clangd", cfg.clangd.as_deref(), &clangd_candidates());
-        let cmake = find_tool("cmake", cfg.cmake.as_deref(), &cmake_candidates());
-        let make = find_tool("make", cfg.make.as_deref(), &make_candidates());
-        let arm_gcc = find_tool("arm-none-eabi-gcc", None, &arm_gcc_candidates());
-        let query_driver = cfg
-            .query_driver
-            .clone()
-            .unwrap_or_else(|| query_driver_globs(arm_gcc.as_deref()));
-        let tc = Self {
-            clangd,
-            cmake,
-            make,
-            query_driver,
+        let mut tc = Self {
+            clangd: find_tool("clangd", cfg.clangd.as_deref(), &clangd_candidates()),
+            cmake: find_tool("cmake", cfg.cmake.as_deref(), &cmake_candidates()),
+            make: find_tool("make", cfg.make.as_deref(), &make_candidates()),
+            arm_gcc: find_tool("arm-none-eabi-gcc", None, &arm_gcc_candidates()),
+            query_driver: String::new(),
         };
+        tc.set_query_driver(cfg);
         log::info!("toolchain: {tc:?}");
         tc
+    }
+
+    /// `cfg`'s `query_driver` (it may be a project's), else the globs for
+    /// the ARM gcc found.
+    pub fn set_query_driver(&mut self, cfg: &Config) {
+        self.query_driver = cfg
+            .query_driver
+            .clone()
+            .unwrap_or_else(|| query_driver_globs(self.arm_gcc.as_deref()));
     }
 
     /// Arguments for clangd for a project whose compile database lives in

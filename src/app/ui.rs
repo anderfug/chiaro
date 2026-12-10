@@ -218,6 +218,16 @@ impl App {
                 }
             });
             ui.menu_button("Settings", |ui| {
+                if ui
+                    .add(
+                        egui::Button::new("Settings…")
+                            .shortcut_text(ui.ctx().format_shortcut(&SETTINGS)),
+                    )
+                    .clicked()
+                {
+                    self.open_settings();
+                }
+                ui.separator();
                 ui.label("Theme");
                 let mut pref = ui.ctx().options(|o| o.theme_preference);
                 let before = pref;
@@ -226,7 +236,8 @@ impl App {
                 ui.radio_value(&mut pref, egui::ThemePreference::Light, "Light mode");
                 if pref != before {
                     ui.ctx().set_theme(pref);
-                    if let Err(e) = self.cfg.save_theme(pref.into()) {
+                    self.cfg.theme = pref.into();
+                    if let Err(e) = self.global.save_theme(pref.into()) {
                         self.set_status(format!("cannot save theme: {e}"));
                     }
                 }

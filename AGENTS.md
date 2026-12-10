@@ -32,7 +32,7 @@ C++ files are supported too (C++ grammar highlighting, clangd).
 - **pico-sdk is optional:** only pico-sdk projects need it, at the CMake configure step.
 - **Include errors** (`code == "pp_file_not_found"` or a "file not found" message) get a whole-line tint.
 - **User files:**
-  - `config.toml` is the user's. The app only ever changes its `theme` line.
+  - `config.toml` (global) and `<root>/.chiaro_config.toml` (project) are the user's. The Settings window and the theme menu change only the keys whose values changed, via `toml_edit`, so comments stay.
   - `history.toml` (data dir) is app-written: recent projects and their open tabs.
 
 ## Architecture
@@ -49,6 +49,8 @@ src/
                    New/Rename Branch and Delete Branch dialogs, Commit dialog, the background
                    git job (`GitJob`), auto-stage, init, after_git_change
   app/search_ui.rs Find in Project modal (Ctrl+Shift+F/R): background search, hits, replace
+  app/settings_ui.rs Settings window (⌘/Ctrl+,): Global / This project scopes, Form, save,
+                   Use global settings, apply_settings
   app/files_ui.rs  file-tree actions: New File/Folder, Rename (= move), Delete dialogs; tabs
                    and clangd follow moves
   app/ui.rs        menus, banner, status bar, file tree, log panel, unsaved-changes dialogs,
@@ -88,7 +90,8 @@ src/
   makedb.rs        `make -n` dry run → <root>/compile_commands.json; compilers_in_db()
   toolchain.rs     find clangd/cmake/make/arm-none-eabi-gcc (--version check), query-driver
                    globs, macOS login-shell env import
-  config.rs        config.toml (read; save_theme rewrites only the `theme` line); load_toml
+  config.rs        config.toml + the project's .chiaro_config.toml (with_project); save_global,
+                   save_project, remove_project (toml_edit, changed keys only); GLOBAL_ONLY; load_toml
   history.rs       history.toml: recent projects (RECENT_MAX = 8), last_project(); per-project
                    Session (tabs, cursors, scroll, active tab)
   lsp/transport.rs Content-Length framing; reader/writer/stderr threads
@@ -124,6 +127,7 @@ testproject/        the user's own projects for real-world checks (git-ignored; 
 | Signature help: parameter hint popup with doxygen docs | ✅ verified on `testproject/pico2-blink` |
 | Go to definition (Ctrl+B), Back/Forward, read-only external files | ✅ verified on `testproject/pico2-blink` (`gpio_put` → pico-sdk `gpio.h`) |
 | Theme in `config.toml`, Open Recent, last project reopens, tabs and positions restored | ✅ |
+| Settings window: global (`config.toml`) or per project (`.chiaro_config.toml`, only what differs), Use global settings | ✅ tests; screenshot checked (dark and light) |
 | Git: change marks against HEAD in the gutter (live), click one (or ⌘/Ctrl+Shift+D) for HEAD's lines with Revert/Copy | ✅ tests; marks seen in the real app, popup not yet tried by hand |
 | Git status colours on file tree and tab names (changed, added, untracked, conflict), branch in the status bar | ✅ checked in the real app (dark and light) |
 | Git: switch branch and New Branch from the status bar's branch menu; open files reload after git changes them | ✅ tests |
@@ -311,12 +315,18 @@ Dev hooks for scripted checks:
 - **Backspace** (`indent::backspace`) with only spaces before the cursor deletes back to the previous tab stop (one level, the mirror of Tab). Anything else (column 0, a selection, text or a tab before the cursor) is egui's ordinary Backspace: the editor only takes the key when the rule applies, and only as the frame's first input (it's decided on the frame's starting text).
 
 ### Config, history, theme
+- **Settings** (`config.rs`, `app/settings_ui.rs`):
+  - `App::global` is `config.toml` (it holds the file path; only it writes). `App::cfg` is what's in effect: `global.with_project(root)` (the project file's keys over global; `GLOBAL_ONLY` keys, the tool paths and `theme`, are dropped with a warning), recomputed in `open_project`, which also sets `Toolchain::set_query_driver` and the editor `Theme` (`editor_theme`).
+  - Writing (`write_keys`): `toml_edit` on the file as it is now; only keys whose values changed are set (a changed value keeps its comments) or removed (an option back to `None`). A comment right above a removed key goes with it (toml_edit counts it as the key's). `save_project` writes the keys where the project differs from global and removes keys now equal to global; with nothing left it deletes the file. `font_size`/`line_height` are `f64` so they're written as typed (`1.4`, not `1.399…`).
+  - The window: a scope switch (Global / This project; it opens on This project when the file exists). The form (`Form`, lists one entry per line) starts from `global` or `cfg` and leaves out the tool paths and `query_driver` (set by hand in the files) and the theme (the Settings menu), so it has nothing global-only. Section headers are bigger text (light mode's strong text is as dark as plain). Fields are `FIELD_WIDTH` wide; each widget cell claims that width (`set_min_width`), since a grid cell only offers last frame's column width. In the project scope, keys that differ from global (recomputed every frame) have their names in git's modified blue (`Theme::git_color`) and a Reset button. Esc/Cancel close it (`esc_closes`).
+  - `apply_settings` after a save: font, line height and tab width apply at once (the layout-cache key includes font size and row height); `hidden`, `ignored`, `build_dir` and `big_file_mb` reopen the project (`request_open_project`: saves, restores tabs, rebuilds the filter and the tree, restarts clangd).
+  - Hand edits to either file take effect when the project is next opened (no watcher).
 - **Theme:**
-  - `App::new` applies `cfg.theme`. The Settings menu calls `Config::save_theme`, which replaces the top-level `theme = …` line of `config.toml` (or adds it at the top, before any `[table]`); everything else stays as written.
+  - `App::new` applies `cfg.theme`. The Settings menu's radios call `Config::save_theme` on `App::global` (`save_global` with the theme changed).
   - `App::ui` rebuilds `highlight::Theme` when `dark_mode` changes, and the layout cache key includes `theme.dark`.
   - egui_kittest forces its own theme after `App::new`, so tests can't check the theme applied at startup.
   - **Palettes** (`Theme::color`): dark is VS Code Dark+, light is Xcode's Default (Light) with its "system" colours (we can't tell project symbols from SDK ones). Builtin types (`@type.builtin`) are keyword-coloured in light, character literals (`@string.char`) number-coloured, and function declaration names (`@function.declaration`) get their own colour. Light mode draws keywords and builtin types in bold (`Theme::font_for`): `fonts/Hack-Bold.ttf` is bundled and registered in `App::new` as family `highlight::BOLD_FAMILY`, since egui ships only Hack Regular. Hack Bold has the same advance width, so the grid stays aligned.
-  - **Light-mode text:** `App::new` tweaks only the light style: `FontColorTransferFunction::Gamma(0.6)` (egui's light default `Off` draws thin, grayish glyphs) near-black `noninteractive`/`inactive` widget text (egui's are gray 80/60), and panels at gray 252 (egui: 248) next to the white editor.
+  - **Light-mode text:** `App::new` tweaks only the light style: `FontColorTransferFunction::Gamma(0.6)` (egui's light default `Off` draws thin, grayish glyphs) near-black `noninteractive`/`inactive` widget text (egui's are gray 80/60), panels at gray 252 (egui: 248) next to the white editor, and windows (dialogs, menus, popups) at gray 240, so their white text fields stand out.
 - **History:**
   - `open_project` records the root in `history.toml`.
   - **Sessions:** `save_session` (on quit via `on_exit`, and in `open_project` before switching) stores the open tabs in dock order with canonical paths (CLI paths may be relative to the start dir), `cursor_char`, `Document::scroll` and the active tab. `open_project(root, restore)` then reopens them with `go_to` jumps (exact scroll; only the active one focuses). `App::new` passes `restore = false` when files are given on the command line. Sessions are kept only for projects in `recent`; missing files are skipped.

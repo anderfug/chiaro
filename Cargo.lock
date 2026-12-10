@@ -680,6 +680,7 @@ dependencies = [
  "serde_json",
  "similar",
  "toml",
+ "toml_edit",
  "tree-sitter",
  "tree-sitter-c",
  "tree-sitter-cpp",
@@ -3742,6 +3743,7 @@ dependencies = [
  "indexmap",
  "toml_datetime",
  "toml_parser",
+ "toml_writer",
  "winnow",
 ]
 

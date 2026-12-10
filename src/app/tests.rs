@@ -1288,6 +1288,79 @@ fn open_tabs_and_positions_come_back() {
     assert_eq!(active(&mut harness).0, "util.h");
 }
 
+/// In the open Settings window, replace the Build folder field's text.
+fn set_build_folder(harness: &mut Harness<'_, App>, from: &str, to: &str) {
+    harness
+        .get_all_by_role(Role::TextInput)
+        .find(|n| n.value().as_deref() == Some(from))
+        .expect("the Build folder field")
+        .focus();
+    harness.run_steps(1);
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    harness.event(egui::Event::Text(to.into()));
+    harness.run_steps(2);
+}
+
+#[test]
+fn settings_save_for_the_project_or_globally() {
+    let files = TempDir::new("settings-files");
+    let global_file = files.write("config.toml", "# mine\ntab_width = 2\n");
+    let dir = project("settings-proj", &[("src/a.c", "int a;\n")]);
+    let project_file = dir.join(crate::config::PROJECT_FILE);
+    let cfg = Config::load_from(global_file.clone());
+    let mut harness = app(cfg, History::in_memory(), Some(&dir), &[]);
+    let open = |harness: &mut Harness<'_, App>| {
+        harness.key_press_modifiers(Modifiers::COMMAND, Key::Comma);
+        harness.run_steps(6); // the modal settles (centred, it grows)
+    };
+
+    // This project: an edit is tagged, and Reset puts the global value back.
+    open(&mut harness);
+    harness.get_by_label("This project").click();
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Reset").is_none());
+    set_build_folder(&mut harness, "build", "out");
+    harness.get_by_label("Reset").click();
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Reset").is_none());
+
+    // Saved for the project: only the difference, in the project's file.
+    set_build_folder(&mut harness, "build", "out");
+    harness.get_by_label("Save").click();
+    harness.run_steps(3);
+    assert!(harness.state().settings.is_none());
+    assert_eq!(
+        std::fs::read_to_string(&project_file).unwrap(),
+        "build_dir = \"out\"\n"
+    );
+    assert_eq!(harness.state().cfg.build_dir, "out");
+    assert_eq!(harness.state().global.build_dir, "build");
+    assert_eq!(
+        std::fs::read_to_string(&global_file).unwrap(),
+        "# mine\ntab_width = 2\n"
+    );
+
+    // It opens on the project's settings now; Use global settings removes them.
+    open(&mut harness);
+    assert!(harness.query_by_label("Use global settings").is_some());
+    harness.get_by_label("Use global settings").click();
+    harness.run_steps(3);
+    assert!(!project_file.exists());
+    assert_eq!(harness.state().cfg.build_dir, "build");
+
+    // Global: written to config.toml, comments kept, in effect at once.
+    open(&mut harness);
+    set_build_folder(&mut harness, "build", "out");
+    harness.get_by_label("Save").click();
+    harness.run_steps(3);
+    assert_eq!(
+        std::fs::read_to_string(&global_file).unwrap(),
+        "# mine\ntab_width = 2\nbuild_dir = \"out\"\n"
+    );
+    assert_eq!(harness.state().cfg.build_dir, "out");
+    assert!(!project_file.exists());
+}
+
 #[test]
 fn theme_and_recent_projects_persist() {
     let files = TempDir::new("persist-files");
@@ -1316,7 +1389,7 @@ fn theme_and_recent_projects_persist() {
     assert!(!harness.state().theme.dark);
     assert_eq!(
         std::fs::read_to_string(&cfg).unwrap(),
-        "theme = \"light\"\n# my settings\nfont_size = 14.0\n"
+        "# my settings\nfont_size = 14.0\ntheme = \"light\"\n"
     );
 
     // Menus show their shortcuts.
@@ -1586,7 +1659,7 @@ fn diagnostic_popup_stays_and_text_can_be_copied() {
 
     // Rest the pointer on the gutter of line 1 (the include error).
     let editor = harness.get_by_role(Role::MultilineTextInput).rect();
-    let font = egui::FontId::monospace(Config::default().font_size);
+    let font = egui::FontId::monospace(Config::default().font_size as f32);
     let row_h = harness.ctx.fonts_mut(|f| f.row_height(&font));
     harness.hover_at(egui::pos2(
         editor.left() + 8.0,

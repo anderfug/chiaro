@@ -520,9 +520,13 @@ impl Document {
         theme: &Theme,
     ) -> Arc<LayoutJob> {
         // The palette is part of the key so a dark/light switch re-highlights.
-        // So is the language (`.h` files switch when the build changes).
-        let key =
-            hash_str(text) ^ u64::from(theme.dark) ^ (u64::from(self.lang == Some(Lang::Cpp)) << 1);
+        // So is the language (`.h` files switch when the build changes), and
+        // the font size and row height (Settings).
+        let key = hash_str(text)
+            ^ u64::from(theme.dark)
+            ^ (u64::from(self.lang == Some(Lang::Cpp)) << 1)
+            ^ (u64::from(theme.font.size.to_bits()) << 2)
+            ^ (u64::from(theme.line_height.to_bits()) << 32);
         if let Some((k, g, job)) = &self.layout_cache
             && *k == key
             && *g == self.diag_gen
