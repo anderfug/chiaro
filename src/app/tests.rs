@@ -2033,6 +2033,28 @@ fn type_name(harness: &mut Harness<'_, App>, text: &str) {
 }
 
 #[test]
+fn typing_modals_ignore_clicks_outside() {
+    let dir = project("modal-click-outside", &[]);
+    let mut harness = app_on(&dir, &[]);
+    tree_menu(&mut harness, "src", "New File…");
+    harness.get_by_role(Role::TextInput).type_text("led");
+    harness.run_steps(1);
+    // A click on the backdrop (top left corner) leaves it open.
+    let corner = egui::pos2(5.0, 5.0);
+    harness.hover_at(corner);
+    harness.event(button(corner, true));
+    harness.event(button(corner, false));
+    harness.run_steps(2);
+    assert!(harness.state().file_dialog.is_some());
+    harness.event(egui::Event::Text("s".into()));
+    harness.run_steps(1);
+    let typed = harness.query_all_by_value("leds").next().is_some();
+    assert!(typed, "the field still has focus");
+    press(&mut harness, Key::Escape);
+    assert!(harness.state().file_dialog.is_none());
+}
+
+#[test]
 fn new_file_and_folder_from_the_tree() {
     let dir = project("newfile", &[]);
     let mut harness = app_on(&dir, &[]);

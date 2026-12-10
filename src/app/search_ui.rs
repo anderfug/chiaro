@@ -246,7 +246,7 @@ impl App {
                     search.scroll_to_selected = false;
                 });
         });
-        if modal.should_close() {
+        if super::ui::esc_closes(&modal) {
             action = Some(Action::Close);
         }
 

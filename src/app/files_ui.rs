@@ -448,7 +448,7 @@ impl App {
                 cancel |= ui.button("Cancel").clicked();
             });
         });
-        if cancel || modal.should_close() {
+        if cancel || super::ui::esc_closes(&modal) {
             return;
         }
         if !confirm {

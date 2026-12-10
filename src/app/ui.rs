@@ -618,7 +618,7 @@ impl App {
                     self.go_to_line(line);
                 }
             }
-            None if modal.should_close() => self.goto_line = None,
+            None if esc_closes(&modal) => self.goto_line = None,
             None => {}
         }
     }
@@ -766,6 +766,24 @@ fn unsaved_modal(
 }
 
 /// A folder's own name (`pico2-blink`), or the whole path for `/`.
+/// Should a modal one types in close? Esc (or `ui.close()`), not a click
+/// outside it: a stray click mustn't lose what was typed. The click took
+/// the focus from the field, so it gets it back.
+pub(super) fn esc_closes<T>(modal: &egui::ModalResponse<T>) -> bool {
+    let ctx = &modal.response.ctx;
+    let key = modal.response.id.with("last-focus");
+    if modal.backdrop_response.clicked() {
+        if let Some(id) = ctx.data(|d| d.get_temp::<egui::Id>(key)) {
+            ctx.memory_mut(|m| m.request_focus(id));
+        }
+        return false;
+    }
+    if let Some(id) = ctx.memory(|m| m.focused()) {
+        ctx.data_mut(|d| d.insert_temp(key, id));
+    }
+    modal.should_close()
+}
+
 pub(super) fn folder_name(dir: &Path) -> String {
     dir.file_name().map_or_else(
         || dir.display().to_string(),

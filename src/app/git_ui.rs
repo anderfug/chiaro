@@ -439,7 +439,7 @@ impl App {
         if commit {
             dialog.error = self.start_commit(&root).err();
         }
-        if !(cancel || modal.should_close()) {
+        if !(cancel || super::ui::esc_closes(&modal)) {
             self.commit = Some(dialog);
         }
     }
@@ -677,7 +677,7 @@ impl App {
                     None => self.switch_branch(name, true),
                 }
             }
-        } else if cancel || modal.should_close() {
+        } else if cancel || super::ui::esc_closes(&modal) {
             self.branch_dialog = None;
         }
     }
