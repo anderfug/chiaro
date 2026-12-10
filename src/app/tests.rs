@@ -718,6 +718,32 @@ fn commit_takes_latest_edits_with_a_staged_deletion() {
 }
 
 #[test]
+fn commit_dialog_leaves_out_unstaged_ignored_files() {
+    let dir = project("git-commit-ignored", &[("src/a.c", "int a;\n")]);
+    if !git_repo(&dir) {
+        return;
+    }
+    // `build` is in the default `ignored` but not in a `.gitignore`.
+    dir.write("build/out.o", "x");
+    dir.write("build/keep.o", "x");
+    testutil::git(&dir, &["add", "build/keep.o"]);
+    dir.write("src/new.c", "int n;\n");
+    let mut harness = app_on(&dir, &[]);
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::K);
+    assert!(step_until(&mut harness, 10, |h| h
+        .query_by_label_contains("src/new.c")
+        .is_some()));
+    assert!(harness.query_by_label_contains("build/keep.o").is_some());
+    assert!(harness.query_by_label_contains("build/out.o").is_none());
+    // All files doesn't stage it either.
+    harness.get_by_label("All files").click();
+    harness.run_steps(2);
+    let changes = &harness.state().project.as_ref().unwrap().git.changes;
+    let out = changes.iter().find(|c| c.path.ends_with("build/out.o"));
+    assert!(!out.unwrap().staged());
+}
+
+#[test]
 fn commit_dialog_waits_for_a_running_git_command() {
     let dir = project("git-commit-busy", &[("src/a.c", "int a;\n")]);
     if !git_repo(&dir) {

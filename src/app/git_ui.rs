@@ -283,8 +283,16 @@ impl App {
         let Some(mut dialog) = self.commit.take() else {
             return;
         };
-        let status = &self.project.as_ref().expect("in a repo").git;
-        let changes = status.changes.clone();
+        let project = self.project.as_ref().expect("in a repo");
+        let status = &project.git;
+        // Unstaged files the config hides or ignores (a build folder not in
+        // `.gitignore`) aren't offered.
+        let changes: Vec<git::Change> = status
+            .changes
+            .iter()
+            .filter(|c| c.staged() || !project.filter.excludes(&c.path))
+            .cloned()
+            .collect();
         let branch = status.branch.clone().unwrap_or_default();
         let top = status.top.clone();
         let idle = self.git_job.is_none();

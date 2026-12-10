@@ -65,7 +65,8 @@ big_file_mb = 2.0                           # bigger files open plain, without c
                                             # in the project (saved with Ctrl+S, not autosaved;
                                             # closing asks), read-only outside it
 hidden = [".git"]                           # not shown in the file tree (.gitignore patterns)
-ignored = ["build", "target", ".cache", "node_modules"]
+ignored = ["build", "target", ".cache", ".idea", "node_modules", ".DS_Store", ".pio",
+           ".ccls-cache", ".vs", ".venv", "__pycache__", "*.swp", "*~"]
                                             # shown in brown, skipped by search and symbol scan,
                                             # like build_dir and .gitignore'd files
 ```

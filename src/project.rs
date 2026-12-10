@@ -54,6 +54,12 @@ impl Filter {
             .is_ignore()
     }
 
+    /// Is `path` (absolute) inside the root and hidden or ignored by the
+    /// config (`hidden`, `ignored`, `build_dir`)? `.gitignore` isn't consulted.
+    pub fn excludes(&self, path: &Path) -> bool {
+        path.starts_with(&self.root) && self.ignores(path, path.is_dir())
+    }
+
     /// The `.gitignore` files that apply in `dir`, deepest first.
     fn gitignores(&self, dir: &Path) -> Vec<Gitignore> {
         dir.ancestors()

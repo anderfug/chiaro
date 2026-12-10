@@ -112,9 +112,23 @@ impl Default for Config {
             hide_unused_includes: false,
             big_file_mb: 2.0,
             hidden: vec![".git".into()],
-            ignored: ["build", "target", ".cache", "node_modules"]
-                .map(String::from)
-                .into(),
+            ignored: [
+                "build",
+                "target",
+                ".cache",
+                ".idea",
+                "node_modules",
+                ".DS_Store",
+                ".pio",
+                ".ccls-cache",
+                ".vs",
+                ".venv",
+                "__pycache__",
+                "*.swp",
+                "*~",
+            ]
+            .map(String::from)
+            .into(),
             file: None,
         }
     }
