@@ -68,8 +68,9 @@ const EXTRA_QUERY: &str = r##"
 (sized_type_specifier) @type.builtin
 (call_expression function: (identifier) @function)
 (function_declarator declarator: (identifier) @function.declaration)
-(null) @constant
-; Keywords in C23 and C++ (C11 gets them as macros from <stdbool.h>).
+; Literal values are keyword-coloured, NULL too (C11 gets
+; true/false as macros from <stdbool.h>, NULL from <stddef.h>).
+(null) @keyword
 (true) @keyword
 (false) @keyword
 (null "nullptr") @keyword
@@ -366,7 +367,7 @@ mod tests {
         assert_eq!(kind_at(&spans, text, "'c'"), Kind::Char);
         assert_eq!(kind_at(&spans, text, "true"), Kind::Keyword);
         assert_eq!(kind_at(&spans, text, "false"), Kind::Keyword);
-        assert_eq!(kind_at(&spans, text, "NULL"), Kind::Constant);
+        assert_eq!(kind_at(&spans, text, "NULL"), Kind::Keyword);
         // Spans are sorted and non-overlapping.
         assert!(spans.windows(2).all(|w| w[0].0.end <= w[1].0.start));
     }
